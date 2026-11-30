@@ -1305,16 +1305,10 @@ fn render_project_return(
                 "    return project({name}{id_arg}, variables={{\"managed\": {py_bool}}}, resources={list})\n"
             )
         }
-        AuthoringLang::Go => {
-            if let Some(id) = &id {
-                format!("  return railway.ProjectPinned({name}, {id}, {list})\n}}\n")
-            } else {
-                format!(
-                    "  return {}({name}, {list}, railway.ProjectConfig{{\n    Variables: &railway.VariablesPolicy{{Managed: {go_bool}}},\n  }})\n}}\n",
-                    lang.helper("project")
-                )
-            }
-        }
+        AuthoringLang::Go => format!(
+            "  return {}({name}, {list}, railway.ProjectConfig{{\n    Variables: &railway.VariablesPolicy{{Managed: {go_bool}}},\n  }})\n}}\n",
+            lang.helper("project")
+        ),
     }
 }
 
