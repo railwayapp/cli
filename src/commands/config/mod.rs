@@ -64,6 +64,10 @@ struct SharedArgs {
     #[clap(long, value_name = "name|id")]
     environment: Option<String>,
 
+    /// Project name or ID. Defaults to the linked project. A pin in the file still wins.
+    #[clap(long, value_name = "name|id")]
+    project: Option<String>,
+
     /// Output raw runner JSON.
     #[clap(long)]
     json: bool,
@@ -210,6 +214,14 @@ struct PullArgs {
     /// Environment name or ID. Defaults to the linked environment.
     #[clap(long, value_name = "name|id")]
     environment: Option<String>,
+
+    /// Project name or ID. Defaults to the linked project.
+    #[clap(long, value_name = "name|id")]
+    project: Option<String>,
+
+    /// Write the project UUID into the file so a later plan refuses another link.
+    #[clap(long)]
+    pin: bool,
 
     /// Output raw imported graph JSON instead of writing files.
     #[clap(long)]
@@ -420,6 +432,8 @@ async fn init_config(args: InitArgs) -> Result<()> {
                 true,
                 false,
                 None,
+                None,
+                false,
                 mode.managed(),
             )
             .await?;
@@ -549,8 +563,13 @@ async fn pull_config(args: PullArgs) -> Result<()> {
     }
 
     if args.json {
-        let graph =
-            load_current_graph(args.runner, args.include_variables, args.environment).await?;
+        let graph = load_current_graph(
+            args.runner,
+            args.include_variables,
+            args.environment,
+            args.project,
+        )
+        .await?;
         println!("{}", serde_json::to_string_pretty(&graph)?);
         return Ok(());
     }
@@ -564,6 +583,8 @@ async fn pull_config(args: PullArgs) -> Result<()> {
         !args.omit_preserved_variables,
         args.include_variables,
         args.environment,
+        args.project,
+        args.pin,
         mode.managed(),
     )
     .await?;
@@ -628,10 +649,22 @@ async fn write_pulled_config(
     preserve_variables: bool,
     include_variables: bool,
     environment: Option<String>,
+    project: Option<String>,
+    pin: bool,
     variables_managed: bool,
 ) -> Result<WrittenFunctionSources> {
-    let imported = load_current_import(runner, include_variables, environment).await?;
+    let imported = load_current_import(runner, include_variables, environment, project).await?;
     let lang = AuthoringLang::from_path(path).unwrap_or(AuthoringLang::TypeScript);
+    let project_id = if pin {
+        Some(
+            imported
+                .project_id
+                .as_deref()
+                .context("Railway did not return a project id to pin")?,
+        )
+    } else {
+        None
+    };
     write_new(
         path,
         &render_graph_as_railway_following(
@@ -640,6 +673,7 @@ async fn write_pulled_config(
             lang,
             variables_managed,
             imported.pr_repo.as_deref(),
+            project_id,
         ),
         force,
     )?;
@@ -692,22 +726,27 @@ fn stale_function_sources(functions_dir: &Path, written: &[PathBuf]) -> Vec<Path
 struct CurrentImport {
     graph: runner::DesiredGraph,
     pr_repo: Option<String>,
+    project_id: Option<String>,
 }
 
 async fn load_current_graph(
     runner: Option<String>,
     decrypt_variables: bool,
     environment: Option<String>,
+    project: Option<String>,
 ) -> Result<runner::DesiredGraph> {
-    Ok(load_current_import(runner, decrypt_variables, environment)
-        .await?
-        .graph)
+    Ok(
+        load_current_import(runner, decrypt_variables, environment, project)
+            .await?
+            .graph,
+    )
 }
 
 async fn load_current_import(
     runner: Option<String>,
     decrypt_variables: bool,
     environment: Option<String>,
+    project: Option<String>,
 ) -> Result<CurrentImport> {
     // The native engine's `current` command reads live state and does not
     // evaluate an authoring file. The legacy TypeScript runner still requires
@@ -736,6 +775,7 @@ async fn load_current_import(
         plan: None,
         source_tree: None,
         environment,
+        project,
     };
     let response = runner::run(&args, "current").await?;
     drop(temp_dir);
@@ -760,11 +800,13 @@ async fn load_current_import(
     }
 
     let pr_repo = response.pull_pr_repo().map(str::to_string);
+    let project_id = response.project_id().map(str::to_string);
     Ok(CurrentImport {
         graph: response
             .current_graph
             .context("Railway did not return current project state")?,
         pr_repo,
+        project_id,
     })
 }
 
@@ -793,7 +835,14 @@ fn render_graph_as_railway(
     lang: AuthoringLang,
     variables_managed: bool,
 ) -> String {
-    render_graph_as_railway_following(graph, preserve_variables, lang, variables_managed, None)
+    render_graph_as_railway_following(
+        graph,
+        preserve_variables,
+        lang,
+        variables_managed,
+        None,
+        None,
+    )
 }
 
 fn render_graph_as_railway_following(
@@ -802,6 +851,7 @@ fn render_graph_as_railway_following(
     lang: AuthoringLang,
     variables_managed: bool,
     pr_repo: Option<&str>,
+    project_id: Option<&str>,
 ) -> String {
     let stripped;
     let graph = if variables_managed {
@@ -1118,6 +1168,7 @@ fn render_graph_as_railway_following(
         project_name,
         &top_level_names,
         Some(variables_managed),
+        project_id,
     ));
     out
 }
@@ -1200,17 +1251,35 @@ fn render_project_return(
     project_name: &str,
     resources: &[String],
     variables_managed: Option<bool>,
+    project_id: Option<&str>,
 ) -> String {
     let name = ts_string(project_name);
     let list = list_literal(lang, resources);
+    let id = project_id.map(ts_string);
     let Some(managed) = variables_managed else {
         return match lang {
             AuthoringLang::TypeScript => {
-                format!("\n  return project({name}, {{\n    resources: {list},\n  }});\n}});\n")
+                let id_line = id
+                    .as_ref()
+                    .map(|id| format!("\n    id: {id},"))
+                    .unwrap_or_default();
+                format!(
+                    "\n  return project({name}, {{{id_line}\n    resources: {list},\n  }});\n}});\n"
+                )
             }
-            AuthoringLang::Python => format!("    return project({name}, resources={list})\n"),
+            AuthoringLang::Python => {
+                let id_arg = id
+                    .as_ref()
+                    .map(|id| format!(", id={id}"))
+                    .unwrap_or_default();
+                format!("    return project({name}{id_arg}, resources={list})\n")
+            }
             AuthoringLang::Go => {
-                format!("  return {}({name}, {list})\n}}\n", lang.helper("project"))
+                if let Some(id) = &id {
+                    format!("  return railway.ProjectPinned({name}, {id}, {list})\n}}\n")
+                } else {
+                    format!("  return {}({name}, {list})\n}}\n", lang.helper("project"))
+                }
             }
         };
     };
@@ -1218,16 +1287,34 @@ fn render_project_return(
     let py_bool = if managed { "True" } else { "False" };
     let go_bool = if managed { "true" } else { "false" };
     match lang {
-        AuthoringLang::TypeScript => format!(
-            "\n  return project({name}, {{\n    variables: {{ managed: {ts_bool} }},\n    resources: {list},\n  }});\n}});\n"
-        ),
-        AuthoringLang::Python => format!(
-            "    return project({name}, variables={{\"managed\": {py_bool}}}, resources={list})\n"
-        ),
-        AuthoringLang::Go => format!(
-            "  return {}({name}, {list}, railway.ProjectConfig{{\n    Variables: &railway.VariablesPolicy{{Managed: {go_bool}}},\n  }})\n}}\n",
-            lang.helper("project")
-        ),
+        AuthoringLang::TypeScript => {
+            let id_line = id
+                .as_ref()
+                .map(|id| format!("\n    id: {id},"))
+                .unwrap_or_default();
+            format!(
+                "\n  return project({name}, {{{id_line}\n    variables: {{ managed: {ts_bool} }},\n    resources: {list},\n  }});\n}});\n"
+            )
+        }
+        AuthoringLang::Python => {
+            let id_arg = id
+                .as_ref()
+                .map(|id| format!(", id={id}"))
+                .unwrap_or_default();
+            format!(
+                "    return project({name}{id_arg}, variables={{\"managed\": {py_bool}}}, resources={list})\n"
+            )
+        }
+        AuthoringLang::Go => {
+            if let Some(id) = &id {
+                format!("  return railway.ProjectPinned({name}, {id}, {list})\n}}\n")
+            } else {
+                format!(
+                    "  return {}({name}, {list}, railway.ProjectConfig{{\n    Variables: &railway.VariablesPolicy{{Managed: {go_bool}}},\n  }})\n}}\n",
+                    lang.helper("project")
+                )
+            }
+        }
     }
 }
 
@@ -2390,7 +2477,7 @@ fn railway_stub_with_service(
     };
     let web = service_call(lang, "\"web\"", &body);
     let web_stmt = assign_stmt(lang, "web", &web);
-    let return_stmt = render_project_return(lang, project_name, &["web".to_string()], None);
+    let return_stmt = render_project_return(lang, project_name, &["web".to_string()], None, None);
     let imports = if github_source.is_some() {
         vec!["defineRailway", "github", "project", "service"]
     } else {
@@ -2471,6 +2558,7 @@ async fn run_sync(args: SharedArgs, stage: bool, apply: bool) -> Result<()> {
         plan: args.plan,
         source_tree: args.source_tree,
         environment: args.environment,
+        project: args.project,
     })
     .await
 }
@@ -3140,6 +3228,7 @@ mod tests {
             AuthoringLang::TypeScript,
             true,
             Some("acme/api"),
+            None,
         );
         assert!(rendered.contains("github(\"Acme/API\")"));
         assert!(!rendered.contains("feat/login"));
