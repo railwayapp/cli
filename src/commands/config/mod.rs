@@ -1768,16 +1768,32 @@ fn render_volume_attachments(
                 .get("mountPath")
                 .and_then(|value| value.as_str())?;
             let volume_var = resource_names.get(volume)?;
-            Some((mount_path.to_string(), volume_var.clone()))
+            let schedules = attachment.get("backupSchedules").filter(|value| !value.is_null());
+            Some((mount_path.to_string(), volume_var.clone(), schedules.cloned()))
         })
         .collect::<Vec<_>>();
-    rendered.sort();
+    rendered.sort_by(|left, right| left.0.cmp(&right.0));
     if rendered.is_empty() {
         return;
     }
     let inner = rendered
         .iter()
-        .map(|(path, var)| format!("{:?}: {var}", path))
+        .map(|(path, var, schedules)| {
+            if let Some(schedules) = schedules {
+                let schedules = code_value(schedules, lang);
+                match lang {
+                    AuthoringLang::TypeScript => {
+                        format!("{:?}: {{ ...{var}, backupSchedules: {schedules} }}", path)
+                    }
+                    AuthoringLang::Python => {
+                        format!("{:?}: {{**{var}, \"backupSchedules\": {schedules}}}", path)
+                    }
+                    AuthoringLang::Go => format!("{:?}: {var}", path),
+                }
+            } else {
+                format!("{:?}: {var}", path)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let value = match lang {

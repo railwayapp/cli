@@ -907,6 +907,12 @@ pub fn environment_config_to_graph(
                             .unwrap_or(group_id)
                     );
                 }
+                if let Some(attachments) = volume_attachments_from_environment_config(
+                    service.get("volumeMounts"),
+                    &options.volume_names_by_id,
+                ) {
+                    node["volumeAttachments"] = attachments;
+                }
                 resources.push(node);
                 continue;
             }
