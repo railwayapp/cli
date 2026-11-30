@@ -1768,8 +1768,14 @@ fn render_volume_attachments(
                 .get("mountPath")
                 .and_then(|value| value.as_str())?;
             let volume_var = resource_names.get(volume)?;
-            let schedules = attachment.get("backupSchedules").filter(|value| !value.is_null());
-            Some((mount_path.to_string(), volume_var.clone(), schedules.cloned()))
+            let schedules = attachment
+                .get("backupSchedules")
+                .filter(|value| !value.is_null());
+            Some((
+                mount_path.to_string(),
+                volume_var.clone(),
+                schedules.cloned(),
+            ))
         })
         .collect::<Vec<_>>();
     rendered.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1785,10 +1791,8 @@ fn render_volume_attachments(
                     AuthoringLang::TypeScript => {
                         format!("{:?}: {{ ...{var}, backupSchedules: {schedules} }}", path)
                     }
-                    AuthoringLang::Python => {
-                        format!("{:?}: {{**{var}, \"backupSchedules\": {schedules}}}", path)
-                    }
-                    AuthoringLang::Go => format!("{:?}: {var}", path),
+                    // volume() is an object, not a mapping. Spreading it crashes.
+                    AuthoringLang::Python | AuthoringLang::Go => format!("{:?}: {var}", path),
                 }
             } else {
                 format!("{:?}: {var}", path)

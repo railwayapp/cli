@@ -644,7 +644,7 @@ fn service_to_environment_config(
                 .unwrap_or(&volume_name);
             let mut mount = json!({ "mountPath": attachment.get("mountPath") });
             if let Some(schedules) = attachment.get("backupSchedules") {
-                mount["backupSchedules"] = schedules.clone();
+                mount["backupSchedules"] = sorted_backup_schedules(schedules);
             }
             mounts.insert(volume_id.to_string(), prune_empty(mount));
         }
@@ -906,12 +906,6 @@ pub fn environment_config_to_graph(
                             .and_then(Value::as_str)
                             .unwrap_or(group_id)
                     );
-                }
-                if let Some(attachments) = volume_attachments_from_environment_config(
-                    service.get("volumeMounts"),
-                    &options.volume_names_by_id,
-                ) {
-                    node["volumeAttachments"] = attachments;
                 }
                 resources.push(node);
                 continue;
@@ -1182,6 +1176,19 @@ fn variables_from_environment_config(variables: &Value) -> Value {
     Value::Object(out)
 }
 
+fn sorted_backup_schedules(schedules: &Value) -> Value {
+    let Some(items) = schedules.as_array() else {
+        return schedules.clone();
+    };
+    let mut kinds: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    Value::Array(kinds.into_iter().map(Value::String).collect())
+}
+
 fn volume_attachments_from_environment_config(
     volume_mounts: Option<&Value>,
     volume_names_by_id: &Map<String, Value>,
@@ -1201,7 +1208,7 @@ fn volume_attachments_from_environment_config(
             "mountPath": path,
         });
         if let Some(schedules) = mount.get("backupSchedules") {
-            attachment["backupSchedules"] = schedules.clone();
+            attachment["backupSchedules"] = sorted_backup_schedules(schedules);
         }
         attachments.insert(name.to_string(), attachment);
     }
