@@ -610,6 +610,60 @@ fn database_region_maps_to_service_and_volume() {
 }
 
 #[test]
+fn database_volume_round_trips_and_attachments_do_not() {
+    let current = environment_config_to_graph(
+        &json!({
+            "services": {
+                "db-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": {
+                        "multiRegionConfig": { "europe-west4-drams3a": { "numReplicas": 1 } },
+                        "requiredMountPath": "/var/lib/postgresql/data"
+                    },
+                    "volumeMounts": { "vol-id": { "mountPath": "/var/lib/postgresql/data" } }
+                }
+            },
+            "volumes": {
+                "vol-id": {
+                    "sizeMB": 50000,
+                    "region": "europe-west4-drams3a",
+                    "alerts": { "usage": { "80": {}, "95": {}, "100": {} } },
+                    "allowOnlineResize": true
+                }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("db-id", "Postgres")]),
+            volume_names_by_id: super::compiler::map_from_str(&[("vol-id", "postgres-volume")]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl-postgres")]),
+            ..Default::default()
+        },
+    );
+    let mut declared = postgres("Postgres", Some("europe-west4-drams3a"));
+    declared["volume"] = json!({ "sizeMB": 50000 });
+    let desired = graph_from(vec![declared]);
+    assert!(
+        diff(&current, &desired).changes.is_empty(),
+        "{:?}",
+        diff(&current, &desired).changes
+    );
+
+    let mut attached = postgres("Postgres", Some("europe-west4-drams3a"));
+    attached["volumeAttachments"] = json!({
+        "postgres-volume": {
+            "volume": "volume.postgres-volume",
+            "mountPath": "/var/lib/postgresql/data"
+        }
+    });
+    let dirty = diff(&current, &graph_from(vec![attached]));
+    assert!(dirty.changes.is_empty());
+    assert!(dirty.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "error" && diagnostic.message.contains("volumeAttachments")
+    }));
+}
+
+#[test]
 fn database_region_change_is_destructive() {
     let current = graph_from(vec![postgres("db", Some("us-west2"))]);
     let desired = graph_from(vec![postgres("db", Some("europe-west4"))]);

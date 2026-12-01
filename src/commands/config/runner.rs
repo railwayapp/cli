@@ -203,6 +203,8 @@ pub(super) struct DesiredResource {
     pub(super) deploy: Option<Value>,
     pub(super) networking: Option<Value>,
     pub(super) volume_attachments: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    pub(super) volume: Option<Value>,
     pub(super) config: Option<Value>,
     pub(super) group_id: Option<String>,
     pub(super) tracing: Option<Value>,

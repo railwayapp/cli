@@ -964,7 +964,19 @@ fn render_graph_as_railway_following(
                     ));
                 } else {
                     let mut args = vec![ts_string(&resource.name)];
-                    if let Some(region) = database_region(resource.deploy.as_ref()) {
+                    let region = database_region(resource.deploy.as_ref());
+                    if lang == AuthoringLang::TypeScript
+                        && (region.is_some() || resource.volume.is_some())
+                    {
+                        let mut config = serde_json::Map::new();
+                        if let Some(region) = region {
+                            config.insert("region".to_string(), serde_json::json!(region));
+                        }
+                        if let Some(volume) = &resource.volume {
+                            config.insert("volume".to_string(), volume.clone());
+                        }
+                        args.push(ts_value(&serde_json::Value::Object(config)));
+                    } else if let Some(region) = region {
                         args.push(region_arg(lang, region));
                     }
                     out.push_str(&assign_stmt(
@@ -2690,6 +2702,7 @@ mod tests {
             deploy: Some(deploy),
             networking: None,
             volume_attachments: None,
+            volume: None,
             config: None,
             group_id: None,
             tracing: None,
@@ -2714,6 +2727,7 @@ mod tests {
             deploy: None,
             networking,
             volume_attachments: None,
+            volume: None,
             config: None,
             group_id: None,
             tracing: None,
