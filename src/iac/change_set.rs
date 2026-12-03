@@ -312,6 +312,9 @@ pub fn diff_graphs_following(
             diff_top_level_field(previous, resource, "cdn", &mut changes);
         }
         diff_networking(previous, resource, &mut changes, &mut diagnostics);
+        if resource_type(resource) == "service" && field_str(resource, "kind") != Some("function") {
+            warn_omitted_values_left_in_place(previous, resource, &mut diagnostics);
+        }
         if resource_type(previous) == "bucket" && resource_type(resource) == "bucket" {
             if bucket_region(previous) != bucket_region(resource) {
                 diagnostics.push(Diagnostic {
@@ -1711,6 +1714,59 @@ fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Va
         Some(details),
         "safe",
     ));
+}
+
+/// A missing line leaves the live value. Warn only when the file still has the
+/// parent block, so a partial file that never mentions build or deploy stays quiet.
+fn warn_omitted_values_left_in_place(
+    previous: &Value,
+    resource: &Value,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (parent, field) in [
+        ("build", "buildCommand"),
+        ("deploy", "startCommand"),
+        ("deploy", "limitOverride"),
+    ] {
+        let Some(desired) = resource.get(parent).and_then(Value::as_object) else {
+            continue;
+        };
+        if desired.contains_key(field) {
+            continue;
+        }
+        let Some(live) = previous.get(parent).and_then(|block| block.get(field)) else {
+            continue;
+        };
+        if live.is_null() || live.as_str().is_some_and(|text| text.is_empty()) {
+            continue;
+        }
+        if live.as_object().is_some_and(|object| object.is_empty()) {
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            severity: "warning".into(),
+            path: format!("resources.{}.{parent}.{field}", resource_addr(resource)),
+            message: format!(
+                "{} {parent}.{field} is still {}. A missing line leaves it. Set {field} to null to clear it.",
+                resource_name(resource),
+                omitted_value(live)
+            ),
+        });
+    }
+}
+
+fn omitted_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => {
+            let shown: String = text.chars().take(80).collect();
+            if text.chars().count() > 80 {
+                format!("{shown}…")
+            } else {
+                format!("{shown:?}")
+            }
+        }
+        _ => "set".to_string(),
+    }
 }
 
 /// `buildCommand: null` or `""` clears. Omitting the key keeps the live command.
