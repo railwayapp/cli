@@ -1,8 +1,6 @@
 //! Rendering for the `railway ca` TUI. Pure draw code — every decision it
 //! needs has already been made in [`super::app`].
 
-mod bootstrap;
-
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -314,10 +312,6 @@ fn render_toast(app: &App, f: &mut Frame, rects: &PaneRects) {
 
 fn render_screen(app: &App, f: &mut Frame, rects: &mut PaneRects) {
     match app.screen {
-        Screen::BootstrapSetup | Screen::BootstrapPick => {
-            render_manage(app, f, rects);
-            bootstrap::render(app, f, rects);
-        }
         Screen::Setup => {
             render_manage(app, f, rects);
             render_wizard(app, f);
@@ -418,8 +412,7 @@ fn render_welcome(app: &App, f: &mut Frame, pane: Rect, rects: &mut PaneRects) {
     // the title from the prompt box, whatever the pane's height.
     let prompt_gap = if area.height >= 26 { 2 } else { 1 };
     // banner, gap, CLOUD AGENTS, title, status, gap, prompt, gap, target.
-    let bootstrap_h = if app.target.is_some() { 2 } else { 0 };
-    let panel_h = banner_h + 4 + 1 + prompt_h + prompt_gap + 1 + bootstrap_h;
+    let panel_h = banner_h + 4 + 1 + prompt_h + prompt_gap + 1;
     let panel = centered(panel_w, panel_h.min(area.height), area);
 
     let rows = Layout::vertical([
@@ -432,7 +425,6 @@ fn render_welcome(app: &App, f: &mut Frame, pane: Rect, rects: &mut PaneRects) {
         Constraint::Length(prompt_h),
         Constraint::Length(prompt_gap), // the prompt's room below its outline
         Constraint::Length(1),          // target
-        Constraint::Length(bootstrap_h), // bootstrap for the selected project
     ])
     .split(panel);
 
@@ -483,39 +475,6 @@ fn render_welcome(app: &App, f: &mut Frame, pane: Rect, rects: &mut PaneRects) {
         Paragraph::new(target_line(app)).alignment(Alignment::Center),
         rows[8],
     );
-    if let Some(target) = &app.target {
-        use super::bootstrap_setup::DefaultState;
-        let text = match app.bootstrap_defaults.get(&target.environment_id) {
-            Some(DefaultState::Ready(name)) => format!("Select Bootstrap  {name} (default)"),
-            Some(DefaultState::Available) => "Select Bootstrap".into(),
-            Some(DefaultState::Failed(error)) => format!(
-                "Bootstrap unavailable: {} — configure a new one",
-                error.lines().next().unwrap_or("retry")
-            ),
-            Some(DefaultState::Missing) => "No bootstrap configured — set one up".into(),
-            _ => "Checking bootstrap…".into(),
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                chord_badge(theme, "⌥b"),
-                Span::raw(" "),
-                Span::styled(text, Style::default().fg(theme.accent)),
-            ]))
-            .alignment(Alignment::Center),
-            Rect::new(
-                rows[9].x,
-                rows[9].y + 1,
-                rows[9].width,
-                rows[9].height.saturating_sub(1),
-            ),
-        );
-        rects.bootstrap = whole(Rect::new(
-            rows[9].x,
-            rows[9].y + 1,
-            rows[9].width,
-            rows[9].height.saturating_sub(1),
-        ));
-    }
 }
 
 /// `⌥t  Target Project  name (environment)`, or an invitation to set one.
@@ -1225,10 +1184,6 @@ fn render_manage(app: &App, f: &mut Frame, rects: &mut PaneRects) {
 /// footer and the same drag-to-copy.
 fn render_manage_footer(app: &App, f: &mut Frame, area: Rect, rects: &PaneRects) {
     let theme = app.theme;
-    if matches!(app.screen, Screen::BootstrapSetup | Screen::BootstrapPick) {
-        bootstrap::footer(app, f, area);
-        return;
-    }
     if app.screen == Screen::HarnessPick {
         let hints = vec![
             ("↑↓", "navigate"),
@@ -1240,9 +1195,7 @@ fn render_manage_footer(app: &App, f: &mut Frame, area: Rect, rects: &PaneRects)
                     "new session"
                 } else {
                     match app.harness_field {
-                        1 => "toggle bootstrap",
-                        2 => "select bootstrap",
-                        3 => "select project",
+                        1 => "select project",
                         _ => "create VM",
                     }
                 },
@@ -1401,30 +1354,11 @@ fn render_manage_footer(app: &App, f: &mut Frame, area: Rect, rects: &PaneRects)
                 } else {
                     ("s", "sleep")
                 },
-                ("⌥b", "save bootstrap"),
                 ("d", "delete"),
             ],
-            Some(RowKind::Project(..) | RowKind::Environment(..)) => vec![
-                ("enter", "open"),
-                ("n", "new VM"),
-                (
-                    "⌥b",
-                    if app.bootstrap_target().is_some_and(|t| {
-                        matches!(
-                            app.bootstrap_defaults.get(&t.environment_id),
-                            Some(
-                                super::bootstrap_setup::DefaultState::Ready(_)
-                                    | super::bootstrap_setup::DefaultState::Available
-                            )
-                        )
-                    }) {
-                        "Select Bootstrap"
-                    } else {
-                        "Create Bootstrap"
-                    },
-                ),
-                ("⌥r", "refresh"),
-            ],
+            Some(RowKind::Project(..) | RowKind::Environment(..)) => {
+                vec![("enter", "open"), ("n", "new VM"), ("⌥r", "refresh")]
+            }
             _ => vec![("enter", "open"), ("n", "new VM"), ("⌥r", "refresh")],
         }
     };
@@ -1841,7 +1775,6 @@ fn render_settings(app: &App, f: &mut Frame) {
 
 /// Choose a harness for a new VM or a session on an existing VM.
 fn render_harness_pick(app: &App, f: &mut Frame, rects: &mut PaneRects) {
-    use super::bootstrap_setup::{DefaultState, LaunchChoice};
     let Some(cursor) = app.harness_pick else {
         return;
     };
@@ -1858,14 +1791,7 @@ fn render_harness_pick(app: &App, f: &mut Frame, rects: &mut PaneRects) {
     f.render_widget(Clear, host);
     let area = centered(
         64,
-        indices.len() as u16
-            + if existing {
-                7
-            } else if app.harness_use_bootstrap {
-                12
-            } else {
-                10
-            },
+        indices.len() as u16 + if existing { 7 } else { 9 },
         host,
     );
     f.render_widget(Clear, area);
@@ -1888,12 +1814,6 @@ fn render_harness_pick(app: &App, f: &mut Frame, rects: &mut PaneRects) {
         Constraint::Length(1),
         Constraint::Length(indices.len() as u16),
         Constraint::Length(1),
-        Constraint::Length(if existing { 0 } else { 1 }),
-        Constraint::Length(if existing || !app.harness_use_bootstrap {
-            0
-        } else {
-            2
-        }),
         Constraint::Length(if existing { 0 } else { 2 }),
         Constraint::Min(0),
         Constraint::Length(1),
@@ -1953,9 +1873,7 @@ fn render_harness_pick(app: &App, f: &mut Frame, rects: &mut PaneRects) {
     );
     rects.harness_list = whole(rows[3]);
     if !existing {
-        let checkbox = rows[5];
-        let selector = rows[6];
-        let project = rows[7];
+        let project = rows[5];
         let control_style = |field| {
             if app.harness_field == field {
                 Style::default()
@@ -1966,41 +1884,6 @@ fn render_harness_pick(app: &App, f: &mut Frame, rects: &mut PaneRects) {
                 Style::default().fg(theme.fg)
             }
         };
-        let default_name = target.and_then(|t| app.bootstrap_defaults.get(&t.environment_id));
-        let selected = match &app.harness_bootstrap {
-            LaunchChoice::Named(name) => name.clone(),
-            LaunchChoice::None => "none".into(),
-            LaunchChoice::Default => match default_name {
-                Some(DefaultState::Ready(name)) => format!("{name} (project default)"),
-                Some(DefaultState::Loading) | None => "checking project default…".into(),
-                _ => "project default: none".into(),
-            },
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(vec![Span::raw(if app.harness_use_bootstrap {
-                " [✓] Use bootstrap"
-            } else {
-                " [ ] Use bootstrap · clean VM"
-            })]))
-            .alignment(Alignment::Center)
-            .style(control_style(1)),
-            checkbox,
-        );
-        if app.harness_use_bootstrap {
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(vec![
-                        chord_badge(theme, "b"),
-                        Span::raw(" Select Bootstrap"),
-                    ]),
-                    Line::from(selected).style(Style::default().fg(theme.dim)),
-                ])
-                .alignment(Alignment::Center)
-                .style(control_style(2)),
-                selector,
-            );
-            rects.harness_bootstrap = whole(selector);
-        }
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(vec![chord_badge(theme, "p"), Span::raw(" Select Project")]),
@@ -2012,10 +1895,9 @@ fn render_harness_pick(app: &App, f: &mut Frame, rects: &mut PaneRects) {
                 .style(Style::default().fg(theme.dim)),
             ])
             .alignment(Alignment::Center)
-            .style(control_style(3)),
+            .style(control_style(1)),
             project,
         );
-        rects.harness_use_bootstrap = whole(checkbox);
         rects.harness_project = whole(project);
     }
 }
@@ -3267,56 +3149,6 @@ mod tests {
             None,
             true,
         ))
-    }
-
-    #[test]
-    fn bootstrap_setup_row_is_below_project_and_only_visible_with_target() {
-        let mut app = app_with_tree();
-        app.bootstrap_defaults.insert(
-            "env_prod".into(),
-            super::super::bootstrap_setup::DefaultState::Missing,
-        );
-        let screen = draw(&app, 120, 40);
-        let lines: Vec<_> = screen.lines().collect();
-        let project = lines
-            .iter()
-            .position(|l| l.contains("Target Project"))
-            .unwrap();
-        let bootstrap = lines
-            .iter()
-            .position(|l| l.contains("No bootstrap configured"))
-            .unwrap();
-        assert!(bootstrap >= project + 2);
-        assert!(lines[bootstrap].contains("⌥b"));
-        app.target = None;
-        let screen = draw(&app, 120, 40);
-        assert!(!screen.contains("No bootstrap configured"));
-        assert!(!screen.contains("Checking bootstrap"));
-    }
-
-    #[test]
-    fn bootstrap_setup_form_and_progress_keep_the_prompt_draft() {
-        let mut app = app_with_tree();
-        app.prompt = "Fix the CLI".into();
-        app.start_bootstrap_setup();
-        let screen = draw(&app, 120, 40);
-        for text in [
-            "Create bootstrap",
-            "Repository (optional)",
-            "Coding agent",
-            "Name",
-        ] {
-            assert!(screen.contains(text), "{screen}");
-        }
-        let form = app.bootstrap_form.as_mut().unwrap();
-        form.running = true;
-        form.steps = vec!["Creating setup VM".into(), "Saving checkpoint".into()];
-        let screen = draw(&app, 120, 40);
-        assert!(screen.contains("Creating bootstrap"));
-        assert!(screen.contains("Saving checkpoint"));
-        assert_eq!(app.prompt, "Fix the CLI");
-        // The form also renders in small terminals without panicking.
-        draw(&app, 60, 18);
     }
 
     fn layout(app: &mut App, width: u16) {
@@ -4747,7 +4579,7 @@ mod tests {
         assert!(footer.contains("connect"), "{footer}");
         assert!(footer.contains("new VM"), "{footer}");
         assert!(footer.contains("delete"), "{footer}");
-        assert!(footer.contains("save bootstrap"), "{footer}");
+        assert!(!footer.contains("bootstrap"), "{footer}");
         // The agent is running, so it offers sleep and not wake.
         assert!(footer.contains("sleep"), "{footer}");
         assert!(!footer.contains("wake"), "{footer}");
@@ -5298,7 +5130,15 @@ mod tests {
         app.start_target_pick();
 
         let out = draw(&app, 100, 60);
-        let listed = out.lines().filter(|l| l.contains("(production)")).count();
+        let listed = out
+            .lines()
+            .filter(|l| {
+                l.split("service-").skip(1).any(|rest| {
+                    rest.get(2..)
+                        .is_some_and(|r| r.starts_with(" (production)"))
+                })
+            })
+            .count();
         assert_eq!(listed, 12, "a dozen rows, not the whole screen:\n{out}");
         assert!(out.contains("type to filter"), "{out}");
         assert!(out.contains("40 of 40"), "{out}");

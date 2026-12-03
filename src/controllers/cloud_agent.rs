@@ -371,6 +371,15 @@ pub fn with_default_variables(variables: Option<serde_json::Value>) -> Option<se
     Some(serde_json::Value::Object(map))
 }
 
+/// `cloudAgentCreate` takes checkpoint and code-endpoint input only on
+/// Backboard's internal schema.
+pub fn internal_url(url: &str) -> String {
+    match url.strip_suffix("/graphql/v2") {
+        Some(base) => format!("{base}/graphql/internal"),
+        None => url.to_owned(),
+    }
+}
+
 /// Create an agent. The VM only — no harness, no credential, no session.
 /// Provisioning belongs to whatever opens a session on it, so an agent created
 /// here works with any of them.
@@ -384,7 +393,7 @@ pub async fn create(
 ) -> Result<Agent> {
     let res = post_graphql::<mutations::CloudAgentCreate, _>(
         client,
-        super::agent_bootstrap::internal_url(backboard),
+        internal_url(backboard),
         mutations::cloud_agent_create::Variables {
             input: mutations::cloud_agent_create::CloudAgentCreateInput {
                 environment_id: environment_id.to_owned(),
@@ -396,7 +405,8 @@ pub async fn create(
                     }
                 }),
                 cloud_agent_checkpoint_id: options.checkpoint_id,
-                agent_bootstrap_id: options.bootstrap_id,
+                // Backboard picks the bootstrap; the CLI never configures one.
+                agent_bootstrap_id: None,
             },
         },
     )
@@ -418,7 +428,6 @@ pub async fn create(
 pub struct CreateOptions {
     pub code_port: Option<u16>,
     pub checkpoint_id: Option<String>,
-    pub bootstrap_id: Option<String>,
 }
 
 pub fn parse_code_port(value: &str) -> std::result::Result<u16, String> {

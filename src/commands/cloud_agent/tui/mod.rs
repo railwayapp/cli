@@ -17,7 +17,6 @@
 
 mod activity;
 pub mod app;
-pub(crate) mod bootstrap_setup;
 mod cache;
 pub mod picker;
 pub mod session;
@@ -337,17 +336,6 @@ enum Message {
         agent_id: String,
         result: Result<SessionInventory, String>,
     },
-    BootstrapDefaultLoaded(String, bootstrap_setup::DefaultState),
-    BootstrapStep(String),
-    BootstrapDone(
-        String,
-        Result<crate::controllers::agent_bootstrap::Bootstrap, String>,
-    ),
-    BootstrapsLoaded(
-        String,
-        Result<Vec<crate::controllers::agent_bootstrap::Bootstrap>, String>,
-    ),
-    BootstrapSelected(String, Result<(), String>),
     LaunchStep(String),
     LaunchReady(Box<Prepared>, Box<LaunchRequest>),
     LaunchFailed(String),
@@ -745,61 +733,6 @@ impl InflightLaunch {
                 }
             }
         }
-    }
-}
-
-struct BootstrapProgress(mpsc::UnboundedSender<Message>);
-impl Progress for BootstrapProgress {
-    fn finish(&self) {}
-    fn step(&self, text: &str) {
-        let _ = self.0.send(Message::BootstrapStep(text.into()));
-    }
-    fn note(&self, _text: &str) {}
-}
-
-fn load_bootstrap_default(
-    app: &mut App,
-    tx: &mpsc::UnboundedSender<Message>,
-    client: &reqwest::Client,
-    backboard: &str,
-) {
-    let targets = [
-        app.target.clone(),
-        app.bootstrap_target(),
-        app.harness_pick_target.clone(),
-    ];
-    for target in targets.into_iter().flatten() {
-        let env = target.environment_id;
-        if app.bootstrap_defaults.contains_key(&env) {
-            continue;
-        }
-        app.bootstrap_defaults
-            .insert(env.clone(), bootstrap_setup::DefaultState::Loading);
-        let (tx, client, url) = (tx.clone(), client.clone(), backboard.to_owned());
-        tokio::spawn(async move {
-            use crate::controllers::agent_bootstrap as bootstrap;
-            use bootstrap_setup::DefaultState;
-            let result = async {
-                let configs = Configs::new()?;
-                let rows = bootstrap::list(&configs, &client, &url, &env).await?;
-                if rows.is_empty() {
-                    return Ok(DefaultState::Missing);
-                }
-                Ok(
-                    match rows
-                        .into_iter()
-                        .find(|b| b.is_default && b.status == "READY")
-                    {
-                        Some(b) => DefaultState::Ready(b.name),
-                        None => DefaultState::Available,
-                    },
-                )
-            }
-            .await;
-            let state =
-                result.unwrap_or_else(|e: anyhow::Error| DefaultState::Failed(format!("{e:#}")));
-            let _ = tx.send(Message::BootstrapDefaultLoaded(env, state));
-        });
     }
 }
 
@@ -1309,7 +1242,7 @@ async fn fetch_automations(
     struct Response {
         automation: Automation,
     }
-    let internal = crate::controllers::agent_bootstrap::internal_url(backboard);
+    let internal = crate::controllers::cloud_agent::internal_url(backboard);
     let reads = ids.into_iter().map(|id| {
         let internal = internal.clone();
         async move {
@@ -1664,7 +1597,6 @@ pub async fn run(
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     // Re-entry has a new reply channel; requests owned by the previous loop
     // cannot finish into this one. Keep their cached rows, release their locks.
-    app.bootstrap_defaults.clear();
     app.refreshing = false;
     app.thread_polls.clear();
     app.activity = Default::default();
@@ -1706,7 +1638,6 @@ pub async fn run(
     work_poll.tick().await;
 
     loop {
-        load_bootstrap_default(app, &tx, &client, &backboard);
         app.hold_selection();
         // Coalesce frames under load: with more messages already waiting,
         // painting now just repeats a screen that is about to change again.
@@ -1819,8 +1750,6 @@ pub async fn run(
             _ = tokio::time::sleep_until(next_tick), if app.loading.active
                 || !app.connecting.is_empty()
                 || app.sidebar_animated.get()
-                || app.bootstrap_form.as_ref().is_some_and(|f| f.running)
-                || app.bootstrap_picker.as_ref().is_some_and(|p| p.loading || p.saving)
                 || app.wizard.as_ref().is_some_and(|w| w.busy.is_some())
                 || app.settings.as_ref().is_some_and(|s| s.busy.is_some()) => {
                 next_tick = tokio::time::Instant::now() + SPINNER_TICK;
@@ -2196,7 +2125,6 @@ pub async fn run(
                     // A deliberate refresh retries a previous rate-limit stop.
                     stop_fetching.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
-                app.bootstrap_defaults.clear();
                 start_refresh(app, &tx, &client, &backboard);
             }
             Some(Effect::OpenUrl(url)) => {
@@ -2349,80 +2277,6 @@ pub async fn run(
                         op,
                         error,
                     });
-                });
-            }
-            Some(Effect::LoadBootstraps { environment_id }) => {
-                let (tx, client, url) = (tx.clone(), client.clone(), backboard.clone());
-                tokio::spawn(async move {
-                    let result = async {
-                        let configs = Configs::new()?;
-                        crate::controllers::agent_bootstrap::list(
-                            &configs,
-                            &client,
-                            &url,
-                            &environment_id,
-                        )
-                        .await
-                    }
-                    .await
-                    .map_err(|e: anyhow::Error| format!("{e:#}"));
-                    let _ = tx.send(Message::BootstrapsLoaded(environment_id, result));
-                });
-            }
-            Some(Effect::SelectBootstrap { environment_id, id }) => {
-                let (tx, client, url) = (tx.clone(), client.clone(), backboard.clone());
-                tokio::spawn(async move {
-                    let result = async {
-                        let mut configs = Configs::new()?;
-                        if let Some(id) = id {
-                            let rows = crate::controllers::agent_bootstrap::list(
-                                &configs,
-                                &client,
-                                &url,
-                                &environment_id,
-                            )
-                            .await?;
-                            let b = rows.iter().find(|b| b.id == id).context(
-                                "This bootstrap is no longer available. Refresh the list.",
-                            )?;
-                            b.require_ready()?;
-                            configs
-                                .set_agent_bootstrap_default(&environment_id, &id, false)
-                                .await?;
-                        } else {
-                            configs
-                                .clear_agent_bootstrap_default(&environment_id)
-                                .await?;
-                        }
-                        Ok(())
-                    }
-                    .await
-                    .map_err(|e: anyhow::Error| format!("{e:#}"));
-                    let _ = tx.send(Message::BootstrapSelected(environment_id, result));
-                });
-            }
-            Some(Effect::CreateBootstrap(req)) => {
-                if req.snapshot.is_none()
-                    && app.hold_for_ssh_key(HeldConnect::Bootstrap(req.clone()))
-                {
-                    if app.ssh_gate.is_none()
-                        && let Some(form) = app.bootstrap_form.as_mut()
-                    {
-                        form.running = false;
-                        form.error = Some(
-                            "No SSH key found. Run `ssh-keygen -t ed25519`, then retry setup."
-                                .into(),
-                        );
-                    }
-                    continue;
-                }
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let env = req.target.environment_id.clone();
-                    let result = code::bootstrap_setup::create(req, &BootstrapProgress(tx.clone()))
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Message::BootstrapDone(env, result));
                 });
             }
             Some(Effect::Launch(req)) => dispatch_launch(app, req, &tx, &client, &backboard),
@@ -3037,100 +2891,6 @@ fn handle_message(
             app.finish_agent_connect(&agent_id)
                 .or_else(|| app.take_wake_connect())
         }
-        Message::BootstrapDefaultLoaded(env, state) => {
-            app.bootstrap_defaults.insert(env, state);
-            None
-        }
-        Message::BootstrapsLoaded(env, result) => {
-            if let Some(picker) = app
-                .bootstrap_picker
-                .as_mut()
-                .filter(|p| p.target.environment_id == env && p.loading)
-            {
-                picker.loaded(result.clone());
-                if picker.for_launch {
-                    use bootstrap_setup::LaunchChoice;
-                    picker.cursor = match &app.harness_bootstrap {
-                        LaunchChoice::Named(name) => picker
-                            .entries
-                            .iter()
-                            .position(|b| b.name == *name)
-                            .map_or(0, |i| i + 1),
-                        LaunchChoice::None => picker.entries.len() + 1,
-                        LaunchChoice::Default => 0,
-                    };
-                }
-            }
-            if let Some(form) = app
-                .bootstrap_form
-                .as_mut()
-                .filter(|f| f.target.environment_id == env && f.defaults_loading)
-            {
-                match result {
-                    Ok(entries) => {
-                        form.make_default = !entries.iter().any(|b| b.is_default);
-                        form.defaults_loading = false;
-                    }
-                    Err(error) => {
-                        // Keep submission disabled until the user retries with a fresh form.
-                        form.error = Some(format!(
-                            "Could not load the current default: {error}. Press Esc and try again."
-                        ));
-                    }
-                }
-            }
-            None
-        }
-        Message::BootstrapSelected(env, result) => {
-            app.bootstrap_defaults.remove(&env);
-            if let Some(picker) = app
-                .bootstrap_picker
-                .as_mut()
-                .filter(|p| p.target.environment_id == env)
-            {
-                picker.saving = false;
-                match result {
-                    Ok(()) => {
-                        app.bootstrap_picker = None;
-                        app.screen = Screen::Manage;
-                        app.toast("Bootstrap default updated");
-                    }
-                    Err(error) => picker.error = Some(error),
-                }
-            }
-            None
-        }
-        Message::BootstrapStep(text) => {
-            if let Some(form) = app.bootstrap_form.as_mut() {
-                if form.steps.last() != Some(&text) {
-                    form.steps.push(text);
-                }
-            }
-            None
-        }
-        Message::BootstrapDone(env, result) => {
-            app.bootstrap_defaults.remove(&env);
-            if let Some(form) = app
-                .bootstrap_form
-                .as_mut()
-                .filter(|f| f.target.environment_id == env)
-            {
-                form.running = false;
-                match result {
-                    Ok(b) => {
-                        form.finished = true;
-                        form.steps = vec![if b.is_default {
-                            format!("'{}' is your default for new Cloud Agents.", b.name)
-                        } else {
-                            format!("'{}' is ready to use. Your default is unchanged.", b.name)
-                        }];
-                    }
-                    Err(error) => form.error = Some(error),
-                }
-            }
-            start_refresh(app, tx, client, backboard);
-            None
-        }
         Message::LaunchStep(text) => {
             app.loading_step(text);
             None
@@ -3300,12 +3060,6 @@ fn handle_message(
                 then.map(HeldConnect::into_effect)
             }
             Err(message) => {
-                if matches!(then, Some(HeldConnect::Bootstrap(_)))
-                    && let Some(form) = app.bootstrap_form.as_mut()
-                {
-                    form.running = false;
-                    form.error = Some(format!("SSH key registration failed: {message}"));
-                }
                 // Still unregistered: the next connect raises the gate again.
                 // The toast gets the first line; register_ssh_key already maps
                 // the duplicate-fingerprint rejection to something actionable.
@@ -3961,103 +3715,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bootstrap_default_loading_and_selection_stay_in_the_tui() {
-        let target = Target {
-            project_id: "project".into(),
-            project_name: "Demo".into(),
-            environment_id: "env".into(),
-            environment_name: "production".into(),
-        };
-        let mut app = App::new(
-            vec![],
-            Some(target.clone()),
-            Some("claude"),
-            None,
-            None,
-            true,
-        );
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let client = reqwest::Client::new();
-        let stop = StopFlag::default();
-        for has_default in [false, true] {
-            let mut form = bootstrap_setup::Form::new(target.clone(), 0);
-            form.snapshot = Some(bootstrap_setup::Snapshot {
-                agent_id: "vm".into(),
-                agent_name: "selected".into(),
-            });
-            form.defaults_loading = true;
-            app.bootstrap_form = Some(form);
-            app.screen = Screen::BootstrapSetup;
-            let entries = if has_default {
-                vec![crate::controllers::agent_bootstrap::Bootstrap {
-                    id: "saved".into(),
-                    name: "dev".into(),
-                    environment_id: "env".into(),
-                    status: "READY".into(),
-                    failure_reason: None,
-                    updated_at: chrono::Utc::now(),
-                    is_default: true,
-                    source_agent_id: None,
-                    checkpoint_id: None,
-                }]
-            } else {
-                vec![]
-            };
-            handle_message(
-                &mut app,
-                Message::BootstrapsLoaded("env".into(), Ok(entries)),
-                &tx,
-                &client,
-                "unused",
-                &stop,
-            );
-            let form = app.bootstrap_form.as_ref().unwrap();
-            assert_eq!(form.make_default, !has_default);
-            assert!(!form.defaults_loading);
-            assert_eq!(app.screen, Screen::BootstrapSetup);
-        }
-        app.bootstrap_form = None;
-        app.bootstrap_picker = Some(bootstrap_setup::Picker::new(target, false));
-        app.screen = Screen::BootstrapPick;
-        handle_message(
-            &mut app,
-            Message::BootstrapSelected("env".into(), Err("cannot save".into())),
-            &tx,
-            &client,
-            "unused",
-            &stop,
-        );
-        assert_eq!(app.screen, Screen::BootstrapPick);
-        assert_eq!(
-            app.bootstrap_picker.as_ref().unwrap().error.as_deref(),
-            Some("cannot save")
-        );
-        handle_message(
-            &mut app,
-            Message::BootstrapSelected("env".into(), Ok(())),
-            &tx,
-            &client,
-            "unused",
-            &stop,
-        );
-        assert_eq!(app.screen, Screen::Manage);
-        assert!(app.bootstrap_picker.is_none());
-    }
-
-    #[test]
-    fn bootstrap_and_launch_progress_send_stages_without_detail_notes() {
+    fn launch_progress_sends_stages_without_detail_notes() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let progress = ChannelProgress(tx.clone());
-        progress.note("Using bootstrap 'dev'");
+        let progress = ChannelProgress(tx);
+        progress.note("Copied the selected coding agent settings");
         progress.step("Creating a cloud agent");
         assert!(
             matches!(rx.try_recv(), Ok(Message::LaunchStep(s)) if s == "Creating a cloud agent")
         );
-        assert!(rx.try_recv().is_err());
-        let progress = BootstrapProgress(tx);
-        progress.note("Copied the selected coding agent settings");
-        progress.step("Saving checkpoint");
-        assert!(matches!(rx.try_recv(), Ok(Message::BootstrapStep(s)) if s == "Saving checkpoint"));
         assert!(rx.try_recv().is_err());
     }
 

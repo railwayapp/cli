@@ -91,7 +91,7 @@ a terminal session, and `--resume` to resume the most recent Claude conversation
 in a fresh terminal session after sleep or restart.
 
 In the management interface, Option+F toggles the tree. Option+N opens the new-VM
-picker from an existing session, with agent, bootstrap, and project selection.
+picker from an existing session, with agent and project selection.
 It starts with the current VM's project and environment and creates a fresh VM.
 Piped sessions and agent arguments after `--` use the terminal directly.
 
@@ -196,24 +196,12 @@ It works with setup, `connect`, and Codex `desktop-only`.
 ## Reusable VMs and variables
 
 ```sh
-railway ca bootstrap save dev --agent my-box --default
-railway code --codex --bootstrap dev
 railway ca create my-box --from-checkpoint <checkpoint-id>
 ```
 
-`railway ca bootstrap list` shows saved names, capture status, and last-saved
-times. An asterisk marks this machine's default. Use `--environment staging`
-to select another environment or `--json` for structured output.
-
-Bootstraps capture running VMs for reuse. Saving the same name creates a new
-version. Save waits for the capture to finish, and `--default` changes only after
-success. Variables supplied with `--variable` or `--env-file` are saved with the
-bootstrap; explicit variables override matching file entries.
-
-`railway ca bootstrap default dev` selects a ready bootstrap as this machine's default for future VM creation in the environment; existing VMs are
-unaffected. `--no-bootstrap` skips the default.
-`--from-checkpoint` on `ca create` accepts a cloud-agent checkpoint ID and bypasses
-the default bootstrap.
+Railway chooses a bootstrap for each new VM; the CLI does not configure them.
+`--from-checkpoint` on `ca create` accepts a cloud-agent checkpoint ID and
+restores that disk instead.
 
 `--variable` sets creation-time variables and supports comma-separated values,
 repeated flags, and service references such as `DB_URL=postgres.DATABASE_URL` or
@@ -225,7 +213,5 @@ explicitly on `railway code` or `ca start`, `--code-endpoint` and `--code-port`
 require an explicit `--new`, even when the launcher would create a VM by default.
 
 In the `railway ca` main screen, press `n` for a new VM. Below the agent list,
-use the arrow keys and Enter or click to toggle **Use bootstrap**. When enabled,
-**Select Bootstrap** appears below it (`b` opens the list). **Select Project**
-(`p`) chooses the project and environment for this VM, with the saved default
+**Select Project** (`p`) chooses the project and environment for this VM, with the saved default
 project first. This choice does not change your saved default project.

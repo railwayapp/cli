@@ -77,9 +77,8 @@ pub const KEY_HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("⌥o", "open an SSH shell outside the TUI"),
             ("c", "copy an SSH shell command"),
-            ("⌥b / b", "project bootstraps · save selected VM"),
             ("n", "new agent — pick its harness first"),
-            ("⌥n", "new VM · choose agent, bootstrap, and project"),
+            ("⌥n", "new VM · choose agent and project"),
             (
                 "⌥p",
                 "new session from a prompt, on the selected row's agent",
@@ -540,8 +539,6 @@ impl Target {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
-    BootstrapPick,
-    BootstrapSetup,
     /// First-run setup, over the tree.
     Setup,
     /// The ⌥s settings card, over the tree: every preference setup collects,
@@ -721,14 +718,7 @@ pub struct PaneRects {
     pub session_outer: PaneBox,
     /// The new-session prompt box, borders included.
     pub prompt: PaneBox,
-    pub bootstrap: PaneBox,
-    pub bootstrap_card: PaneBox,
-    pub bootstrap_fields: [PaneBox; 5],
-    pub bootstrap_list: PaneBox,
-    pub bootstrap_list_offset: usize,
     pub harness_list: PaneBox,
-    pub harness_bootstrap: PaneBox,
-    pub harness_use_bootstrap: PaneBox,
     pub harness_project: PaneBox,
     /// The header's session tabs, drawn only while the pane is maximized. A
     /// fixed array so this stays `Copy`; sessions past the cap keep their
@@ -1201,7 +1191,6 @@ pub struct SshKeyOffer {
 /// A connect held back until the SSH key question is answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldConnect {
-    Bootstrap(super::bootstrap_setup::Request),
     Launch(LaunchRequest),
     OpenShell {
         agent_id: String,
@@ -1220,7 +1209,6 @@ impl HeldConnect {
     pub fn into_effect(self) -> Effect {
         match self {
             HeldConnect::Launch(req) => Effect::Launch(req),
-            HeldConnect::Bootstrap(req) => Effect::CreateBootstrap(req),
             HeldConnect::OpenShell {
                 agent_id,
                 agent_name,
@@ -1292,14 +1280,6 @@ pub enum Effect {
     Archive {
         agent_id: String,
         archived: bool,
-    },
-    CreateBootstrap(super::bootstrap_setup::Request),
-    LoadBootstraps {
-        environment_id: String,
-    },
-    SelectBootstrap {
-        environment_id: String,
-        id: Option<String>,
     },
     /// Fetch this environment's agents; the result comes back via
     /// [`App::agents_loaded`].
@@ -1465,10 +1445,6 @@ pub struct App {
     pub target_pick: Option<TargetPicker>,
     /// What has been typed into whichever list is open.
     pub list_filter: super::picker::ListFilter,
-    pub bootstrap_form: Option<super::bootstrap_setup::Form>,
-    pub bootstrap_picker: Option<super::bootstrap_setup::Picker>,
-    pub bootstrap_defaults:
-        std::collections::BTreeMap<String, super::bootstrap_setup::DefaultState>,
     /// An explicitly selected existing VM; None creates a fresh VM.
     pub harness_pick_agent: Option<String>,
     pub harness_pick_connect: bool,
@@ -1492,9 +1468,7 @@ pub struct App {
     /// ⌥n's picker cursor while [`Screen::HarnessPick`] is up.
     pub harness_pick: Option<usize>,
     pub harness_pick_target: Option<Target>,
-    pub harness_bootstrap: super::bootstrap_setup::LaunchChoice,
-    pub harness_use_bootstrap: bool,
-    /// 0: agent list, 1: checkbox, 2: bootstrap selector, 3: project selector.
+    /// 0: agent list, 1: project selector.
     pub harness_field: usize,
     /// ⌥p's draft while [`Screen::ManagePrompt`] is up.
     pub manage_prompt: Option<String>,
@@ -1748,13 +1722,8 @@ impl App {
             known_environments: Vec::new(),
             target_pick: None,
             list_filter: Default::default(),
-            bootstrap_form: None,
-            bootstrap_picker: None,
-            bootstrap_defaults: Default::default(),
             harness_pick: None,
             harness_pick_target: None,
-            harness_bootstrap: Default::default(),
-            harness_use_bootstrap: true,
             harness_field: 0,
             harness_pick_agent: None,
             harness_pick_connect: false,
@@ -1866,7 +1835,7 @@ impl App {
     }
 
     /// A project action uses that row's environment, never an unrelated prompt target.
-    pub fn bootstrap_target(&self) -> Option<Target> {
+    pub fn row_target(&self) -> Option<Target> {
         let kind = self.selected_row()?.kind;
         if let RowKind::Project(w, p) = kind {
             let project = self.tree.get(w)?.projects.get(p)?;
@@ -1886,228 +1855,6 @@ impl App {
             return self.target.clone();
         }
         None
-    }
-
-    pub fn start_bootstrap_setup(&mut self) {
-        if self.loading.active {
-            return;
-        }
-        if let Some(target) = self.bootstrap_target() {
-            let mut form = super::bootstrap_setup::Form::new(target, self.harness);
-            form.return_to_prompt = self.launcher_selected();
-            self.bootstrap_form = Some(form);
-            self.screen = Screen::BootstrapSetup;
-        }
-    }
-
-    pub fn start_bootstrap_picker(&mut self) -> Option<Effect> {
-        if self.loading.active {
-            return None;
-        }
-        let target = self.bootstrap_target()?;
-        let env = target.environment_id.clone();
-        self.bootstrap_picker = Some(super::bootstrap_setup::Picker::new(
-            target,
-            self.launcher_selected(),
-        ));
-        self.screen = Screen::BootstrapPick;
-        Some(Effect::LoadBootstraps {
-            environment_id: env,
-        })
-    }
-
-    fn save_vm_bootstrap(&mut self, w: usize, p: usize, e: usize, a: usize) -> Option<Effect> {
-        let env = &self.tree[w].projects[p].envs[e];
-        let agent = env.agents_vec().get(a)?;
-        if agent.status != "running" {
-            self.status = "Wake the VM before saving a bootstrap".into();
-            return None;
-        }
-        let mut form = super::bootstrap_setup::Form::new(self.target_at((w, p, e))?, self.harness);
-        form.snapshot = Some(super::bootstrap_setup::Snapshot {
-            agent_id: agent.id.clone(),
-            agent_name: agent.name.clone(),
-        });
-        form.return_to_prompt = false;
-        form.defaults_loading = true;
-        let environment_id = env.id.clone();
-        self.bootstrap_form = Some(form);
-        self.screen = Screen::BootstrapSetup;
-        Some(Effect::LoadBootstraps { environment_id })
-    }
-
-    fn open_bootstraps(&mut self) -> Option<Effect> {
-        if self.loading.active {
-            return None;
-        }
-        if self.focus == ManageFocus::Session
-            && self.screen == Screen::Manage
-            && self.active.is_some()
-        {
-            let id = self.active_session()?.agent_id.clone();
-            let path = self.tree.iter().enumerate().find_map(|(w, ws)| {
-                ws.projects.iter().enumerate().find_map(|(p, project)| {
-                    project.envs.iter().enumerate().find_map(|(e, env)| {
-                        env.agents_vec()
-                            .iter()
-                            .position(|agent| agent.id == id)
-                            .map(|a| (w, p, e, a))
-                    })
-                })
-            });
-            if let Some((w, p, e, a)) = path {
-                return self.save_vm_bootstrap(w, p, e, a);
-            }
-            self.toast_error("The VM's project is unavailable. Refresh the tree and try again.");
-            return None;
-        }
-        if let Some(
-            RowKind::Agent(w, p, e, a)
-            | RowKind::Session(w, p, e, a, _)
-            | RowKind::Thread(w, p, e, a, _),
-        ) = self.selected_row().map(|row| row.kind)
-        {
-            return self.save_vm_bootstrap(w, p, e, a);
-        }
-        if self.launcher_selected()
-            && self.target.as_ref().is_some_and(|t| {
-                matches!(
-                    self.bootstrap_defaults.get(&t.environment_id),
-                    Some(super::bootstrap_setup::DefaultState::Missing)
-                )
-            })
-        {
-            self.start_bootstrap_setup();
-            None
-        } else {
-            self.start_bootstrap_picker()
-        }
-    }
-
-    fn choose_bootstrap(&mut self) -> Option<Effect> {
-        use super::bootstrap_setup::LaunchChoice;
-        let picker = self.bootstrap_picker.as_mut()?;
-        if picker.loading || picker.saving {
-            return None;
-        }
-        let none = picker.cursor == picker.no_default_index();
-        if picker.for_launch {
-            self.harness_bootstrap = if picker.cursor == 0 {
-                LaunchChoice::Default
-            } else if none {
-                LaunchChoice::None
-            } else {
-                let b = picker.entry_at(picker.cursor)?;
-                if let Err(error) = b.require_ready() {
-                    picker.error = Some(error.to_string());
-                    return None;
-                }
-                LaunchChoice::Named(b.name.clone())
-            };
-            self.harness_use_bootstrap = !matches!(self.harness_bootstrap, LaunchChoice::None);
-            if !self.harness_use_bootstrap && self.harness_field == 2 {
-                self.harness_field = 1;
-            }
-            self.bootstrap_picker = None;
-            self.screen = Screen::HarnessPick;
-            return None;
-        }
-        if picker.cursor == picker.create_index() {
-            let mut form = super::bootstrap_setup::Form::new(picker.target.clone(), self.harness);
-            form.return_to_prompt = picker.return_to_prompt;
-            form.back_to_picker = true;
-            self.bootstrap_form = Some(form);
-            self.screen = Screen::BootstrapSetup;
-            return None;
-        }
-        let id = if none {
-            None
-        } else {
-            let b = picker.entry_at(picker.cursor)?;
-            if let Err(error) = b.require_ready() {
-                picker.error = Some(error.to_string());
-                return None;
-            }
-            Some(b.id.clone())
-        };
-        picker.saving = true;
-        picker.error = None;
-        Some(Effect::SelectBootstrap {
-            environment_id: picker.target.environment_id.clone(),
-            id,
-        })
-    }
-
-    fn open_launch_bootstraps(&mut self) -> Option<Effect> {
-        if self.harness_pick_agent.is_some() {
-            return None;
-        }
-        let target = self.harness_pick_target.clone()?;
-        let env = target.environment_id.clone();
-        let mut picker = super::bootstrap_setup::Picker::new(target, false);
-        picker.for_launch = true;
-        self.bootstrap_picker = Some(picker);
-        self.screen = Screen::BootstrapPick;
-        Some(Effect::LoadBootstraps {
-            environment_id: env,
-        })
-    }
-
-    fn on_key_bootstrap_picker(&mut self, key: KeyEvent) -> Option<Effect> {
-        let picker = self.bootstrap_picker.as_mut()?;
-        if picker.saving {
-            return None;
-        }
-        match key.code {
-            KeyCode::Esc => {
-                self.screen = if picker.for_launch {
-                    Screen::HarnessPick
-                } else {
-                    Screen::Manage
-                };
-                self.bootstrap_picker = None;
-            }
-            KeyCode::Char('n') if !picker.for_launch => {
-                let target = picker.target.clone();
-                self.bootstrap_picker = None;
-                self.begin_harness_pick(target, None);
-            }
-            KeyCode::Down | KeyCode::Char('j') if !picker.loading => {
-                picker.cursor = (picker.cursor + 1) % (picker.entries.len() + 2);
-            }
-            KeyCode::Up | KeyCode::Char('k') if !picker.loading => {
-                picker.cursor =
-                    (picker.cursor + picker.entries.len() + 1) % (picker.entries.len() + 2);
-            }
-            KeyCode::Char('r') if !picker.loading => {
-                picker.loading = true;
-                picker.error = None;
-                return Some(Effect::LoadBootstraps {
-                    environment_id: picker.target.environment_id.clone(),
-                });
-            }
-            KeyCode::Enter => return self.choose_bootstrap(),
-            _ => {}
-        }
-        None
-    }
-
-    fn on_key_bootstrap_setup(&mut self, key: KeyEvent) -> Option<Effect> {
-        use super::bootstrap_setup::Action;
-        match self.bootstrap_form.as_mut()?.on_key(key) {
-            Action::None => None,
-            Action::Close => {
-                let form = self.bootstrap_form.take()?;
-                if form.back_to_picker && !form.finished {
-                    self.screen = Screen::BootstrapPick;
-                } else {
-                    self.bootstrap_picker = None;
-                    self.screen = Screen::Manage;
-                }
-                None
-            }
-            Action::Submit(req) => Some(Effect::CreateBootstrap(*req)),
-        }
     }
 
     /// Open the target chooser over the tree.
@@ -2162,11 +1909,6 @@ impl App {
                 if self.harness_pick.is_some() {
                     self.screen = Screen::HarnessPick;
                     if let Some(target) = picked {
-                        if self.harness_pick_target.as_ref().map(|t| &t.environment_id)
-                            != Some(&target.environment_id)
-                        {
-                            self.harness_bootstrap = Default::default();
-                        }
                         self.harness_pick_target = Some(target);
                     }
                     return None;
@@ -4039,36 +3781,12 @@ impl App {
                     then: gate.then,
                 }),
                 _ => {
-                    if matches!(&gate.then, Some(HeldConnect::Bootstrap(_)))
-                        && let Some(form) = self.bootstrap_form.as_mut()
-                    {
-                        form.running = false;
-                        form.error = Some(
-                            "Setup cancelled before creating a VM: an SSH key must be registered."
-                                .into(),
-                        );
-                    }
                     if gate.then.is_some() {
                         self.toast_error("Cancelled — connecting needs a registered SSH key");
                     }
                     None
                 }
             };
-        }
-
-        // Creation owns the screen until checkpoint capture and VM cleanup finish.
-        if self.screen == Screen::BootstrapSetup {
-            return self.on_key_bootstrap_setup(key);
-        }
-        if self.screen == Screen::BootstrapPick {
-            return self.on_key_bootstrap_picker(key);
-        }
-        if self.screen == Screen::Manage
-            && self.focus == ManageFocus::Tree
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B'))
-        {
-            return self.open_bootstraps();
         }
 
         // A focused session owns the keyboard: Ctrl-C must interrupt the agent,
@@ -4118,16 +3836,16 @@ impl App {
             // half the time you press it. The costs, all in a shell: ⌥f is
             // Meta-f (forward-word), ⌥n and ⌥p are Meta-n / Meta-p (the
             // non-incremental history searches, which few people bind and
-            // both harnesses ignore), and ⌥r is Meta-r (revert-line). ⌥b
-            // saves this VM as a bootstrap; ⌥o opens its SSH shell, and ⌥t
-            // selects a target project for new work.
+            // both harnesses ignore), and ⌥r is Meta-r (revert-line). ⌥o
+            // opens its SSH shell, and ⌥t selects a target project for new
+            // work.
             // Readline leaves Meta-] and Meta-[ unbound, bash binds Meta-{
             // only to the rarely-reached complete-into-braces, and `^]`
             // (character-search) is untouched because only the Meta forms are
             // claimed. Nothing else is intercepted — ⌥s still reaches the
             // agent from here.
             if let Some(chord) = alt_chord(&key)
-                && matches!(chord, 'b' | 'o' | 't' | 'f' | 'n' | 'p' | 'r' | ']' | '[')
+                && matches!(chord, 'o' | 't' | 'f' | 'n' | 'p' | 'r' | ']' | '[')
             {
                 return self.alt_action(chord);
             }
@@ -4207,8 +3925,6 @@ impl App {
         }
         self.status.clear();
         match self.screen {
-            Screen::BootstrapSetup => self.on_key_bootstrap_setup(key),
-            Screen::BootstrapPick => self.on_key_bootstrap_picker(key),
             Screen::Setup => self.on_key_wizard(key),
             Screen::Settings => self.on_key_settings(key),
             Screen::TargetPick => self.on_key_target_pick(key),
@@ -4253,11 +3969,6 @@ impl App {
             .filter(|c| *c == '\n' || !c.is_control())
             .collect();
         match self.screen {
-            Screen::BootstrapSetup => {
-                if let Some(form) = self.bootstrap_form.as_mut() {
-                    form.paste(&text);
-                }
-            }
             Screen::Manage if self.new_session_selected() && !self.shell_selected() => {
                 self.prompt_insert_str(&text);
             }
@@ -4518,13 +4229,7 @@ impl App {
             && !shift
             && !self.keys_open
             && self.confirm.is_none()
-            && matches!(
-                self.screen,
-                Screen::Manage
-                    | Screen::BootstrapSetup
-                    | Screen::BootstrapPick
-                    | Screen::HarnessPick
-            )
+            && matches!(self.screen, Screen::Manage | Screen::HarnessPick)
             && self.panes.sidebar_divider.contains(col, row)
         {
             self.sidebar_drag = Some(SidebarDrag {
@@ -4541,95 +4246,15 @@ impl App {
         }
         if self.screen == Screen::HarnessPick {
             if kind == MouseAction::Down {
-                if self.panes.harness_use_bootstrap.contains(col, row) {
+                if self.panes.harness_project.contains(col, row) {
                     self.harness_field = 1;
-                    self.toggle_launch_bootstrap();
-                } else if self.panes.harness_project.contains(col, row) {
-                    self.harness_field = 3;
                     self.start_target_pick();
-                } else if self.panes.harness_bootstrap.contains(col, row) {
-                    return self.open_launch_bootstraps();
                 } else if self.panes.harness_list.contains(col, row) {
                     let visible = harness_picker_indices(self.harness_pick?);
                     if let Some(index) = visible.get((row - self.panes.harness_list.y) as usize) {
                         self.harness_field = 0;
                         self.harness_pick = Some(*index);
                     }
-                }
-            }
-            return None;
-        }
-        if self.screen == Screen::BootstrapSetup {
-            let form = self.bootstrap_form.as_mut()?;
-            if form.running {
-                return None;
-            }
-            if form.finished {
-                if kind == MouseAction::Down && self.panes.bootstrap_fields[0].contains(col, row) {
-                    return self
-                        .on_key_bootstrap_setup(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                }
-                return None;
-            }
-            if kind == MouseAction::Down {
-                if let Some(index) = self
-                    .panes
-                    .bootstrap_fields
-                    .iter()
-                    .position(|r| r.contains(col, row))
-                {
-                    form.field = index;
-                    if index == form.default_field() || index == form.submit_field() {
-                        return self.on_key_bootstrap_setup(KeyEvent::new(
-                            KeyCode::Enter,
-                            KeyModifiers::NONE,
-                        ));
-                    }
-                    if index == 2 && form.snapshot.is_none() {
-                        return self.on_key_bootstrap_setup(KeyEvent::new(
-                            KeyCode::Right,
-                            KeyModifiers::NONE,
-                        ));
-                    }
-                    let field_box = self.panes.bootstrap_fields[index];
-                    if let Some((value, cursor)) = form.text() {
-                        let width = field_box.w.saturating_sub(4) as usize;
-                        let start = super::bootstrap_setup::text_start(value, *cursor, width);
-                        let clicked = col.saturating_sub(field_box.x + 2) as usize;
-                        let mut used = 0;
-                        *cursor = value.len();
-                        for (i, c) in value[start..].char_indices() {
-                            used += console::measure_text_width(&c.to_string());
-                            if used > clicked {
-                                *cursor = start + i;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-        if self.screen == Screen::BootstrapPick {
-            let picker = self.bootstrap_picker.as_mut()?;
-            if picker.loading || picker.saving {
-                return None;
-            }
-            if self.panes.bootstrap_list.contains(col, row) {
-                match kind {
-                    MouseAction::Down => {
-                        let index = self.panes.bootstrap_list_offset
-                            + (row - self.panes.bootstrap_list.y) as usize;
-                        if index < picker.entries.len() + 2 {
-                            picker.cursor = index;
-                            return self.choose_bootstrap();
-                        }
-                    }
-                    MouseAction::ScrollUp => picker.cursor = picker.cursor.saturating_sub(1),
-                    MouseAction::ScrollDown => {
-                        picker.cursor = (picker.cursor + 1).min(picker.entries.len() + 1)
-                    }
-                    _ => {}
                 }
             }
             return None;
@@ -4662,9 +4287,6 @@ impl App {
                 None
             }
             MouseAction::Down => {
-                if self.panes.bootstrap.contains(col, row) {
-                    return self.open_bootstraps();
-                }
                 // A click clears the status line, the same as a keypress
                 // (see on_key): the message answered the previous gesture,
                 // and whatever this click means sets a fresh one — clicking
@@ -6904,10 +6526,6 @@ impl App {
             'o' if self.screen == Screen::Manage && self.confirm.is_none() && !self.keys_open => {
                 self.open_shell()
             }
-            'b' if self.screen == Screen::Manage && self.confirm.is_none() && !self.keys_open => {
-                self.open_bootstraps()
-            }
-            'b' if self.screen == Screen::HarnessPick => self.open_launch_bootstraps(),
             't' => {
                 self.start_target_pick();
                 None
@@ -7462,7 +7080,7 @@ impl App {
                 if self.loading.active {
                     return None;
                 }
-                if let Some(target) = self.bootstrap_target().or_else(|| self.target.clone()) {
+                if let Some(target) = self.row_target().or_else(|| self.target.clone()) {
                     self.begin_harness_pick(target, None);
                 } else {
                     self.start_target_pick();
@@ -7521,7 +7139,6 @@ impl App {
             }
             // Lifecycle. Sleep and wake are reversible and act immediately;
             // delete takes the disk with it, so it asks first.
-            KeyCode::Char('b') => self.open_bootstraps(),
             KeyCode::Char('s') => self.agent_op(AgentOp::Sleep),
             KeyCode::Char('w') => self.agent_op(AgentOp::Wake),
             KeyCode::Char('d') => self.agent_op(AgentOp::Delete),
@@ -7624,8 +7241,6 @@ impl App {
         self.harness_pick_target = Some(target);
         self.harness_pick_agent = agent_id;
         self.harness_pick = Some(self.harness);
-        self.harness_bootstrap = Default::default();
-        self.harness_use_bootstrap = true;
         self.harness_field = 0;
         self.screen = Screen::HarnessPick;
     }
@@ -7664,31 +7279,11 @@ impl App {
         None
     }
 
-    fn toggle_launch_bootstrap(&mut self) {
-        use super::bootstrap_setup::LaunchChoice;
-        self.harness_use_bootstrap = !self.harness_use_bootstrap;
-        if !self.harness_use_bootstrap && self.harness_field == 2 {
-            self.harness_field = 1;
-        }
-        if self.harness_use_bootstrap && self.harness_bootstrap == LaunchChoice::None {
-            self.harness_bootstrap = LaunchChoice::Default;
-        }
-    }
-
     /// Choose an agent for a new VM (`n` / `⌥n`) or an existing connection.
     fn on_key_harness_pick(&mut self, key: KeyEvent) -> Option<Effect> {
-        if self.harness_pick_agent.is_none() {
-            if key.code == KeyCode::Char('p') {
-                self.start_target_pick();
-                return None;
-            }
-            if key.code == KeyCode::Char('b') {
-                return self.open_launch_bootstraps();
-            }
-            if key.code == KeyCode::Char(' ') {
-                self.toggle_launch_bootstrap();
-                return None;
-            }
+        if self.harness_pick_agent.is_none() && key.code == KeyCode::Char('p') {
+            self.start_target_pick();
+            return None;
         }
         let cursor = self.harness_pick?;
         let visible = harness_picker_indices(cursor);
@@ -7696,28 +7291,12 @@ impl App {
         if self.harness_pick_agent.is_none() && self.harness_field > 0 {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.harness_field = if self.harness_field == 3 && !self.harness_use_bootstrap {
-                        1
-                    } else {
-                        self.harness_field - 1
-                    };
+                    self.harness_field = 0;
                     return None;
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.harness_field = if self.harness_field == 1 && !self.harness_use_bootstrap {
-                        3
-                    } else {
-                        (self.harness_field + 1).min(3)
-                    };
-                    return None;
-                }
+                KeyCode::Down | KeyCode::Char('j') => return None,
                 KeyCode::Enter => {
-                    match self.harness_field {
-                        1 => self.toggle_launch_bootstrap(),
-                        2 => return self.open_launch_bootstraps(),
-                        3 => self.start_target_pick(),
-                        _ => {}
-                    }
+                    self.start_target_pick();
                     return None;
                 }
                 _ => {}
@@ -7737,7 +7316,6 @@ impl App {
                 None
             }
             KeyCode::Enter => {
-                use super::bootstrap_setup::LaunchChoice;
                 let picked = cursor.min(HARNESSES.len() - 1);
                 let connecting = std::mem::take(&mut self.harness_pick_connect);
                 if !connecting {
@@ -7771,21 +7349,7 @@ impl App {
                         HARNESSES[picked].into(),
                     );
                 }
-                let mut base = crate::commands::code::LaunchArgs::default();
-                if !existing {
-                    let choice = if self.harness_use_bootstrap {
-                        self.harness_bootstrap.clone()
-                    } else {
-                        LaunchChoice::None
-                    };
-                    base.set_bootstrap_choice(
-                        match &choice {
-                            LaunchChoice::Named(name) => Some(name.clone()),
-                            _ => None,
-                        },
-                        matches!(choice, LaunchChoice::None),
-                    );
-                }
+                let base = crate::commands::code::LaunchArgs::default();
                 self.harness_pick = None;
                 self.screen = Screen::Manage;
                 Some(Effect::Launch(LaunchRequest {
@@ -8524,7 +8088,7 @@ fn project_agent_count(project: &ProjectNode) -> usize {
 /// Everywhere else the unshifted chord is simply absent — it can go dead, but
 /// never misfire.
 fn alt_chord(key: &KeyEvent) -> Option<char> {
-    const ACTIONS: &[char] = &['b', 'o', 't', 'f', 's', 'n', 'p', 'r', ']', '['];
+    const ACTIONS: &[char] = &['o', 't', 'f', 's', 'n', 'p', 'r', ']', '['];
     if key.modifiers.contains(KeyModifiers::ALT) {
         if let KeyCode::Char(c) = key.code {
             let c = match c.to_ascii_lowercase() {
@@ -8544,7 +8108,6 @@ fn alt_chord(key: &KeyEvent) -> Option<char> {
     // nothing until the next keystroke, so without Meta it simply doesn't
     // exist — the same trade ⌥[ documents above.
     match key.code {
-        KeyCode::Char('∫') => Some('b'),
         KeyCode::Char('ø') | KeyCode::Char('Ø') => Some('o'),
         KeyCode::Char('†') | KeyCode::Char('‡') => Some('t'),
         KeyCode::Char('ƒ') => Some('f'),
@@ -8829,81 +8392,6 @@ pub(crate) mod tests {
         a.machines_expanded = Some(true);
         a.others_expanded = Some(true);
         a
-    }
-
-    #[test]
-    fn bootstrap_shortcut_reopens_picker_and_create_preserves_the_prompt() {
-        let mut a = app();
-        a.target = a.target_at((0, 0, 0));
-        a.prompt = "Keep this draft".into();
-        a.bootstrap_defaults.insert(
-            "env_prod".into(),
-            super::super::bootstrap_setup::DefaultState::Ready("dev".into()),
-        );
-        assert_eq!(
-            a.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-            Some(Effect::LoadBootstraps {
-                environment_id: "env_prod".into()
-            })
-        );
-        assert_eq!(a.screen, Screen::BootstrapPick);
-        let picker = a.bootstrap_picker.as_mut().unwrap();
-        picker.loaded(Ok(vec![]));
-        picker.cursor = picker.create_index();
-        a.on_key(key(KeyCode::Enter));
-        assert_eq!(a.screen, Screen::BootstrapSetup);
-        assert!(a.bootstrap_form.as_ref().unwrap().return_to_prompt);
-        a.on_key(key(KeyCode::Esc));
-        assert_eq!(a.screen, Screen::BootstrapPick);
-        a.on_key(key(KeyCode::Esc));
-        assert_eq!(a.screen, Screen::Manage);
-        assert_eq!(a.prompt, "Keep this draft");
-    }
-
-    #[test]
-    fn bootstrap_setup_preserves_prompt_harness_and_target_until_finished() {
-        let mut a = app();
-        a.target = Some(Target {
-            project_id: "proj_1".into(),
-            project_name: "Demo".into(),
-            environment_id: "env_prod".into(),
-            environment_name: "production".into(),
-        });
-        a.prompt = "Fix the bug".into();
-        let harness = a.harness;
-        a.start_bootstrap_setup();
-        let form = a.bootstrap_form.as_mut().unwrap();
-        form.name = "dev".into();
-        form.repo = "railwayapp/cli".into();
-        form.harness = 0;
-        form.field = form.submit_field();
-        let Some(Effect::CreateBootstrap(req)) = a.on_key(key(KeyCode::Enter)) else {
-            panic!("expected setup");
-        };
-        assert_eq!(req.harness, "railway");
-        assert_eq!(req.target.environment_id, "env_prod");
-        for event in [
-            key(KeyCode::Enter),
-            key(KeyCode::Esc),
-            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ] {
-            assert!(a.on_key(event).is_none());
-            assert_eq!(a.screen, Screen::BootstrapSetup);
-        }
-        let form = a.bootstrap_form.as_mut().unwrap();
-        form.running = false;
-        form.finished = true;
-        a.on_key(key(KeyCode::Enter));
-        assert_eq!(a.screen, Screen::Manage);
-        assert_eq!(a.prompt, "Fix the bug");
-        assert_eq!(a.harness, harness);
-        let Some(Effect::Launch(req)) = a.on_key(key(KeyCode::Enter)) else {
-            panic!("expected launch");
-        };
-        assert_eq!(req.harness, "claude");
-        assert_eq!(req.prompt.as_deref(), Some("Fix the bug"));
-        assert!(req.force_new);
     }
 
     /// One workspace, four projects, deliberately out of alphabetical order.
@@ -12494,39 +11982,6 @@ pub(crate) mod tests {
         assert!(a.pending_select.is_none(), "consumed once it lands");
     }
 
-    #[test]
-    fn bootstrap_form_targets_the_selected_vm() {
-        let mut a = loaded_app();
-        a.cursor = a
-            .rows()
-            .iter()
-            .position(|r| r.label == "nimble-otter")
-            .unwrap();
-        assert_eq!(
-            a.on_key(key(KeyCode::Char('b'))),
-            Some(Effect::LoadBootstraps {
-                environment_id: "env_prod".into()
-            })
-        );
-        assert_eq!(a.screen, Screen::BootstrapSetup);
-        let form = a.bootstrap_form.as_ref().unwrap();
-        assert_eq!(form.snapshot.as_ref().unwrap().agent_id, "ca_1");
-        assert!(!form.return_to_prompt);
-        a.on_key(key(KeyCode::Esc));
-        assert!(a.ops.is_empty());
-        a.agents_loaded(
-            (0, 0, 0),
-            Ok(vec![agent("ca_1", "nimble-otter", "sleeping")]),
-        );
-        a.cursor = a
-            .rows()
-            .iter()
-            .position(|r| r.label == "nimble-otter")
-            .unwrap();
-        assert_eq!(a.on_key(key(KeyCode::Char('b'))), None);
-        assert!(a.status.contains("Wake"));
-    }
-
     /// Delete asks first; anything but `y` cancels. A mistyped key must never
     /// be read as consent to destroy a disk.
     #[test]
@@ -13604,10 +13059,8 @@ pub(crate) mod tests {
         a.harness_pick = Some(HARNESSES.len() - 1);
         a.on_key(key(KeyCode::Down));
         assert_eq!(a.harness_field, 1);
-        a.on_key(key(KeyCode::Enter));
-        assert!(!a.harness_use_bootstrap);
         a.on_key(key(KeyCode::Down));
-        assert_eq!(a.harness_field, 3);
+        assert_eq!(a.harness_field, 1, "the project selector is the last field");
         a.on_key(key(KeyCode::Enter));
         assert_eq!(a.screen, Screen::TargetPick);
         assert_eq!(
@@ -13621,12 +13074,9 @@ pub(crate) mod tests {
             .position(|t| t.project_id != original.project_id)
             .unwrap();
         let chosen = picker.options[picker.cursor].clone();
-        a.harness_bootstrap =
-            super::super::bootstrap_setup::LaunchChoice::Named("old-project".into());
         assert_eq!(a.on_key(key(KeyCode::Enter)), None);
         assert_eq!(a.screen, Screen::HarnessPick);
         assert_eq!(a.harness_pick_target, Some(chosen.clone()));
-        assert_eq!(a.harness_bootstrap, Default::default());
         assert_eq!(
             a.default_project.as_deref(),
             Some(original.project_id.as_str())
@@ -13635,19 +13085,7 @@ pub(crate) mod tests {
         a.on_key(key(KeyCode::Esc));
         assert_eq!(a.harness_pick_target, Some(chosen.clone()));
         a.on_key(key(KeyCode::Up));
-        assert_eq!(a.harness_field, 1);
-        a.on_key(key(KeyCode::Enter));
-        a.on_key(key(KeyCode::Down));
-        assert_eq!(a.harness_field, 2);
-        assert_eq!(
-            a.on_key(key(KeyCode::Enter)),
-            Some(Effect::LoadBootstraps {
-                environment_id: chosen.environment_id.clone(),
-            })
-        );
-        a.on_key(key(KeyCode::Esc));
-        a.on_key(key(KeyCode::Up));
-        a.on_key(key(KeyCode::Up));
+        assert_eq!(a.harness_field, 0);
         let Some(Effect::Launch(req)) = a.on_key(key(KeyCode::Enter)) else {
             panic!("expected launch")
         };
@@ -13693,83 +13131,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn n_on_a_vm_creates_a_fresh_vm_and_supports_launch_bootstrap_overrides() {
-        use super::super::bootstrap_setup::LaunchChoice;
-        for choice in [
-            LaunchChoice::Default,
-            LaunchChoice::Named("dev".into()),
-            LaunchChoice::None,
-        ] {
-            let mut a = loaded_app();
-            a.cursor = a
-                .rows()
-                .iter()
-                .position(|r| matches!(r.kind, RowKind::Agent(..)))
-                .unwrap();
-            assert_eq!(a.on_key(key(KeyCode::Char('n'))), None);
-            assert_eq!(a.screen, Screen::HarnessPick);
-            assert_eq!(a.harness_pick_agent, None);
-            a.harness_bootstrap = choice.clone();
-            let Some(Effect::Launch(req)) = a.on_key(key(KeyCode::Enter)) else {
-                panic!("expected new VM")
-            };
-            assert!(req.force_new);
-            assert!(!req.new_session);
-            assert_eq!(req.agent_id, None);
-            assert_eq!(req.environment_id, "env_prod");
-            let mut expected = crate::commands::code::LaunchArgs::default();
-            expected.set_bootstrap_choice(
-                match &choice {
-                    LaunchChoice::Named(name) => Some(name.clone()),
-                    _ => None,
-                },
-                choice == LaunchChoice::None,
-            );
-            assert_eq!(*req.base, expected);
-        }
-    }
-
-    #[test]
-    fn project_bootstrap_picker_n_opens_new_vm_and_clean_vm_can_be_toggled() {
-        use super::super::bootstrap_setup::LaunchChoice;
+    fn n_on_a_vm_creates_a_fresh_vm_without_choosing_a_bootstrap() {
         let mut a = loaded_app();
-        a.tree[0].projects[0].envs[0].agents = Load::Loaded(vec![]);
         a.cursor = a
             .rows()
             .iter()
-            .position(|r| matches!(r.kind, RowKind::Project(..)))
+            .position(|r| matches!(r.kind, RowKind::Agent(..)))
             .unwrap();
-        a.on_key(key(KeyCode::Char('b')));
-        let target = a.bootstrap_picker.as_ref().unwrap().target.clone();
-        a.on_key(key(KeyCode::Char('n')));
+        assert_eq!(a.on_key(key(KeyCode::Char('n'))), None);
         assert_eq!(a.screen, Screen::HarnessPick);
-        assert_eq!(a.harness_pick_target, Some(target));
-        assert!(matches!(
-            a.on_key(key(KeyCode::Char('b'))),
-            Some(Effect::LoadBootstraps { .. })
-        ));
-        let picker = a.bootstrap_picker.as_mut().unwrap();
-        assert!(picker.for_launch);
-        picker.loaded(Ok(vec![]));
-        picker.cursor = 1; // clean VM is the final item
-        assert_eq!(
-            a.on_key(key(KeyCode::Enter)),
-            None,
-            "launch choice must not set the project default"
-        );
-        assert_eq!(a.screen, Screen::HarnessPick);
-        assert!(!a.harness_use_bootstrap);
-        assert_eq!(a.harness_bootstrap, LaunchChoice::None);
-        a.on_key(key(KeyCode::Char(' ')));
-        assert!(a.harness_use_bootstrap);
-        assert_eq!(a.harness_bootstrap, LaunchChoice::Default);
-        a.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(a.harness_pick_agent, None);
         let Some(Effect::Launch(req)) = a.on_key(key(KeyCode::Enter)) else {
             panic!("expected new VM")
         };
-        let mut expected = crate::commands::code::LaunchArgs::default();
-        expected.set_bootstrap_choice(None, true);
-        assert_eq!(*req.base, expected);
+        assert!(req.force_new);
+        assert!(!req.new_session);
+        assert_eq!(req.agent_id, None);
+        assert_eq!(req.environment_id, "env_prod");
+        assert_eq!(*req.base, crate::commands::code::LaunchArgs::default());
     }
 
     /// ⌥p floats the menu's prompt box over the tree: type, shift+tab to
@@ -14386,92 +13765,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn option_b_uses_the_bootstrap_action_in_each_context() {
-        for chord in [alt('b'), alt('B'), key(KeyCode::Char('∫')), ctrl('b')] {
-            let mut a = loaded_app();
-            a.cursor = a
-                .rows()
-                .iter()
-                .position(|r| matches!(r.kind, RowKind::Agent(..)))
-                .unwrap();
-            assert!(matches!(
-                a.on_key(chord),
-                Some(Effect::LoadBootstraps { .. })
-            ));
-            assert_eq!(a.screen, Screen::BootstrapSetup);
-            assert_eq!(
-                a.bootstrap_form
-                    .as_ref()
-                    .unwrap()
-                    .snapshot
-                    .as_ref()
-                    .unwrap()
-                    .agent_id,
-                "ca_1"
-            );
-
-            let mut a = loaded_app();
-            a.tree[0].projects[0].envs[0].agents = Load::Loaded(vec![]);
-            a.cursor = a
-                .rows()
-                .iter()
-                .position(|r| matches!(r.kind, RowKind::Project(..)))
-                .unwrap();
-            assert!(matches!(
-                a.on_key(chord),
-                Some(Effect::LoadBootstraps { .. })
-            ));
-            assert_eq!(a.screen, Screen::BootstrapPick);
-            assert!(!a.bootstrap_picker.as_ref().unwrap().for_launch);
+    fn option_b_is_left_to_the_shell() {
+        // Meta-b is readline's backward-word; the TUI no longer claims it.
+        for chord in [alt('b'), alt('B'), key(KeyCode::Char('∫'))] {
+            assert_eq!(alt_chord(&chord), None);
         }
-        let mut a = loaded_app();
-        a.cursor = a
-            .rows()
-            .iter()
-            .position(|r| matches!(r.kind, RowKind::Agent(..)))
-            .unwrap();
-        a.on_key(key(KeyCode::Char('n')));
-        assert_eq!(a.screen, Screen::HarnessPick);
-        assert!(matches!(
-            a.on_key(alt('b')),
-            Some(Effect::LoadBootstraps { .. })
-        ));
-        assert!(a.bootstrap_picker.as_ref().unwrap().for_launch);
-    }
-
-    #[test]
-    fn option_b_captures_the_focused_vm_without_switching_to_the_selected_row() {
-        let mut a = loaded_app();
-        a.agents_loaded(
-            (0, 0, 0),
-            Ok(vec![
-                agent("ca_1", "nimble-otter", "running"),
-                agent("ca_2", "other-vm", "running"),
-            ]),
-        );
-        a.attach_session(session("ca_1", "nimble-otter"), "ca_1".into());
-        a.cursor = a.rows().iter().position(|r| r.label == "other-vm").unwrap();
-        a.focus = ManageFocus::Session;
-        assert!(matches!(
-            a.on_key(alt('b')),
-            Some(Effect::LoadBootstraps { .. })
-        ));
-        assert_eq!(a.screen, Screen::BootstrapSetup);
-        assert_eq!(
-            a.bootstrap_form
-                .as_ref()
-                .unwrap()
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .agent_id,
-            "ca_1"
-        );
-        assert_eq!(a.sessions.len(), 1);
-        a.on_key(key(KeyCode::Esc));
-        assert_eq!(a.focus, ManageFocus::Session);
-        assert_eq!(a.on_key(alt('t')), None);
-        assert_eq!(a.screen, Screen::TargetPick);
     }
 
     #[test]
@@ -16467,47 +15765,6 @@ pub(crate) mod tests {
             prompt: None,
             label: "devtools/production".into(),
             base: Default::default(),
-        }
-    }
-
-    #[test]
-    fn bootstrap_setup_ssh_gate_can_register_or_cancel_before_spending_a_vm() {
-        for accept in [true, false] {
-            let mut a = app();
-            let target = Target {
-                project_id: "proj_1".into(),
-                project_name: "Demo".into(),
-                environment_id: "env_prod".into(),
-                environment_name: "production".into(),
-            };
-            a.target = Some(target.clone());
-            a.start_bootstrap_setup();
-            a.bootstrap_form.as_mut().unwrap().running = true;
-            let req = super::super::bootstrap_setup::Request {
-                target,
-                name: "dev".into(),
-                repo: None,
-                harness: "railway".into(),
-                snapshot: None,
-                make_default: true,
-            };
-            a.ssh_key = SshKeyState::NeedsRegistration(offer());
-            assert!(a.hold_for_ssh_key(HeldConnect::Bootstrap(req.clone())));
-            let effect = a.on_key(key(KeyCode::Char(if accept { 'y' } else { 'n' })));
-            if accept {
-                let Some(Effect::RegisterSshKey {
-                    then: Some(held), ..
-                }) = effect
-                else {
-                    panic!("registration");
-                };
-                assert_eq!(held.into_effect(), Effect::CreateBootstrap(req));
-            } else {
-                assert!(effect.is_none());
-                assert!(!a.bootstrap_form.as_ref().unwrap().running);
-                assert!(a.bootstrap_form.as_ref().unwrap().error.is_some());
-            }
-            assert_eq!(a.screen, Screen::BootstrapSetup);
         }
     }
 

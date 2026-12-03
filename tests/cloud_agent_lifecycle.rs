@@ -50,16 +50,10 @@ impl Backboard {
                 seen.lock().unwrap().push(request.clone());
                 let operation = request["operationName"].as_str().unwrap();
                 let id = request["variables"]["id"].as_str().unwrap_or_default();
-                if operation.starts_with("AgentBootstrap") {
+                if operation == "CloudAgentCreate" {
                     assert!(
                         request_line.starts_with("POST /graphql/internal "),
                         "{request_line}"
-                    );
-                    assert!(
-                        !request["query"]
-                            .as_str()
-                            .unwrap()
-                            .contains("agentBootstrapDefault")
                     );
                 }
                 let response = match operation {
@@ -73,13 +67,6 @@ impl Backboard {
                                 "deletedAt": null, "unmergedChangesCount": 0
                             }}]}
                         }}})
-                    }
-                    "AgentBootstraps" => {
-                        let environment = request["variables"]["environmentId"].as_str().unwrap();
-                        json!({"data": {"agentBootstraps": [{
-                            "id": "bootstrap", "name": "dev", "environmentId": environment,
-                            "status": "READY", "failureReason": null, "updatedAt": "2026-09-11T00:00:00Z"
-                        }]}})
                     }
                     "MyCloudAgents" => json!({"data": {"myCloudAgents": inventory}}),
                     "CloudAgentSleep" | "CloudAgentWake" if refused.as_deref() == Some(id) => {
@@ -275,7 +262,7 @@ fn missing_remembered_agent_stops_ssh_before_replacement_creation() {
 }
 
 #[test]
-fn bootstrap_list_uses_directory_link_before_preferences_and_flags_before_link() {
+fn create_uses_directory_link_before_preferences_and_flags_before_link() {
     let server = Backboard::new(vec![], None, "RUNNING");
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join(".railway");
@@ -298,11 +285,10 @@ fn bootstrap_list_uses_directory_link_before_preferences_and_flags_before_link()
     )
     .unwrap();
     for (args, expected) in [
-        (vec!["bootstrap", "list", "--json"], "linked-env"),
+        (vec!["create", "--json"], "linked-env"),
         (
             vec![
-                "bootstrap",
-                "list",
+                "create",
                 "--json",
                 "--project",
                 "explicit",
@@ -312,55 +298,24 @@ fn bootstrap_list_uses_directory_link_before_preferences_and_flags_before_link()
             "explicit-env",
         ),
     ] {
-        let output = server.run(home.path(), &args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(rows[0]["name"], "dev");
-        assert_eq!(rows[0]["environmentId"], expected);
-        assert_eq!(rows[0]["isDefault"], false);
+        // The mock refuses the create; the request it saw is what matters.
+        server.run(home.path(), &args);
+        let requests = server.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .rev()
+            .find(|r| r["operationName"] == "CloudAgentCreate")
+            .expect("create was sent");
+        assert_eq!(create["variables"]["input"]["environmentId"], expected);
+        // Backboard chooses any bootstrap; the CLI never names one.
+        assert!(create["variables"]["input"]["agentBootstrapId"].is_null());
     }
-    let output = server.run(home.path(), &["bootstrap", "default", "dev", "--json"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let selected: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(selected["isDefault"], true);
-    for (args, expected_default) in [
-        (vec!["bootstrap", "list", "--json"], true),
-        (
-            vec![
-                "bootstrap",
-                "list",
-                "--json",
-                "--project",
-                "explicit",
-                "--environment",
-                "production",
-            ],
-            false,
-        ),
-    ] {
-        let output = server.run(home.path(), &args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(rows[0]["isDefault"], expected_default);
-    }
-    let stored: Value =
-        serde_json::from_slice(&std::fs::read(config.join("config.json")).unwrap()).unwrap();
-    assert_eq!(
-        stored["agentBootstrapDefaults"]["railway.com:linked-env"],
-        "bootstrap"
-    );
     let requests = server.requests.lock().unwrap();
     assert!(!requests.iter().any(|r| r["variables"]["id"] == "preferred"));
+    assert!(!requests.iter().any(|r| {
+        r["operationName"]
+            .as_str()
+            .unwrap()
+            .starts_with("AgentBootstrap")
+    }));
 }
