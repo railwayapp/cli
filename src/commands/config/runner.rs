@@ -83,6 +83,10 @@ pub struct Args {
     /// Environment name or ID. Defaults to the linked environment.
     #[clap(long, value_name = "name|id")]
     pub(super) environment: Option<String>,
+
+    /// Project name or ID. Defaults to the linked project.
+    #[clap(long, value_name = "name|id")]
+    pub(super) project: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -125,6 +129,13 @@ struct EnvironmentPr {
 }
 
 impl RunnerResponse {
+    pub(super) fn project_id(&self) -> Option<&str> {
+        self.current_environment
+            .as_ref()
+            .and_then(|environment| environment.project_id.as_deref())
+            .filter(|id| !id.is_empty())
+    }
+
     pub(super) fn pull_pr_repo(&self) -> Option<&str> {
         self.current_environment
             .as_ref()?
@@ -431,6 +442,47 @@ pub(super) async fn ensure_config_context_with_prompt(
     Ok((Configs::new()?, linked_project, token, auth_type))
 }
 
+/// `--project` replaces the linked project. A file pin is still checked later.
+/// Switching projects requires `--environment`, because the linked environment
+/// belongs to the old project. A project token cannot leave its project.
+async fn target_linked_project(
+    configs: &Configs,
+    linked: &LinkedProject,
+    requested: Option<&str>,
+    environment_requested: bool,
+    auth_type: &str,
+) -> Result<LinkedProject> {
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(linked.clone());
+    };
+    if auth_type == "project-token" {
+        let name = linked.name.as_deref().unwrap_or("");
+        if requested != linked.project && !requested.eq_ignore_ascii_case(name) {
+            bail!(
+                "A project token cannot target another project. This token is for {}.",
+                linked.name.as_deref().unwrap_or(&linked.project)
+            );
+        }
+        return Ok(linked.clone());
+    }
+    let client = GQLClient::new_authorized(configs)?;
+    let id = crate::controllers::project::resolve_project_id_or_name(&client, configs, requested)
+        .await?;
+    if id == linked.project {
+        return Ok(linked.clone());
+    }
+    if !environment_requested {
+        bail!("--environment is required when --project is not the linked project.");
+    }
+    let project = crate::controllers::project::get_project(&client, configs, id).await?;
+    let mut targeted = linked.clone();
+    targeted.project = project.id;
+    targeted.name = Some(project.name);
+    targeted.environment = None;
+    targeted.environment_name = None;
+    Ok(targeted)
+}
+
 /// `--environment` replaces the linked environment for eval, fetch, and apply.
 ///
 /// A project token cannot read other environments, so a different target fails
@@ -583,9 +635,17 @@ async fn invoke_runner(
     auth_type: &str,
     command: &str,
 ) -> Result<(RunnerResponse, Value)> {
-    let linked_project = target_linked_environment(
+    let linked_project = target_linked_project(
         configs,
         linked_project,
+        args.project.as_deref(),
+        args.environment.is_some(),
+        auth_type,
+    )
+    .await?;
+    let linked_project = target_linked_environment(
+        configs,
+        &linked_project,
         args.environment.as_deref(),
         auth_type,
     )
