@@ -350,11 +350,16 @@ fn null_build_command_clears_and_omission_does_not() {
         "backend",
         json!({ "build": { "builder": "RAILPACK" } }),
     )]);
+    let omitted_plan = diff(&current, &omitted);
     assert!(
-        diff(&current, &omitted).changes.is_empty(),
+        omitted_plan.changes.is_empty(),
         "{:?}",
-        diff(&current, &omitted).changes
+        omitted_plan.changes
     );
+    assert_eq!(omitted_plan.diagnostics.len(), 1);
+    assert_eq!(omitted_plan.diagnostics[0].severity, "warning");
+    assert!(omitted_plan.diagnostics[0].message.contains("leaves it"));
+    assert!(omitted_plan.diagnostics[0].message.contains("null"));
 
     for command in [Value::Null, json!("")] {
         let cleared = graph_from(vec![service(
