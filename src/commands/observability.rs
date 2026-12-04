@@ -14,6 +14,7 @@ use crate::{
             self, EnvironmentRef, Page, QueryRequest, Target, render,
             tail::{self, TailRequest},
         },
+        railql_tui::{self, Explorer, Outcome},
     },
     errors::RailwayError,
     util::{reporter, time::parse_time},
@@ -28,6 +29,7 @@ use super::*;
   railway o11y query 'metric railway.memory.usage | sum by service'
   railway o11y query 'http{http_status>=500} rollup count by service' --step 0
   railway o11y query 'logs{service=api level=error}' --since 6h
+  railway o11y query 'http{service=api} rollup count by http_status_class' -i
   railway o11y query 'http{service=api http_status>=500}' --follow
   railway o11y query 'spans{service=api kind=server} rollup histogram(duration) by name | p99'
   railway o11y query --file slow-routes.railql --json
@@ -126,6 +128,10 @@ struct QueryArgs {
     /// Keep printing events as they arrive, oldest first (event streams only). With --json, one event per line
     #[clap(short = 'f', long, conflicts_with_all = ["until", "before", "step"])]
     follow: bool,
+
+    /// Explore the result full screen: a chart to zoom, pan and keep live, with a legend to pick series from
+    #[clap(short = 'i', long, conflicts_with_all = ["follow", "before", "after"])]
+    interactive: bool,
 }
 
 /// A step as RailQL writes durations: `30s`, `5m`, `5min`, `2h`, `1d`, or a
@@ -305,6 +311,18 @@ async fn run_query(
             bail!("--until must be after --since");
         }
     }
+    if args.interactive {
+        let request = QueryRequest {
+            query,
+            start,
+            end,
+            step_seconds: args.step,
+            page: Page::Latest,
+            limit: args.limit,
+            columns: args.columns,
+        };
+        return explore(project, environment, request, json).await;
+    }
     if args.follow {
         let target = resolve_target(project, environment).await?;
         let request = TailRequest {
@@ -337,12 +355,59 @@ async fn run_query(
     if json {
         return reporter::emit_json(&out);
     }
+    print_result(&out);
+    Ok(())
+}
+
+fn print_result(out: &railql::QueryOutput) {
     for w in &out.warnings {
         reporter::warn(&w.code, &w.message, None);
     }
-    let rendered = render::query(&out, style());
+    let rendered = render::query(out, style());
     println!("{}", rendered.stdout);
     print_notes(&rendered.notes);
+}
+
+/// `query -i`: the full-screen explorer, which needs a terminal to draw on.
+async fn explore(
+    project: Option<String>,
+    environment: Option<String>,
+    request: QueryRequest,
+    json: bool,
+) -> Result<()> {
+    if json {
+        bail!(
+            "--interactive draws on the terminal, so it can't print JSON. Leave out one or the other"
+        );
+    }
+    if !std::io::stdout().is_terminal() {
+        bail!(
+            "--interactive needs a terminal to draw on. Leave it out for a table, or add --json for output another program reads"
+        );
+    }
+    let target = resolve_target(project, environment).await?;
+    let outcome = railql_tui::run(Explorer {
+        target,
+        query: request.query,
+        start: request.start,
+        end: request.end,
+        step: request.step_seconds,
+        limit: request.limit,
+        columns: request.columns,
+    })
+    .await
+    .map_err(|err| match err.downcast::<RailwayError>() {
+        Ok(err) => explain(err),
+        Err(err) => err,
+    })?;
+    if let Outcome::Events(out) = outcome {
+        eprintln!(
+            "{}",
+            "The explorer draws series and numbers. This query gives events, so here they are as a table."
+                .dimmed()
+        );
+        print_result(&out);
+    }
     Ok(())
 }
 
@@ -456,6 +521,19 @@ mod tests {
         assert!(parse_step("5x").is_err());
         assert!(parse_step("m").is_err());
         assert!(parse_step("-5m").is_err());
+    }
+
+    #[test]
+    fn the_explorer_does_not_page_or_follow() {
+        for extra in [["--follow"], ["--before=c"], ["--after=c"]] {
+            let args = ["o11y", "query", "metric railway.cpu.usage", "-i"];
+            let parsed = Args::try_parse_from(args.into_iter().chain(extra));
+            assert!(parsed.is_err(), "-i with {extra:?} parsed");
+        }
+        assert!(
+            Args::try_parse_from(["o11y", "q", "metric railway.cpu.usage", "-i", "--step", "0"])
+                .is_ok()
+        );
     }
 
     #[test]
