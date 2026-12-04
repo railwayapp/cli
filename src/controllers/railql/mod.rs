@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use crate::{
     client::{internal_graphql_url, post_graphql},
     errors::RailwayError,
-    gql::queries::{self, railql_query, railql_schema, railql_validate},
+    gql::queries::{self, railql_histogram, railql_query, railql_schema, railql_validate},
 };
 
 use self::diagnostics::Diagnostic;
@@ -178,6 +178,32 @@ pub struct HasMore {
 pub struct ScalarOutput {
     pub value: f64,
     pub unit: String,
+}
+
+/// How many of an event stream's events each step of a range holds, split by
+/// the source's severity or status label (`level`, `http_status_class`, …):
+/// the strip the dashboard draws above an event stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Counts {
+    pub step_seconds: i64,
+    /// Bucket starts in unix seconds.
+    pub timestamps: Vec<i64>,
+    pub series: Vec<CountSeries>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CountSeries {
+    /// Its label values, by their human names where they have one: `error`,
+    /// `5xx`. `events` when the source has nothing to split by.
+    pub name: String,
+    /// Aligned to `timestamps`; a step without events is 0.
+    pub counts: Vec<f64>,
+}
+
+impl Counts {
+    pub fn total(&self) -> f64 {
+        self.series.iter().flat_map(|s| &s.counts).sum()
+    }
 }
 
 /// What `railway observability check --json` prints.
@@ -414,6 +440,69 @@ pub fn query_output(
             }
         }
     }
+}
+
+/// An event stream's counts over `[start, end]` (now when None), in at most
+/// `max_buckets` steps, without reading any of its events.
+pub async fn counts(
+    target: &Target,
+    query: &str,
+    start: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
+    max_buckets: i64,
+) -> Result<Option<Counts>, RailwayError> {
+    let vars = railql_histogram::Variables {
+        environment_id: target.environment.id.clone(),
+        query: query.to_string(),
+        start_date: start,
+        end_date: end,
+        histogram: railql_histogram::RailqlHistogramInput {
+            by: None,
+            max_buckets: Some(max_buckets.clamp(1, 1000)),
+        },
+    };
+    let data = post_graphql::<queries::RailqlHistogram, _>(&target.client, &target.url, vars)
+        .await
+        .map_err(|e| with_query(e, query))?;
+    Ok(counts_output(data.railql_query))
+}
+
+/// The counts in a histogram companion's result; None for a query that
+/// isn't an event stream.
+pub fn counts_output(result: railql_histogram::RailqlHistogramRailqlQuery) -> Option<Counts> {
+    use railql_histogram::RailqlHistogramRailqlQuery as R;
+    let R::RailqlRowsResult(rows) = result else {
+        return None;
+    };
+    let histogram = rows.histogram?;
+    let series = histogram
+        .series
+        .into_iter()
+        .map(|s| {
+            let names: Vec<String> = s
+                .labels
+                .into_iter()
+                .map(|l| l.display.unwrap_or(l.value))
+                .collect();
+            CountSeries {
+                name: if names.is_empty() {
+                    "events".to_string()
+                } else {
+                    names.join(" · ")
+                },
+                counts: s
+                    .values
+                    .iter()
+                    .map(|v| v.as_ref().and_then(Value::as_f64).unwrap_or(0.0))
+                    .collect(),
+            }
+        })
+        .collect();
+    Some(Counts {
+        step_seconds: histogram.step_seconds,
+        timestamps: histogram.timestamps,
+        series,
+    })
 }
 
 pub async fn validate(target: &Target, query: &str) -> Result<ValidateOutput, RailwayError> {

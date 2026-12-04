@@ -400,6 +400,75 @@ async fn query_sends_the_request_backboard_expects() {
 }
 
 #[tokio::test]
+async fn counts_ask_for_the_histogram_and_no_events() {
+    let server = MockBackboard::spawn();
+    server.stub(
+        "RailqlHistogram",
+        json!({ "railqlQuery": {
+            "__typename": "RailqlRowsResult",
+            "histogram": {
+                "stepSeconds": 60,
+                "timestamps": [1796130000, 1796130060],
+                "series": [
+                    { "labels": [{ "key": "level", "value": "error", "display": null }], "values": [2, null] },
+                    { "labels": [{ "key": "service", "value": "svc-1", "display": "api" },
+                                 { "key": "level", "value": "info", "display": null }], "values": [5, 7] },
+                    { "labels": [], "values": [1, 1] }
+                ]
+            }
+        }}),
+    );
+    let target = Target::new(reqwest::Client::new(), &server.url(), env());
+    let start = "2026-12-01T13:00:00Z".parse().unwrap();
+    let counts = counts(&target, "logs{level=error}", start, None, 4000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        counts,
+        Counts {
+            step_seconds: 60,
+            timestamps: vec![1796130000, 1796130060],
+            series: vec![
+                CountSeries {
+                    name: "error".into(),
+                    counts: vec![2.0, 0.0],
+                },
+                CountSeries {
+                    name: "api · info".into(),
+                    counts: vec![5.0, 7.0],
+                },
+                CountSeries {
+                    name: "events".into(),
+                    counts: vec![1.0, 1.0],
+                },
+            ],
+        }
+    );
+    assert_eq!(counts.total(), 16.0);
+    assert_eq!(
+        server.variables_for("RailqlHistogram"),
+        vec![json!({
+            "environmentId": "env-1",
+            "query": "logs{level=error}",
+            "startDate": "2026-12-01T13:00:00Z",
+            "endDate": null,
+            // Backboard's cap.
+            "histogram": { "maxBuckets": 1000 }
+        })]
+    );
+}
+
+#[test]
+fn counts_of_a_query_that_isnt_an_event_stream_are_none() {
+    let result: railql_histogram::ResponseData = serde_json::from_value(json!({
+        "railqlQuery": { "__typename": "RailqlScalarResult" }
+    }))
+    .unwrap();
+    assert_eq!(counts_output(result.railql_query), None);
+}
+
+#[tokio::test]
 async fn a_refused_query_carries_its_diagnostics_and_the_query() {
     let server = MockBackboard::spawn();
     // The error backboard returned for this query on 2026-12-01.
