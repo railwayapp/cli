@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{Frame, Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 
 use super::app::App;
@@ -15,8 +15,14 @@ use crate::controllers::railql::{QueryOutput, ResultType, ScalarOutput, SeriesEn
 const NOW: i64 = 1_796_130_000;
 
 fn draw(app: &App, width: u16, height: u16) -> String {
+    draw_with(width, height, |f| ui::render(app, f))
+}
+
+/// What `render` draws on a `width` by `height` terminal, as text with no
+/// trailing spaces.
+pub(crate) fn draw_with(width: u16, height: u16, render: impl FnOnce(&mut Frame)) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|f| ui::render(app, f)).unwrap();
+    terminal.draw(render).unwrap();
     let buf = terminal.backend().buffer();
     (0..height)
         .map(|y| {
@@ -110,7 +116,7 @@ t range  +/- zoom  ←/→ pan  f live  space hide  s solo  ? help  q quit
 }
 
 /// Prints the drawing so a failing snapshot shows what is drawn now.
-fn insta_like(actual: &str, expected: &str) {
+pub(crate) fn insta_like(actual: &str, expected: &str) {
     let expected = expected.trim_matches('\n');
     if actual != expected {
         panic!("drawn:\n{actual}\n\nexpected:\n{expected}");

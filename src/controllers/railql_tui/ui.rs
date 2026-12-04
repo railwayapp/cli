@@ -59,7 +59,12 @@ fn colour(app: &App, index: usize) -> Color {
 
 /// A time on the screen: local, or UTC where the app says so (tests).
 fn clock(app: &App, ts: i64, format: &str) -> String {
-    if app.utc {
+    clock_at(app.utc, ts, format)
+}
+
+/// A time in local time, or in UTC with `utc`.
+pub(super) fn clock_at(utc: bool, ts: i64, format: &str) -> String {
+    if utc {
         chrono::DateTime::from_timestamp(ts, 0)
             .map(|t| t.format(format).to_string())
             .unwrap_or_default()
@@ -135,9 +140,9 @@ pub fn render(app: &App, frame: &mut Frame) {
     if legend_rows > 0 {
         render_legend(app, frame, legend);
     }
-    render_footer(app, frame, footer);
+    render_keys(app.theme, frame, footer, &key_hints(app));
     if app.show_help {
-        render_help(app, frame, area);
+        render_help(app.theme, frame, area, HELP);
     }
 }
 
@@ -155,7 +160,7 @@ fn range_text(app: &App) -> String {
 }
 
 /// Text on the left, more on the right, on one line of `width`.
-fn split_line<'a>(left: Vec<Span<'a>>, right: Vec<Span<'a>>, width: u16) -> Line<'a> {
+pub(super) fn split_line<'a>(left: Vec<Span<'a>>, right: Vec<Span<'a>>, width: u16) -> Line<'a> {
     let right_width: usize = right.iter().map(|s| s.content.width()).sum();
     let room = usize::from(width).saturating_sub(right_width + 1);
     let mut spans = Vec::new();
@@ -273,7 +278,7 @@ fn magnitude(value: f64, unit: &str) -> (f64, f64) {
 
 /// A rounded-up top for an axis: 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6 or 8 times
 /// a power of ten (of 1024 times one, for bytes).
-fn nice_ceiling(value: f64, unit: &str) -> f64 {
+pub(super) fn nice_ceiling(value: f64, unit: &str) -> f64 {
     if value <= 0.0 || !value.is_finite() {
         return 1.0;
     }
@@ -302,7 +307,7 @@ fn tick_count(top: f64, unit: &str, most: u16) -> u16 {
 
 /// The value labels down the left of a plot and the plot they leave room
 /// for, below which go the times.
-fn plot_layout(area: Rect, min: f64, max: f64, unit: &str) -> (Rect, Vec<String>) {
+pub(super) fn plot_layout(area: Rect, min: f64, max: f64, unit: &str) -> (Rect, Vec<String>) {
     let plot_height = area.height.saturating_sub(2).max(1);
     let ticks = tick_count(max - min, unit, (plot_height / 3).clamp(1, 5));
     let label_unit = axis_unit(unit);
@@ -331,10 +336,10 @@ const TIME_STEPS: [i64; 14] = [
     60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 21_600, 43_200, 86_400, 172_800, 604_800,
 ];
 
-/// The seconds local time is ahead of UTC at `ts` (0 when the app draws UTC).
-fn utc_offset(app: &App, ts: i64) -> i64 {
+/// The seconds local time is ahead of UTC at `ts` (0 when drawing UTC).
+fn utc_offset(utc: bool, ts: i64) -> i64 {
     use chrono::{Offset, TimeZone};
-    if app.utc {
+    if utc {
         return 0;
     }
     chrono::DateTime::from_timestamp(ts, 0)
@@ -351,14 +356,14 @@ fn utc_offset(app: &App, ts: i64) -> i64 {
 
 /// Times on round minutes, hours or days in `[start, end]`, at most `most`
 /// of them, and how to write them.
-fn time_ticks(app: &App, start: i64, end: i64, most: i64) -> (Vec<i64>, &'static str) {
+fn time_ticks(utc: bool, start: i64, end: i64, most: i64) -> (Vec<i64>, &'static str) {
     let span = (end - start).max(1);
     let step = TIME_STEPS
         .iter()
         .copied()
         .find(|s| span / s < most.max(1))
         .unwrap_or_else(|| (span / most.max(1)).div_euclid(86_400).max(1) * 86_400);
-    let offset = utc_offset(app, start);
+    let offset = utc_offset(utc, start);
     let first = (start + offset + step - 1).div_euclid(step) * step - offset;
     let format = if step >= 86_400 {
         "%b %-d"
@@ -376,48 +381,70 @@ fn time_ticks(app: &App, start: i64, end: i64, most: i64) -> (Vec<i64>, &'static
 /// The axes around a plot laid out by `plot_layout`. Remembers the plot for
 /// the mouse.
 fn render_axes(app: &App, buf: &mut Buffer, area: Rect, plot: Rect, labels: &[String]) {
-    let theme = app.theme;
-    let axis = Style::default().fg(theme.dim);
-    let ticks = labels.len().saturating_sub(1).max(1);
-    let label_width = plot.x - area.x - 1;
-    let axis_x = area.x + label_width;
-    for y in plot.top()..plot.bottom() {
-        buf[(axis_x, y)].set_symbol("│").set_style(axis);
-    }
-    for (i, label) in labels.iter().enumerate() {
-        let share = i as f64 / ticks as f64;
-        let y = plot.bottom() - 1 - (share * f64::from(plot.height - 1)).round() as u16;
-        buf[(axis_x, y)].set_symbol("┤");
-        let x = axis_x - label.width() as u16;
-        buf.set_string(x, y, label, axis);
-    }
-
-    let axis_y = plot.bottom();
-    buf[(axis_x, axis_y)].set_symbol("└").set_style(axis);
-    for x in plot.left()..plot.right() {
-        buf[(x, axis_y)].set_symbol("─").set_style(axis);
-    }
-    let (start, end) = app.view.bounds(app.now);
-    let span = (end - start).max(1);
-    let (times, format) = time_ticks(app, start, end, i64::from(plot.width / 14));
-    let mut free_from = area.x;
-    for t in times {
-        // Now, at the very end, gets the last column.
-        let x =
-            (plot.x + ((t - start) * i64::from(plot.width) / span) as u16).min(plot.right() - 1);
-        let text = clock(app, t, format);
-        let w = text.width() as u16;
-        let left = x
-            .saturating_sub(w / 2)
-            .clamp(area.x, area.right().saturating_sub(w));
-        if left < free_from {
-            continue;
-        }
-        buf[(x, axis_y)].set_symbol("┬");
-        buf.set_string(left, axis_y + 1, &text, axis);
-        free_from = left + w + 2;
-    }
+    let axes = Axes {
+        theme: app.theme,
+        utc: app.utc,
+        range: app.view.bounds(app.now),
+    };
+    axes.draw(buf, area, plot, labels);
     app.plot.set(plot);
+}
+
+/// What the axes around a plot need: colours, how to write a time, and the
+/// range (unix seconds) the plot spans.
+pub(super) struct Axes<'a> {
+    pub theme: &'a Theme,
+    pub utc: bool,
+    pub range: (i64, i64),
+}
+
+impl Axes<'_> {
+    /// Values up the left of `plot` (laid out by `plot_layout` in `area`)
+    /// and times along its bottom.
+    pub(super) fn draw(&self, buf: &mut Buffer, area: Rect, plot: Rect, labels: &[String]) {
+        let utc = self.utc;
+        let theme = self.theme;
+        let axis = Style::default().fg(theme.dim);
+        let ticks = labels.len().saturating_sub(1).max(1);
+        let label_width = plot.x - area.x - 1;
+        let axis_x = area.x + label_width;
+        for y in plot.top()..plot.bottom() {
+            buf[(axis_x, y)].set_symbol("│").set_style(axis);
+        }
+        for (i, label) in labels.iter().enumerate() {
+            let share = i as f64 / ticks as f64;
+            let y = plot.bottom() - 1 - (share * f64::from(plot.height - 1)).round() as u16;
+            buf[(axis_x, y)].set_symbol("┤");
+            let x = axis_x - label.width() as u16;
+            buf.set_string(x, y, label, axis);
+        }
+
+        let axis_y = plot.bottom();
+        buf[(axis_x, axis_y)].set_symbol("└").set_style(axis);
+        for x in plot.left()..plot.right() {
+            buf[(x, axis_y)].set_symbol("─").set_style(axis);
+        }
+        let (start, end) = self.range;
+        let span = (end - start).max(1);
+        let (times, format) = time_ticks(utc, start, end, i64::from(plot.width / 14));
+        let mut free_from = area.x;
+        for t in times {
+            // Now, at the very end, gets the last column.
+            let x = (plot.x + ((t - start) * i64::from(plot.width) / span) as u16)
+                .min(plot.right() - 1);
+            let text = clock_at(utc, t, format);
+            let w = text.width() as u16;
+            let left = x
+                .saturating_sub(w / 2)
+                .clamp(area.x, area.right().saturating_sub(w));
+            if left < free_from {
+                continue;
+            }
+            buf[(x, axis_y)].set_symbol("┬");
+            buf.set_string(left, axis_y + 1, &text, axis);
+            free_from = left + w + 2;
+        }
+    }
 }
 
 /// A column of the plot under the cursor, behind what is drawn there.
@@ -842,12 +869,13 @@ fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     hints
 }
 
-fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
-    let theme = app.theme;
-    let hint = |key: &'static str, what: &'static str| {
+/// The keys along the bottom: help and quit always, the others in order as
+/// far as they fit.
+pub(super) fn render_keys(theme: &Theme, frame: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
+    let hint = |key: &str, what: &str| {
         vec![
             Span::styled(
-                key,
+                key.to_string(),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -856,13 +884,12 @@ fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
         ]
     };
     let width = |spans: &[Span]| spans.iter().map(|s| s.content.width()).sum::<usize>();
-    // Help and quit always show; the others as far as they fit, in order.
     let last: Vec<Span> = [("?", "help"), ("q", "quit")]
         .into_iter()
         .flat_map(|(k, w)| hint(k, w))
         .collect();
     let mut spans = Vec::new();
-    for (key, what) in key_hints(app) {
+    for (key, what) in keys {
         let next = hint(key, what);
         if width(&spans) + width(&next) + width(&last) > usize::from(area.width) {
             continue;
@@ -892,10 +919,10 @@ const HELP: &[(&str, &str)] = &[
     ("q", "quit"),
 ];
 
-fn render_help(app: &App, frame: &mut Frame, area: Rect) {
-    let theme = app.theme;
-    let key_width = HELP.iter().map(|(k, _)| k.width()).max().unwrap_or(0);
-    let lines: Vec<Line> = HELP
+/// A box in the middle of `area` listing `keys` and what they do.
+pub(super) fn render_help(theme: &Theme, frame: &mut Frame, area: Rect, keys: &[(&str, &str)]) {
+    let key_width = keys.iter().map(|(k, _)| k.width()).max().unwrap_or(0);
+    let lines: Vec<Line> = keys
         .iter()
         .map(|(key, what)| {
             Line::from(vec![
