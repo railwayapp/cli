@@ -1,12 +1,14 @@
-//! `railway o11y query -i`: a full-screen explorer for a query's series.
-//! Gauges draw as lines, Counters and distributions as stacked bars of their
-//! per-step totals, one step over the range as a ranking and a scalar as a
-//! big number. The range zooms and pans, the legend hides and solos series,
-//! and a view that ends at now stays current the way the dashboard's does:
-//! by running the query over its last few steps and splicing them in.
+//! `railway o11y query -i`: a full-screen explorer for a query's result.
+//! Series: gauges draw as lines, Counters and distributions as stacked bars
+//! of their per-step totals, one step over the range as a ranking and a
+//! scalar as a big number. The range zooms and pans, the legend hides and
+//! solos series, and a view that ends at now stays current the way the
+//! dashboard's does: by running the query over its last few steps and
+//! splicing them in. Event streams get a table of their own (`rows`).
 
 mod app;
 mod bars;
+mod rows;
 mod ui;
 
 use std::sync::Arc;
@@ -36,17 +38,9 @@ pub struct Explorer {
     pub end: Option<DateTime<Utc>>,
     /// `--step`, for every run; otherwise each run's step follows the width.
     pub step: Option<i64>,
-    /// For an event stream, printed rather than drawn: how many events and which columns.
+    /// For an event stream: how many events a page holds, and which columns.
     pub limit: i64,
     pub columns: Vec<String>,
-}
-
-/// What came of the explorer.
-pub enum Outcome {
-    /// It ran until it was closed.
-    Closed,
-    /// The query gives events, which it doesn't draw: print them instead.
-    Events(Box<QueryOutput>),
 }
 
 /// The theme to draw with: the shared preference, greys under `NO_COLOR`,
@@ -87,10 +81,10 @@ fn when(at: Option<Instant>) -> Instant {
     at.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400))
 }
 
-/// Runs the query once and, unless it gives events, opens the explorer on
-/// its result. A refused query is an error before anything is drawn, so it
-/// prints with its caret like any other.
-pub async fn run(explorer: Explorer) -> anyhow::Result<Outcome> {
+/// Runs the query once and opens the explorer on its result: the chart for
+/// series and numbers, the table for events. A refused query is an error
+/// before anything is drawn, so it prints with its caret like any other.
+pub async fn run(explorer: Explorer) -> anyhow::Result<()> {
     let Explorer {
         target,
         query,
@@ -117,7 +111,16 @@ pub async fn run(explorer: Explorer) -> anyhow::Result<Outcome> {
     let first = app.fetch();
     let out = railql::query(&target, &first.request).await?;
     if out.result_type == ResultType::Rows {
-        return Ok(Outcome::Events(Box::new(out)));
+        return rows::run(rows::Rows {
+            target,
+            query: app.query,
+            start: first.request.start.timestamp(),
+            end: first.request.end.map(|e| e.timestamp()),
+            limit,
+            columns: first.request.columns,
+            first: out,
+        })
+        .await;
     }
     app.apply(first.id, None, Ok(out));
 
@@ -185,7 +188,7 @@ pub async fn run(explorer: Explorer) -> anyhow::Result<Outcome> {
             _ = tokio::signal::ctrl_c() => break,
         }
     }
-    Ok(Outcome::Closed)
+    Ok(())
 }
 
 #[cfg(test)]
