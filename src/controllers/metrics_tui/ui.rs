@@ -66,25 +66,9 @@ fn time_bounds_and_labels_for_series(
 }
 
 fn time_bounds_and_labels_from_range(start_ts: i64, end_ts: i64) -> (f64, f64, Vec<String>) {
-    let t0 = start_ts as f64;
-    let t_end = end_ts as f64;
-    let range = (t_end - t0).max(1.0);
-
-    let num_labels = 4;
-    let step = range / num_labels as f64;
-    let labels: Vec<String> = (0..=num_labels)
-        .map(|i| {
-            let ts = t0 + step * i as f64;
-            chrono::DateTime::from_timestamp(ts as i64, 0)
-                .map(|dt| {
-                    // Use local time with AM/PM format like the Railway dashboard
-                    let local: chrono::DateTime<chrono::Local> = dt.into();
-                    local.format("%-I:%M %p").to_string()
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-
+    let range = ((end_ts - start_ts) as f64).max(1.0);
+    // Local time with AM/PM, like the Railway dashboard.
+    let labels = crate::util::tui::time_labels(start_ts, end_ts, 4, "%-I:%M %p");
     (0.0, range, labels)
 }
 
