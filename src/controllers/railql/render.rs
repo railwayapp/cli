@@ -8,8 +8,9 @@ use colored::Colorize;
 use serde_json::Value;
 
 use super::{
-    QueryOutput, ResultType, RowsOutput, SeriesOutput, ValidateOutput,
-    format::{Align, Table, display_unit, format_seconds, format_ucum, sparkline},
+    Column, QueryOutput, ResultType, RowsOutput, SeriesOutput, ValidateOutput,
+    format::{Align, Table, display_unit, format_seconds, format_ucum, line, sparkline},
+    tail::TailPage,
 };
 use crate::gql::queries::railql_schema::RailqlSchemaRailqlSchema;
 
@@ -446,4 +447,125 @@ pub fn schema(s: &RailqlSchemaRailqlSchema, style: Style) -> String {
         events.join("\n\n"),
     ]
     .join("\n")
+}
+
+/// An event stream printed as it arrives (`--follow`): oldest first, under one
+/// header, in the columns its first rows set. A later value wider than its
+/// column is cut on a terminal and runs over when piped.
+pub struct Tail {
+    style: Style,
+    started: bool,
+    layout: Option<Layout>,
+}
+
+struct Layout {
+    widths: Vec<usize>,
+    align: Vec<Align>,
+    level: Option<usize>,
+}
+
+impl Tail {
+    pub fn new(style: Style) -> Self {
+        Self {
+            style,
+            started: false,
+            layout: None,
+        }
+    }
+
+    /// The lines for a page, or None when it has nothing to show.
+    pub fn page(&mut self, page: &TailPage) -> Option<String> {
+        let style = self.style;
+        let mut lines = Vec::new();
+        if !self.started && style.tty {
+            lines.push(
+                format!(
+                    "Following since {}, oldest first · Ctrl+C to stop",
+                    local(&page.range_start)
+                )
+                .dimmed()
+                .to_string(),
+            );
+        }
+        self.started = true;
+
+        if !page.rows.is_empty() {
+            let cells: Vec<Vec<String>> = page
+                .rows
+                .iter()
+                .zip(&page.display)
+                .map(|(values, display)| {
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| cell(v, display.get(i).and_then(Option::as_ref)))
+                        .collect()
+                })
+                .collect();
+            let layout = self.layout.get_or_insert_with(|| {
+                let layout = Layout::new(&page.columns, &cells, style);
+                let headers: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
+                lines.push(line(
+                    &layout.widths,
+                    &layout.align,
+                    &headers,
+                    style.tty,
+                    |_, _, padded| header_style(style)(&padded),
+                ));
+                layout
+            });
+            for row in &cells {
+                lines.push(line(
+                    &layout.widths,
+                    &layout.align,
+                    row,
+                    style.tty,
+                    |i, raw, padded| {
+                        if style.tty && Some(i) == layout.level {
+                            level_colour(raw, padded)
+                        } else {
+                            padded
+                        }
+                    },
+                ));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+impl Layout {
+    /// Widths from the first rows. On a terminal they fit its width the way
+    /// a result's table does, and the last column (the message) then takes
+    /// the rest of the line rather than what the first rows needed.
+    fn new(columns: &[Column], cells: &[Vec<String>], style: Style) -> Self {
+        let align: Vec<Align> = columns
+            .iter()
+            .map(|c| {
+                if c.kind == "number" {
+                    Align::Right
+                } else {
+                    Align::Left
+                }
+            })
+            .collect();
+        let mut table = Table::new(columns.iter().map(|c| c.name.clone()).collect(), align);
+        table.rows = cells.to_vec();
+        table.keep = columns
+            .iter()
+            .position(|c| c.name == "timestamp")
+            .into_iter()
+            .collect();
+        let max_width = if style.tty { style.width } else { None };
+        let mut widths = table.widths(max_width);
+        if let (Some(max_width), Some(last)) = (max_width, widths.len().checked_sub(1)) {
+            let used = widths[..last].iter().sum::<usize>() + 2 * last;
+            widths[last] = widths[last].max(max_width.saturating_sub(used));
+        }
+        Self {
+            widths,
+            align: table.align,
+            level: columns.iter().position(|c| c.name == "level"),
+        }
+    }
 }

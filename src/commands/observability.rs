@@ -1,4 +1,8 @@
-use std::{io::Read, path::PathBuf};
+use std::{
+    collections::HashSet,
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 use is_terminal::IsTerminal;
 
@@ -6,7 +10,10 @@ use crate::{
     controllers::{
         environment::get_matched_environment,
         project::{ensure_project_and_environment_exist, get_project, resolve_project_id_or_name},
-        railql::{self, EnvironmentRef, Page, QueryRequest, Target, render},
+        railql::{
+            self, EnvironmentRef, Page, QueryRequest, Target, render,
+            tail::{self, TailRequest},
+        },
     },
     errors::RailwayError,
     util::{reporter, time::parse_time},
@@ -21,6 +28,7 @@ use super::*;
   railway o11y query 'metric railway.memory.usage | sum by service'
   railway o11y query 'http{http_status>=500} rollup count by service' --step 0
   railway o11y query 'logs{service=api level=error}' --since 6h
+  railway o11y query 'http{service=api http_status>=500}' --follow
   railway o11y query 'spans{service=api kind=server} rollup histogram(duration) by name | p99'
   railway o11y query --file slow-routes.railql --json
   railway o11y check 'metric railway.cpu.limit | sum'
@@ -35,6 +43,10 @@ Automation notes:
   {value, unit}: the shape of the MCP server's `railql-query` tool.
   A refused query exits 1 with {error, code: \"RAILQL_QUERY_ERROR\", diagnostics[{code, message,
   start, end, severity, fix}]}; apply `fix.query` when there is one.
+  `query --follow --json` prints NDJSON: one event per line, oldest first, as an object keyed by
+  column plus `names` {column: human name}. A late event (a producer's clock, a span written
+  when it ends) can come after newer ones; sort by `timestamp` if order matters. A refused tail
+  exits 1; code \"RAILQL_TAIL_LIMIT\" means the account has as many live tails open as it may.
   Run `schema --json` once per environment before writing queries; label and source names
   differ between environments.")]
 pub struct Args {
@@ -110,6 +122,10 @@ struct QueryArgs {
     /// Columns to return, comma-separated. JSON columns (`attributes`, a span's `events`) only come when named
     #[clap(long, value_delimiter = ',')]
     columns: Vec<String>,
+
+    /// Keep printing events as they arrive, oldest first (event streams only). With --json, one event per line
+    #[clap(short = 'f', long, conflicts_with_all = ["until", "before", "step"])]
+    follow: bool,
 }
 
 /// A step as RailQL writes durations: `30s`, `5m`, `5min`, `2h`, `1d`, or a
@@ -289,6 +305,17 @@ async fn run_query(
             bail!("--until must be after --since");
         }
     }
+    if args.follow {
+        let target = resolve_target(project, environment).await?;
+        let request = TailRequest {
+            query,
+            start,
+            limit: args.limit,
+            after: args.after,
+            columns: args.columns,
+        };
+        return follow(&target, &request, json).await;
+    }
     let page = match (args.before, args.after) {
         (Some(cursor), _) => Page::Before(cursor),
         (None, Some(cursor)) => Page::After(cursor),
@@ -317,6 +344,59 @@ async fn run_query(
     println!("{}", rendered.stdout);
     print_notes(&rendered.notes);
     Ok(())
+}
+
+/// Prints an event stream as it arrives, until Ctrl+C or until the tail fails
+/// for good. Piped into something that stops reading (`| head`), it stops too.
+async fn follow(target: &Target, request: &TailRequest, json: bool) -> Result<()> {
+    let mut table = render::Tail::new(style());
+    let mut warned = HashSet::new();
+    let mut position: Option<String> = None;
+    let result = tail::follow(target, request, |page| {
+        for w in &page.warnings {
+            if warned.insert((w.code.clone(), w.message.clone())) {
+                reporter::warn(&w.code, &w.message, None);
+            }
+        }
+        let mut out = std::io::stdout().lock();
+        if json {
+            for row in page.json_rows() {
+                writeln!(out, "{}", serde_json::to_string(&row)?)?;
+            }
+        } else if let Some(text) = table.page(&page) {
+            writeln!(out, "{text}")?;
+        }
+        out.flush()?;
+        if page.cursor.is_some() {
+            position = page.cursor;
+        }
+        Ok(())
+    })
+    .await;
+
+    let Err(err) = result else { return Ok(()) };
+    if err
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    {
+        return Ok(());
+    }
+    if let Some(cursor) = position {
+        let since = request
+            .start
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        reporter::warn(
+            "RAILQL_TAIL_STOPPED",
+            "Stopped following",
+            Some(&format!(
+                "Add `--after {cursor} --since {since}` to pick up where it stopped"
+            )),
+        );
+    }
+    Err(match err.downcast::<RailwayError>() {
+        Ok(err) => explain(err),
+        Err(err) => err,
+    })
 }
 
 async fn check(

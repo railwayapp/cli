@@ -169,6 +169,11 @@ pub enum RailwayError {
         query: Option<String>,
         diagnostics: Vec<crate::controllers::railql::diagnostics::Diagnostic>,
     },
+
+    /// Backboard refused a live tail: the account already has as many open
+    /// as it may, or tails are turned off. Backboard's message says which.
+    #[error("{0}")]
+    RailqlTailLimit(String),
 }
 
 impl RailwayError {
@@ -215,6 +220,7 @@ impl RailwayError {
             RailwayError::OAuthError(_) => "OAUTH_ERROR",
             RailwayError::NotAuthenticated => "NOT_AUTHENTICATED",
             RailwayError::RailqlQuery { .. } => "RAILQL_QUERY_ERROR",
+            RailwayError::RailqlTailLimit(_) => "RAILQL_TAIL_LIMIT",
         }
     }
 
@@ -259,6 +265,9 @@ impl RailwayError {
                 Some("Run `railway link` to connect to a project.")
             }
             RailwayError::NoServiceLinked => Some("Run `railway service` to link a service."),
+            RailwayError::RailqlTailLimit(_) => Some(
+                "Every `railway o11y query --follow` and every live view open in the dashboard holds one. Stop one, then run this again.",
+            ),
             _ => None,
         }
     }
