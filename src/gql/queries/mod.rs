@@ -664,3 +664,30 @@ pub struct CloudAgentTasks;
     skip_serializing_none
 )]
 pub struct CloudAgentTaskModels;
+
+// RailQL lives on backboard's internal schema only; these are posted to
+// `/graphql/internal` (see `controllers::railql`).
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/RailqlQuery.graphql",
+    response_derives = "Debug, Serialize, Clone",
+    skip_serializing_none
+)]
+pub struct RailqlQuery;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/RailqlValidate.graphql",
+    response_derives = "Debug, Serialize, Clone"
+)]
+pub struct RailqlValidate;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/RailqlSchema.graphql",
+    response_derives = "Debug, Serialize, Clone"
+)]
+pub struct RailqlSchema;
