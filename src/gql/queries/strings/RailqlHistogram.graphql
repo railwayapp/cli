@@ -1,0 +1,32 @@
+query RailqlHistogram(
+  $environmentId: String!
+  $query: String!
+  $startDate: DateTime!
+  $endDate: DateTime
+  $histogram: RailqlHistogramInput!
+) {
+  railqlQuery(
+    environmentId: $environmentId
+    query: $query
+    startDate: $startDate
+    endDate: $endDate
+    rows: { older: 0, newer: 0 }
+    histogram: $histogram
+  ) {
+    __typename
+    ... on RailqlRowsResult {
+      histogram {
+        stepSeconds
+        timestamps
+        series {
+          labels {
+            key
+            value
+            display
+          }
+          values
+        }
+      }
+    }
+  }
+}

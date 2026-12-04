@@ -676,6 +676,17 @@ pub struct CloudAgentTaskModels;
 )]
 pub struct RailqlQuery;
 
+/// An event stream's histogram companion on its own: no rows, just how many
+/// events each step holds.
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/RailqlHistogram.graphql",
+    response_derives = "Debug, Serialize, Clone",
+    skip_serializing_none
+)]
+pub struct RailqlHistogram;
+
 #[derive(GraphQLQuery)]
 #[graphql(
     schema_path = "src/gql/schema.json",
