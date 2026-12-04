@@ -1,8 +1,11 @@
 name: Auto Release
 
+# Runs on every push to master, not on pull_request_target: GitHub blocks
+# pull_request_target in public repos by default since 2026-12-02. A push to
+# master gets secrets whether the merged PR came from a fork or not, and the
+# release type comes from the labels of the PRs merged since the last tag.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [master]
 
 # Queue releases - don't cancel, let them aggregate
@@ -13,12 +16,8 @@ concurrency:
 jobs:
   auto-release:
     name: Auto Release
-    # Only run if PR was merged (not just closed) and has a release label
-    if: |
-      github.event.pull_request.merged == true &&
-      (contains(github.event.pull_request.labels.*.name, 'release/patch') ||
-       contains(github.event.pull_request.labels.*.name, 'release/minor') ||
-       contains(github.event.pull_request.labels.*.name, 'release/major'))
+    # Skip the version-bump commit this workflow pushes itself
+    if: "!startsWith(github.event.head_commit.message, 'chore: Release ')"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -47,11 +46,13 @@ jobs:
           # Wait up to 10 minutes for CI to complete
           for i in {1..20}; do
             # Use check-runs API (what GitHub Actions CI uses) instead of status API
-            CHECKS=$(gh api repos/${{ github.repository }}/commits/$MASTER_SHA/check-runs --jq '{
-              total: .total_count,
-              completed: [.check_runs[] | select(.status == "completed")] | length,
-              success: [.check_runs[] | select(.conclusion == "success")] | length,
-              failure: [.check_runs[] | select(.conclusion == "failure")] | length
+            # Exclude this job's own check run, which is on the same commit
+            CHECKS=$(gh api repos/${{ github.repository }}/commits/$MASTER_SHA/check-runs --jq '
+              [.check_runs[] | select(.name != "Auto Release")] | {
+              total: length,
+              completed: [.[] | select(.status == "completed")] | length,
+              success: [.[] | select(.conclusion == "success")] | length,
+              failure: [.[] | select(.conclusion == "failure")] | length
             }')
 
             TOTAL=$(echo "$CHECKS" | jq -r '.total')
@@ -110,7 +111,7 @@ jobs:
           touch /tmp/bump_types
 
           if [ -z "$LAST_TAG" ]; then
-            echo "No previous release found, using current PR label only"
+            echo "No previous release found"
           else
             echo "Finding PRs merged since $LAST_TAG..."
             COMMITS_SINCE=$(git log $LAST_TAG..HEAD --oneline | wc -l)
@@ -142,15 +143,9 @@ jobs:
               BUMP="patch"
             fi
           else
-            # Fall back to the current PR's label
-            echo "No labels from commits, using current PR label"
-            if ${{ contains(github.event.pull_request.labels.*.name, 'release/major') }}; then
-              BUMP="major"
-            elif ${{ contains(github.event.pull_request.labels.*.name, 'release/minor') }}; then
-              BUMP="minor"
-            else
-              BUMP="patch"
-            fi
+            echo "No release label on any PR merged since $LAST_TAG; nothing to release"
+            echo "skip=true" >> $GITHUB_OUTPUT
+            exit 0
           fi
 
           echo "Determined bump type: $BUMP"
@@ -158,7 +153,7 @@ jobs:
 
       # Check if there are actually changes to release
       - name: Check for unreleased changes
-        if: steps.check-release.outputs.skip != 'true'
+        if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true'
         id: check-changes
         run: |
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
@@ -179,21 +174,21 @@ jobs:
 
       # Run release directly instead of triggering separate workflow
       - name: Install Rust
-        if: steps.check-release.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
+        if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-release
-        if: steps.check-release.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
+        if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
         run: cargo install cargo-release
 
       - name: Configure git
-        if: steps.check-release.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
+        if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Bump version and create tag
-        if: steps.check-release.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
+        if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
         id: bump
         run: |
           # Get current version
@@ -209,7 +204,7 @@ jobs:
           echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
 
       - name: Push changes and tag
-        if: steps.check-release.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
+        if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true' && steps.check-changes.outputs.has_changes == 'true'
         run: |
           git pull --rebase origin master
           git push origin master
