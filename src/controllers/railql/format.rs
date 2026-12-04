@@ -255,7 +255,7 @@ impl Table {
     /// (ids, names) down to 12, widest first, then the last (usually the
     /// message, the one people read) down to 8, then the rest down to 8, and
     /// the `keep` columns only at the very end.
-    fn widths(&self, max_width: Option<usize>) -> Vec<usize> {
+    pub fn widths(&self, max_width: Option<usize>) -> Vec<usize> {
         let mut widths: Vec<usize> = self.headers.iter().map(|h| h.width()).collect();
         for row in &self.rows {
             for (w, cell) in widths.iter_mut().zip(row) {
@@ -299,29 +299,54 @@ impl Table {
         style: impl Fn(usize, &str, String) -> String,
     ) -> String {
         let widths = self.widths(max_width);
-        let line = |cells: &[String], styled: &dyn Fn(usize, &str, String) -> String| {
-            let last = cells.len().saturating_sub(1);
-            cells
+        let mut out = vec![line(
+            &widths,
+            &self.align,
+            &self.headers,
+            true,
+            |_, _, padded| header_style(&padded),
+        )];
+        out.extend(
+            self.rows
                 .iter()
-                .enumerate()
-                .map(|(i, cell)| {
-                    let text = truncate(cell, widths[i]);
-                    let fill = widths[i].saturating_sub(text.width());
-                    let padded = match self.align.get(i).copied().unwrap_or(Align::Left) {
-                        Align::Right => format!("{}{text}", " ".repeat(fill)),
-                        // No trailing spaces after the last column.
-                        Align::Left if i == last => text.clone(),
-                        Align::Left => format!("{text}{}", " ".repeat(fill)),
-                    };
-                    styled(i, cell, padded)
-                })
-                .collect::<Vec<_>>()
-                .join("  ")
-        };
-        let mut out = vec![line(&self.headers, &|_, _, padded| header_style(&padded))];
-        out.extend(self.rows.iter().map(|row| line(row, &style)));
+                .map(|row| line(&widths, &self.align, row, true, &style)),
+        );
         out.join("\n")
     }
+}
+
+/// One table line: each cell padded to its column's width, two spaces apart.
+/// With `cut`, a cell wider than its column is truncated; without, it runs
+/// over and pushes the rest of its line along.
+pub fn line(
+    widths: &[usize],
+    align: &[Align],
+    cells: &[String],
+    cut: bool,
+    style: impl Fn(usize, &str, String) -> String,
+) -> String {
+    let last = cells.len().saturating_sub(1);
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            let width = widths.get(i).copied().unwrap_or(0);
+            let text = if cut {
+                truncate(cell, width)
+            } else {
+                cell.clone()
+            };
+            let fill = width.saturating_sub(text.width());
+            let padded = match align.get(i).copied().unwrap_or(Align::Left) {
+                Align::Right => format!("{}{text}", " ".repeat(fill)),
+                // No trailing spaces after the last column.
+                Align::Left if i == last => text,
+                Align::Left => format!("{text}{}", " ".repeat(fill)),
+            };
+            style(i, cell, padded)
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 #[cfg(test)]

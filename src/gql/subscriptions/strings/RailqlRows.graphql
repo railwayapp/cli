@@ -1,0 +1,31 @@
+subscription RailqlRows(
+  $environmentId: String!
+  $query: String!
+  $startDate: DateTime!
+  $rows: RailqlRowsInput
+) {
+  railqlRows(
+    environmentId: $environmentId
+    query: $query
+    startDate: $startDate
+    rows: $rows
+  ) {
+    columns {
+      name
+      type
+    }
+    rows {
+      values
+      display
+    }
+    cursors {
+      newest
+    }
+    rangeStart
+    warnings {
+      code
+      message
+      details
+    }
+  }
+}

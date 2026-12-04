@@ -9,6 +9,7 @@
 pub mod diagnostics;
 pub mod format;
 pub mod render;
+pub mod tail;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;

@@ -1,6 +1,8 @@
 use graphql_client::GraphQLQuery;
 
 type DateTime = chrono::DateTime<chrono::Utc>;
+#[allow(clippy::upper_case_acronyms)] // graphql client expects a type called JSON
+type JSON = serde_json::Value;
 
 #[derive(GraphQLQuery)]
 #[graphql(
@@ -57,3 +59,12 @@ pub struct Deployment;
     response_derives = "Debug, Serialize, Clone"
 )]
 pub struct DeploymentEvents;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/subscriptions/strings/RailqlRows.graphql",
+    response_derives = "Debug, Serialize, Clone",
+    skip_serializing_none
+)]
+pub struct RailqlRows;
