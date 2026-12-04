@@ -128,6 +128,15 @@ fn parse_timeout_secs(raw: Option<&str>) -> u64 {
     }
 }
 
+/// Backboard's internal GraphQL endpoint next to a `/graphql/v2` URL, for
+/// fields that are not on the public schema (cloud-agent create, RailQL).
+pub fn internal_graphql_url(url: &str) -> String {
+    match url.strip_suffix("/graphql/v2") {
+        Some(base) => format!("{base}/graphql/internal"),
+        None => url.to_owned(),
+    }
+}
+
 pub async fn post_graphql<Q: GraphQLQuery, U: reqwest::IntoUrl>(
     client: &reqwest::Client,
     url: U,
@@ -592,7 +601,14 @@ where
     let res: GraphQLResponse<T> = response.json().await?;
     if let Some(errors) = res.errors {
         let error = &errors[0];
-        if error
+        if let Some(diagnostics) =
+            crate::controllers::railql::diagnostics::from_extensions(error.extensions.as_ref())
+        {
+            Err(RailwayError::RailqlQuery {
+                query: None,
+                diagnostics,
+            })
+        } else if error
             .message
             .to_lowercase()
             .contains("project token not found")

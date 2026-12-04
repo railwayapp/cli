@@ -373,12 +373,7 @@ pub fn with_default_variables(variables: Option<serde_json::Value>) -> Option<se
 
 /// `cloudAgentCreate` takes checkpoint and code-endpoint input only on
 /// Backboard's internal schema.
-pub fn internal_url(url: &str) -> String {
-    match url.strip_suffix("/graphql/v2") {
-        Some(base) => format!("{base}/graphql/internal"),
-        None => url.to_owned(),
-    }
-}
+pub use crate::client::internal_graphql_url as internal_url;
 
 /// Create an agent. The VM only — no harness, no credential, no session.
 /// Provisioning belongs to whatever opens a session on it, so an agent created

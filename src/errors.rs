@@ -160,6 +160,15 @@ pub enum RailwayError {
 
     #[error("Not signed in.")]
     NotAuthenticated,
+
+    /// A RailQL query backboard refused: a compile error, a name that does
+    /// not resolve or a runtime limit, each with where it is in the query.
+    /// Displays rustc style, with a caret under the query when it is known.
+    #[error("{}", crate::controllers::railql::diagnostics::render(query.as_deref(), diagnostics))]
+    RailqlQuery {
+        query: Option<String>,
+        diagnostics: Vec<crate::controllers::railql::diagnostics::Diagnostic>,
+    },
 }
 
 impl RailwayError {
@@ -205,6 +214,33 @@ impl RailwayError {
             RailwayError::OAuthInsufficientGrant => "OAUTH_INSUFFICIENT_GRANT",
             RailwayError::OAuthError(_) => "OAUTH_ERROR",
             RailwayError::NotAuthenticated => "NOT_AUTHENTICATED",
+            RailwayError::RailqlQuery { .. } => "RAILQL_QUERY_ERROR",
+        }
+    }
+
+    /// The one-line message for structured output, where a multi-line
+    /// human rendering would not belong. None uses the error's Display.
+    pub fn json_message(&self) -> Option<String> {
+        match self {
+            RailwayError::RailqlQuery { diagnostics, .. } => Some(
+                diagnostics
+                    .iter()
+                    .find(|d| d.is_error())
+                    .or(diagnostics.first())
+                    .map_or_else(|| "Invalid RailQL query".to_string(), |d| d.message.clone()),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Extra structured fields for `--json` errors.
+    pub fn json_details(&self) -> Option<(&'static str, serde_json::Value)> {
+        match self {
+            RailwayError::RailqlQuery { diagnostics, .. } => Some((
+                "diagnostics",
+                serde_json::to_value(diagnostics).unwrap_or_default(),
+            )),
+            _ => None,
         }
     }
 

@@ -171,15 +171,21 @@ enum Stream {
 fn render_error_message(err: &anyhow::Error, mode: OutputMode) -> (Stream, String) {
     match mode {
         OutputMode::Json => {
-            let (code, hint) = match err.downcast_ref::<RailwayError>() {
+            let railway_err = err.downcast_ref::<RailwayError>();
+            let (code, hint) = match railway_err {
                 Some(railway_err) => (railway_err.code(), railway_err.hint()),
                 None => ("ERROR", None),
             };
-            let obj = serde_json::json!({
-                "error": format!("{err:#}"),
+            let mut obj = serde_json::json!({
+                "error": railway_err
+                    .and_then(RailwayError::json_message)
+                    .unwrap_or_else(|| format!("{err:#}")),
                 "code": code,
                 "hint": hint,
             });
+            if let Some((key, value)) = railway_err.and_then(RailwayError::json_details) {
+                obj[key] = value;
+            }
             (Stream::Stdout, obj.to_string())
         }
         OutputMode::Human => {
@@ -313,6 +319,45 @@ mod tests {
             v["error"],
             "Failed to create a backup: Manual backups and backup schedules are only available for Pro workspaces"
         );
+    }
+
+    #[test]
+    fn json_error_for_a_refused_railql_query_carries_its_diagnostics() {
+        use crate::controllers::railql::diagnostics::{Diagnostic, Fix};
+        let err: anyhow::Error = RailwayError::RailqlQuery {
+            query: Some("metric railway.cpu.limit | sum".into()),
+            diagnostics: vec![Diagnostic {
+                code: "E_SUM_OF_GAUGE".into(),
+                message: "`sum` of a Gauge adds values that are not additive".into(),
+                start: 27,
+                end: 30,
+                severity: "error".into(),
+                details: None,
+                fix: Some(Fix {
+                    title: "Use max".into(),
+                    query: "metric railway.cpu.limit | max".into(),
+                }),
+            }],
+        }
+        .into();
+        let (stream, text) = render_error_message(&err, OutputMode::Json);
+        assert!(matches!(stream, Stream::Stdout));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["code"], "RAILQL_QUERY_ERROR");
+        // One line for machines; the caret drawing is for people.
+        assert_eq!(
+            v["error"],
+            "`sum` of a Gauge adds values that are not additive"
+        );
+        assert_eq!(v["diagnostics"][0]["start"], 27);
+        assert_eq!(
+            v["diagnostics"][0]["fix"]["query"],
+            "metric railway.cpu.limit | max"
+        );
+
+        let (stream, text) = render_error_message(&err, OutputMode::Human);
+        assert!(matches!(stream, Stream::Stderr));
+        assert!(console::strip_ansi_codes(&text).contains("^^^"), "{text}");
     }
 
     #[test]
