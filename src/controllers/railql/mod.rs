@@ -8,6 +8,7 @@
 
 pub mod diagnostics;
 pub mod format;
+pub mod live;
 pub mod render;
 pub mod tail;
 
@@ -129,6 +130,10 @@ pub struct SeriesOutput {
     /// Label keys in the order backboard first gave them, for columns.
     #[serde(skip)]
     pub label_order: Vec<String>,
+    /// Whether a graph of it that ends at now may stay current with a live
+    /// tail (see `live`). The explorer's business, not the output's.
+    #[serde(skip)]
+    pub live_tail: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -324,6 +329,7 @@ pub fn query_output(
                     timestamps: s.timestamps,
                     series,
                     label_order,
+                    live_tail: s.live_tail,
                 }),
                 ..base(
                     Some(Range {

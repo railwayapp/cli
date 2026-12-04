@@ -20,6 +20,7 @@ query RailqlQuery(
       kind
       unit
       windowSeconds
+      liveTail
       rangeStart
       rangeEnd
       timestamps
