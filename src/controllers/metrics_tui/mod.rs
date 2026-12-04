@@ -1,19 +1,9 @@
 mod app;
 mod ui;
 
-use std::io::stdout;
-use std::panic;
-
 use anyhow::Result;
-use crossterm::cursor::{Hide, Show};
 use crossterm::event::{Event, EventStream, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
 use futures_util::{StreamExt, stream};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
 use app::{
@@ -26,6 +16,7 @@ use crate::commands::metrics::Sections;
 use crate::controllers::database::DatabaseType;
 use crate::controllers::project::ProjectEnvironmentInstances;
 use crate::queries::project::ProjectProject;
+use crate::util::tui::Screen;
 
 /// Parameters for single-service metrics TUI
 #[derive(Clone)]
@@ -65,37 +56,6 @@ pub struct ProjectTuiParams {
     pub path: Option<String>,
     pub since_label: String,
     pub sections: Sections,
-}
-
-fn setup_terminal() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
-    enable_raw_mode()?;
-    // Raw mode plus the alternate screen means stderr writes land wherever
-    // the cursor is and stay there until a full repaint, and an inquire
-    // prompt can never complete. The flag makes `reporter::warn` hold its
-    // tongue and every prompt helper fail fast for as long as this screen
-    // is up.
-    crate::util::prompt::set_terminal_owned(true);
-    execute!(
-        stdout(),
-        EnterAlternateScreen,
-        Hide,
-        crossterm::event::EnableMouseCapture
-    )?;
-    let backend = CrosstermBackend::new(stdout());
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    Ok(terminal)
-}
-
-fn restore_terminal() {
-    let _ = execute!(
-        stdout(),
-        LeaveAlternateScreen,
-        Show,
-        crossterm::event::DisableMouseCapture
-    );
-    let _ = disable_raw_mode();
-    crate::util::prompt::set_terminal_owned(false);
 }
 
 /// Time range presets matching the Railway dashboard
@@ -186,16 +146,8 @@ fn spawn_project_http_summaries(
 
 /// Run single-service metrics TUI
 pub async fn run(params: ServiceTuiParams) -> Result<()> {
-    let original_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        original_hook(info);
-    }));
-
-    let mut terminal = setup_terminal()?;
-    let _cleanup = scopeguard::guard((), |_| {
-        restore_terminal();
-    });
+    let mut screen = Screen::enter()?;
+    let terminal = &mut screen.terminal;
 
     let mut app = MetricsApp::new(&params);
     let mut events = EventStream::new();
@@ -307,16 +259,8 @@ pub async fn run(params: ServiceTuiParams) -> Result<()> {
 
 /// Run project-wide metrics TUI (--all)
 pub async fn run_project(params: ProjectTuiParams) -> Result<()> {
-    let original_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        original_hook(info);
-    }));
-
-    let mut terminal = setup_terminal()?;
-    let _cleanup = scopeguard::guard((), |_| {
-        restore_terminal();
-    });
+    let mut screen = Screen::enter()?;
+    let terminal = &mut screen.terminal;
 
     let mut app = ProjectApp::new(&params);
     let mut events = EventStream::new();
