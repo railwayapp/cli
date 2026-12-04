@@ -14,7 +14,7 @@ use crate::{
             self, EnvironmentRef, Page, QueryRequest, Target, render,
             tail::{self, TailRequest},
         },
-        railql_tui::{self, Explorer, Outcome},
+        railql_tui::{self, Explorer},
     },
     errors::RailwayError,
     util::{reporter, time::parse_time},
@@ -29,6 +29,7 @@ use super::*;
   railway o11y query 'metric railway.memory.usage | sum by service'
   railway o11y query 'http{http_status>=500} rollup count by service' --step 0
   railway o11y query 'logs{service=api level=error}' --since 6h
+  railway o11y query 'logs{service=api}' -i
   railway o11y query 'http{service=api} rollup count by http_status_class' -i
   railway o11y query 'http{service=api http_status>=500}' --follow
   railway o11y query 'spans{service=api kind=server} rollup histogram(duration) by name | p99'
@@ -129,7 +130,7 @@ struct QueryArgs {
     #[clap(short = 'f', long, conflicts_with_all = ["until", "before", "step"])]
     follow: bool,
 
-    /// Explore the result full screen: a chart to zoom, pan and keep live, with a legend to pick series from
+    /// Explore the result full screen: a chart to zoom, pan and keep live, or an event stream as a live table with each event's detail
     #[clap(short = 'i', long, conflicts_with_all = ["follow", "before", "after"])]
     interactive: bool,
 }
@@ -386,7 +387,7 @@ async fn explore(
         );
     }
     let target = resolve_target(project, environment).await?;
-    let outcome = railql_tui::run(Explorer {
+    railql_tui::run(Explorer {
         target,
         query: request.query,
         start: request.start,
@@ -399,16 +400,7 @@ async fn explore(
     .map_err(|err| match err.downcast::<RailwayError>() {
         Ok(err) => explain(err),
         Err(err) => err,
-    })?;
-    if let Outcome::Events(out) = outcome {
-        eprintln!(
-            "{}",
-            "The explorer draws series and numbers. This query gives events, so here they are as a table."
-                .dimmed()
-        );
-        print_result(&out);
-    }
-    Ok(())
+    })
 }
 
 /// Prints an event stream as it arrives, until Ctrl+C or until the tail fails

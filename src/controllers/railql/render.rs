@@ -217,7 +217,7 @@ fn series(out: &QueryOutput, s: &SeriesOutput, style: Style) -> Rendered {
 }
 
 /// A row value as text: its human name when it has one, JSON compactly.
-fn cell(value: &Value, display: Option<&String>) -> String {
+pub fn cell(value: &Value, display: Option<&String>) -> String {
     if let Some(name) = display {
         return name.clone();
     }

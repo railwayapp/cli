@@ -37,6 +37,7 @@ fn singular(word: &str) -> &str {
         "queries" => "query",
         "flows" => "flow",
         "packets" => "packet",
+        "events" => "event",
         "cores" => "core",
         other => other,
     }
