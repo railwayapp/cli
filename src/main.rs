@@ -74,6 +74,7 @@ commands!(
     mcp,
     metrics,
     mongo,
+    observability(o11y),
     open,
     outbound_networking as "outbound-network",
     mysql,

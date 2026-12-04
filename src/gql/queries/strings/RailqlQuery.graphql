@@ -1,0 +1,70 @@
+query RailqlQuery(
+  $environmentId: String!
+  $query: String!
+  $startDate: DateTime!
+  $endDate: DateTime
+  $stepSeconds: Int
+  $rows: RailqlRowsInput
+) {
+  railqlQuery(
+    environmentId: $environmentId
+    query: $query
+    startDate: $startDate
+    endDate: $endDate
+    stepSeconds: $stepSeconds
+    rows: $rows
+  ) {
+    __typename
+    ... on RailqlSeriesResult {
+      stepSeconds
+      kind
+      unit
+      windowSeconds
+      rangeStart
+      rangeEnd
+      timestamps
+      series {
+        labels {
+          key
+          value
+          display
+        }
+        values
+      }
+      warnings {
+        code
+        message
+        details
+      }
+    }
+    ... on RailqlScalarResult {
+      value
+      unit
+    }
+    ... on RailqlRowsResult {
+      columns {
+        name
+        type
+      }
+      rows {
+        values
+        display
+      }
+      cursors {
+        oldest
+        newest
+      }
+      hasMore {
+        older
+        newer
+      }
+      rangeStart
+      rangeEnd
+      warnings {
+        code
+        message
+        details
+      }
+    }
+  }
+}
