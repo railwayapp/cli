@@ -369,7 +369,7 @@ pub async fn serve_proxy() -> Result<()> {
     // Process messages inline until the MCP handshake completes so the
     // initialize → initialized ordering is preserved upstream, then handle
     // messages concurrently (harnesses issue parallel tool calls).
-    let mut handshake_done = false;
+    let mut handshake = Handshake::default();
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -397,18 +397,14 @@ pub async fn serve_proxy() -> Result<()> {
             }
         }
 
-        if handshake_done {
+        if handshake.runs_inline(method_of(&msg)) {
+            handle_message(&state, msg, &tx).await;
+        } else {
             let state = state.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 handle_message(&state, msg, &tx).await;
             });
-        } else {
-            let completes_handshake = method_of(&msg) == Some("notifications/initialized");
-            handle_message(&state, msg, &tx).await;
-            if completes_handshake {
-                handshake_done = true;
-            }
         }
     }
 
@@ -431,6 +427,46 @@ fn session_result(state: &ProxyState) -> Result<()> {
     match state.health().unrecovered {
         Some(failure) => Err(anyhow::anyhow!(failure.telemetry_message())),
         None => Ok(()),
+    }
+}
+
+/// Decides which stdin messages are handled inline (in order) and which are
+/// spawned.
+///
+/// The legacy lifecycle (`initialize` → `notifications/initialized`) has to
+/// reach upstream in order, so messages run inline until it completes. The
+/// 2026-07-28 lifecycle has no handshake: the session opens with
+/// `server/discover` (or straight with a request) and never sends
+/// `notifications/initialized`. Handling it inline would let a long-lived
+/// stream such as `subscriptions/listen` block every later message, so the
+/// first request that is not part of a handshake ends the inline phase.
+#[derive(Default)]
+struct Handshake {
+    initialize_seen: bool,
+    done: bool,
+}
+
+impl Handshake {
+    fn runs_inline(&mut self, method: Option<&str>) -> bool {
+        if self.done {
+            return false;
+        }
+        match method {
+            Some("initialize") => {
+                self.initialize_seen = true;
+                true
+            }
+            Some("notifications/initialized") => {
+                self.done = true;
+                true
+            }
+            Some("server/discover") => true,
+            _ if self.initialize_seen => true,
+            _ => {
+                self.done = true;
+                false
+            }
+        }
     }
 }
 
@@ -1107,6 +1143,54 @@ mod tests {
             out.push(line);
         }
         out
+    }
+
+    fn inline_flags(methods: &[&str]) -> Vec<bool> {
+        let mut handshake = Handshake::default();
+        methods
+            .iter()
+            .map(|method| handshake.runs_inline(Some(method)))
+            .collect()
+    }
+
+    #[test]
+    fn legacy_handshake_runs_inline_until_initialized() {
+        assert_eq!(
+            inline_flags(&[
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call",
+            ]),
+            [true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn modern_lifecycle_does_not_serialize_a_subscription_stream() {
+        // 2026-07-28 has no initialize/initialized pair; a long-lived
+        // subscriptions/listen handled inline would block tools/list.
+        assert_eq!(
+            inline_flags(&["server/discover", "subscriptions/listen", "tools/list"]),
+            [true, false, false]
+        );
+        assert_eq!(
+            inline_flags(&["subscriptions/listen", "tools/list"]),
+            [false, false]
+        );
+    }
+
+    #[test]
+    fn discover_probe_then_legacy_fallback_keeps_the_handshake_ordered() {
+        assert_eq!(
+            inline_flags(&[
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+            ]),
+            [true, true, true, false]
+        );
     }
 
     #[test]
