@@ -96,6 +96,7 @@ pub(crate) async fn preexisting_staged_changes_note(ctx: &ServiceContext) -> Opt
         ctx.configs.get_backboard(),
         queries::environment_staged_changes::Variables {
             environment_id: ctx.environment_id.clone(),
+            decrypt_variables: None,
         },
     )
     .await
