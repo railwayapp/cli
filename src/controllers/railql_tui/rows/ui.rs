@@ -111,16 +111,6 @@ fn clock_ms(utc: bool, ms: i64, format: &str) -> String {
     }
 }
 
-/// Text that is safe to draw: no colour codes, no tabs, nothing else a
-/// terminal would act on.
-fn clean(text: &str) -> String {
-    console::strip_ansi_codes(text)
-        .replace('\t', "  ")
-        .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .collect()
-}
-
 /// A value as a table cell shows it: its human name when it has one, ids
 /// short, durations and sizes in their units, one line.
 fn table_cell(app: &App, column: usize, event: &Event) -> String {
@@ -154,7 +144,7 @@ fn table_cell(app: &App, column: usize, event: &Event) -> String {
             return "—".to_string();
         }
     }
-    clean(&render::cell(value, display))
+    render::cell(value, display)
 }
 
 /// `line` cut into pieces at most `width` wide, wherever they fall, as the
@@ -194,10 +184,10 @@ fn detail_lines(app: &App, column: usize, event: &Event, width: usize) -> Vec<Li
         }
         Value::String(s) => {
             if let Some(d) = display {
-                texts.push((clean(d), fg));
+                texts.push((render::clean(d), fg));
             }
             let style = if display.is_some() { dim } else { fg };
-            texts.extend(clean(s).lines().map(|l| (l.to_string(), style)));
+            texts.extend(render::clean(s).lines().map(|l| (l.to_string(), style)));
         }
         Value::Number(n) => {
             let v = n.as_f64();
@@ -217,7 +207,7 @@ fn detail_lines(app: &App, column: usize, event: &Event, width: usize) -> Vec<Li
         }
         other => {
             let pretty = serde_json::to_string_pretty(other).unwrap_or_default();
-            texts.extend(clean(&pretty).lines().map(|l| (l.to_string(), fg)));
+            texts.extend(render::clean(&pretty).lines().map(|l| (l.to_string(), fg)));
         }
     }
     texts

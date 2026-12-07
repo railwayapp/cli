@@ -216,10 +216,20 @@ fn series(out: &QueryOutput, s: &SeriesOutput, style: Style) -> Rendered {
     }
 }
 
+/// Text a terminal draws as it is: no colour codes, tabs as two spaces and
+/// no control characters but newlines, so a table's columns stay put.
+pub fn clean(text: &str) -> String {
+    console::strip_ansi_codes(text)
+        .replace('\t', "  ")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
 /// A row value as text: its human name when it has one, JSON compactly.
 pub fn cell(value: &Value, display: Option<&String>) -> String {
     if let Some(name) = display {
-        return name.clone();
+        return clean(name);
     }
     let text = match value {
         Value::Null => String::new(),
@@ -229,7 +239,7 @@ pub fn cell(value: &Value, display: Option<&String>) -> String {
         other => other.to_string(),
     };
     // One row per line, whatever the message holds.
-    text.replace("\r\n", " ⏎ ").replace('\n', " ⏎ ")
+    clean(&text).replace('\n', " ⏎ ")
 }
 
 fn level_colour(level: &str, padded: String) -> String {

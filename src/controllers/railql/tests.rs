@@ -294,6 +294,23 @@ fn rows_table_names_ids_and_keeps_one_line_per_event() {
 }
 
 #[test]
+fn tabs_and_colour_codes_keep_the_columns_in_place() {
+    // An OpenTelemetry Collector's log line, as it reached a table on 2026-12-07.
+    let message = "2026-12-07T08:51:38.239Z\tinfo\t\u{1b}[32mMetricsExporter\u{1b}[0m\r\n{}";
+    let payload = rows_payload("c-newest", &[("2026-12-01 13:59:00.000", message)]);
+    let out = query_output(&request("logs", Page::Latest, 100), &env(), result(payload));
+    let rendered = render::query(&out, Style::PLAIN);
+    assert_eq!(
+        rendered.stdout.lines().nth(1).unwrap(),
+        "2026-12-01 13:59:00.000  api      error  \
+         2026-12-07T08:51:38.239Z  info  MetricsExporter ⏎ {}  {\"user\":42}"
+    );
+    // The JSON keeps the message as it is.
+    let json = serde_json::to_value(&out).unwrap();
+    assert_eq!(json["rows"]["rows"][0][3], message);
+}
+
+#[test]
 fn a_page_before_a_cursor_drops_the_cursor_row() {
     // At-or-before the cursor: backboard sends the cursor's own row first.
     let payload = rows_payload(
