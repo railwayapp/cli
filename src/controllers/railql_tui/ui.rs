@@ -52,9 +52,11 @@ pub fn palette(theme: &Theme) -> Vec<Color> {
     theme.series.iter().chain(extra).copied().collect()
 }
 
-fn colour(app: &App, index: usize) -> Color {
+/// A series' colour: the one it got when it first came, whatever its place
+/// in this run's result.
+fn colour(app: &App, entry: &SeriesEntry) -> Color {
     let palette = palette(app.theme);
-    palette[index % palette.len()]
+    palette[app.colour_index(entry) % palette.len()]
 }
 
 /// A time on the screen: local, or UTC where the app says so (tests).
@@ -453,9 +455,9 @@ fn drawn<'a>(app: &App, s: &'a SeriesOutput) -> Vec<(usize, &'a SeriesEntry)> {
 fn render_lines(app: &App, frame: &mut Frame, area: Rect) {
     let Some(s) = app.series() else { return };
     let unit = unit_of(app);
-    let lines: Vec<(usize, Vec<Option<f64>>)> = drawn(app, s)
+    let lines: Vec<(Color, Vec<Option<f64>>)> = drawn(app, s)
         .into_iter()
-        .map(|(i, e)| (i, app.points(e)))
+        .map(|(_, e)| (colour(app, e), app.points(e)))
         .collect();
     let present = lines.iter().flat_map(|(_, p)| p.iter().flatten().copied());
     let (lo, hi) = present.fold((0.0f64, f64::NEG_INFINITY), |(lo, hi), v| {
@@ -482,8 +484,8 @@ fn render_lines(app: &App, frame: &mut Frame, area: Rect) {
         .x_bounds([start as f64, end as f64])
         .y_bounds([lo, hi])
         .paint(|ctx| {
-            for (i, points) in &lines {
-                let colour = colour(app, *i);
+            for (colour, points) in &lines {
+                let colour = *colour;
                 let mut previous: Option<(f64, f64)> = None;
                 for (ts, value) in s.timestamps.iter().zip(points) {
                     let Some(v) = value else {
@@ -519,7 +521,7 @@ fn bar_columns(app: &App, s: &SeriesOutput, width: u16) -> Vec<Vec<(f64, Color)>
         .iter()
         .enumerate()
         .filter(|(_, e)| !app.is_hidden(e))
-        .map(|(i, e)| (colour(app, i), app.points(e)))
+        .map(|(_, e)| (colour(app, e), app.points(e)))
         .collect();
     let mut columns = vec![vec![0.0f64; visible.len()]; usize::from(width)];
     for (b, &ts) in s.timestamps.iter().enumerate() {
@@ -632,7 +634,7 @@ fn render_ranking(app: &App, frame: &mut Frame, area: Rect) {
         };
         let bar = format!("{}{}", "█".repeat(eighths / 8), LEFT[eighths % 8]);
         let x = area.x + 2 + label_width as u16;
-        buf.set_string(x, y, &bar, Style::default().fg(colour(app, *i)));
+        buf.set_string(x, y, &bar, Style::default().fg(colour(app, &s.series[*i])));
         buf.set_string(
             x + (bar.width() as u16) + 1,
             y,
@@ -763,8 +765,7 @@ fn render_legend(app: &App, frame: &mut Frame, area: Rect) {
     let rows: Vec<Row> = s
         .series
         .iter()
-        .enumerate()
-        .map(|(i, e)| {
+        .map(|e| {
             let hidden = app.is_hidden(e);
             let points = app.points(e);
             let present: Vec<f64> = points.iter().flatten().copied().collect();
@@ -776,7 +777,7 @@ fn render_legend(app: &App, frame: &mut Frame, area: Rect) {
             let max = present.iter().copied().reduce(f64::max);
             let mut cells = vec![Cell::from(Span::styled(
                 if hidden { "○" } else { "●" },
-                Style::default().fg(if hidden { theme.dim } else { colour(app, i) }),
+                Style::default().fg(if hidden { theme.dim } else { colour(app, e) }),
             ))];
             let mut labels = label_cells(s, e);
             if labels.is_empty() {

@@ -3,7 +3,7 @@
 //! so the range maths, the keys and the live splice are tested as they are.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -161,6 +161,10 @@ pub struct App {
     pub result: Option<QueryOutput>,
     /// Series switched off in the legend, by labels, so a refresh keeps them off.
     pub hidden: HashSet<SeriesKey>,
+    /// Each series' colour, by labels, numbered in the order the series
+    /// first came: a run that returns them in another order (a zoom, a pan)
+    /// leaves every series its colour and its row in the legend.
+    pub colours: HashMap<SeriesKey, usize>,
     /// The legend row selected, in the result's series order.
     pub selected: usize,
     /// The time the cursor is at: the legend shows the values there.
@@ -225,6 +229,7 @@ impl App {
             now: init.now,
             result: None,
             hidden: HashSet::new(),
+            colours: HashMap::new(),
             selected: 0,
             cursor: None,
             loading: false,
@@ -392,6 +397,10 @@ impl App {
                 return Action::Redraw;
             }
         };
+        let selected = self
+            .series()
+            .and_then(|s| s.series.get(self.selected))
+            .map(|e| e.labels.clone());
         match splice_from {
             None => {
                 if self.extraction.is_none() {
@@ -423,9 +432,35 @@ impl App {
         self.error = None;
         self.failures = 0;
         self.updated_at = Some(self.now);
+        self.keep_order(selected);
         let count = self.series().map_or(0, |s| s.series.len());
         self.selected = self.selected.min(count.saturating_sub(1));
         Action::Redraw
+    }
+
+    /// Gives each series the result brings for the first time the next
+    /// colour, puts the series in the order they first came, and keeps the
+    /// selection on the series it was on. A run returns its series in an
+    /// order of its own, which a zoom or a pan changes; this keeps the
+    /// colours, the legend's rows and the stacking put.
+    fn keep_order(&mut self, selected: Option<SeriesKey>) {
+        let colours = &mut self.colours;
+        let Some(s) = self.result.as_mut().and_then(|r| r.series.as_mut()) else {
+            return;
+        };
+        for entry in &s.series {
+            let next = colours.len();
+            colours.entry(entry.labels.clone()).or_insert(next);
+        }
+        s.series.sort_by_key(|e| colours[&e.labels]);
+        if let Some(i) = selected.and_then(|key| s.series.iter().position(|e| e.labels == key)) {
+            self.selected = i;
+        }
+    }
+
+    /// The colour of a series, as an index into the palette.
+    pub fn colour_index(&self, entry: &SeriesEntry) -> usize {
+        self.colours.get(&entry.labels).copied().unwrap_or(0)
     }
 
     fn max_span(&self) -> i64 {
@@ -877,6 +912,63 @@ pub(crate) mod tests {
             a.handle_key(key(KeyCode::Down));
         }
         assert_eq!(a.selected, 2);
+    }
+
+    #[test]
+    fn a_series_keeps_its_colour_and_row_whatever_order_a_run_returns() {
+        let mut a = app(NOW - 3600, None);
+        let run = |a: &mut App, services: &[&str]| {
+            let f = a.fetch();
+            let entries = services
+                .iter()
+                .map(|s| entry(s, vec![json!(1), json!(2)]))
+                .collect();
+            a.apply(
+                f.id,
+                None,
+                Ok(series_output(
+                    "Gauge",
+                    60,
+                    vec![NOW - 120, NOW - 60],
+                    entries,
+                )),
+            );
+        };
+        let order = |a: &App| -> Vec<(String, usize)> {
+            a.series()
+                .unwrap()
+                .series
+                .iter()
+                .map(|e| (e.labels["service"].clone(), a.colour_index(e)))
+                .collect()
+        };
+        run(&mut a, &["api", "worker", "cron"]);
+        a.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(a.selected, 1);
+
+        // A zoom brings them back in another order, one gone and one new.
+        run(&mut a, &["cron", "web", "worker"]);
+        assert_eq!(
+            order(&a),
+            vec![
+                ("worker".to_string(), 1),
+                ("cron".to_string(), 2),
+                ("web".to_string(), 3)
+            ]
+        );
+        assert_eq!(a.selected, 0, "the selection stays on worker");
+
+        // And when the first one comes back, it has its colour and row again.
+        run(&mut a, &["web", "api", "worker"]);
+        assert_eq!(
+            order(&a),
+            vec![
+                ("api".to_string(), 0),
+                ("worker".to_string(), 1),
+                ("web".to_string(), 3)
+            ]
+        );
+        assert_eq!(a.selected, 1);
     }
 
     #[test]
