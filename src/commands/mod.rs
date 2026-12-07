@@ -40,6 +40,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod mongo;
 pub mod mysql;
+pub mod observability;
 pub mod open;
 pub mod outbound_networking;
 mod output;

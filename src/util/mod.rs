@@ -16,6 +16,7 @@ pub mod retry;
 pub mod self_update;
 pub mod shell;
 pub mod time;
+pub mod tui;
 pub mod two_factor;
 pub mod update_status;
 pub mod watcher;

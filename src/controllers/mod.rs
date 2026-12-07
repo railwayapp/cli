@@ -19,6 +19,8 @@ pub mod outbound_networking;
 pub mod patroni;
 pub mod private_network;
 pub mod project;
+pub mod railql;
+pub mod railql_tui;
 pub mod regions;
 pub mod sandbox_exec;
 pub mod scale_tui;

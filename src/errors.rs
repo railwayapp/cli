@@ -160,6 +160,20 @@ pub enum RailwayError {
 
     #[error("Not signed in.")]
     NotAuthenticated,
+
+    /// A RailQL query backboard refused: a compile error, a name that does
+    /// not resolve or a runtime limit, each with where it is in the query.
+    /// Displays rustc style, with a caret under the query when it is known.
+    #[error("{}", crate::controllers::railql::diagnostics::render(query.as_deref(), diagnostics))]
+    RailqlQuery {
+        query: Option<String>,
+        diagnostics: Vec<crate::controllers::railql::diagnostics::Diagnostic>,
+    },
+
+    /// Backboard refused a live tail: the account already has as many open
+    /// as it may, or tails are turned off. Backboard's message says which.
+    #[error("{0}")]
+    RailqlTailLimit(String),
 }
 
 impl RailwayError {
@@ -205,6 +219,34 @@ impl RailwayError {
             RailwayError::OAuthInsufficientGrant => "OAUTH_INSUFFICIENT_GRANT",
             RailwayError::OAuthError(_) => "OAUTH_ERROR",
             RailwayError::NotAuthenticated => "NOT_AUTHENTICATED",
+            RailwayError::RailqlQuery { .. } => "RAILQL_QUERY_ERROR",
+            RailwayError::RailqlTailLimit(_) => "RAILQL_TAIL_LIMIT",
+        }
+    }
+
+    /// The one-line message for structured output, where a multi-line
+    /// human rendering would not belong. None uses the error's Display.
+    pub fn json_message(&self) -> Option<String> {
+        match self {
+            RailwayError::RailqlQuery { diagnostics, .. } => Some(
+                diagnostics
+                    .iter()
+                    .find(|d| d.is_error())
+                    .or(diagnostics.first())
+                    .map_or_else(|| "Invalid RailQL query".to_string(), |d| d.message.clone()),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Extra structured fields for `--json` errors.
+    pub fn json_details(&self) -> Option<(&'static str, serde_json::Value)> {
+        match self {
+            RailwayError::RailqlQuery { diagnostics, .. } => Some((
+                "diagnostics",
+                serde_json::to_value(diagnostics).unwrap_or_default(),
+            )),
+            _ => None,
         }
     }
 
@@ -223,6 +265,9 @@ impl RailwayError {
                 Some("Run `railway link` to connect to a project.")
             }
             RailwayError::NoServiceLinked => Some("Run `railway service` to link a service."),
+            RailwayError::RailqlTailLimit(_) => Some(
+                "Every `railway o11y query --follow` and every live view open in the dashboard holds one. Stop one, then run this again.",
+            ),
             _ => None,
         }
     }
