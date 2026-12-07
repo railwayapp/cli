@@ -141,7 +141,7 @@ fn counters_draw_as_stacked_bars() {
         &draw(&a, 72, 20),
         r#"
 http rollup count by service              production · last 15min ● live
-Counter · requests · step 1min                        updated 1:00:00 PM
+Counter · bars: requests per 1min                     updated 1:00:00 PM
 
 50┤                                                      ▁▁▁
   │                                                      ███      ▂▂▂▂
@@ -264,7 +264,7 @@ fn a_distribution_offers_percentiles() {
         &draw(&a, 72, 16),
         r#"
 spans rollup histogram(duration) by serv… production · last 10min ● live
-Histogram · s · step 1min                             updated 1:00:00 PM
+Histogram of duration (s) · bars: spans per 1min · p… updated 1:00:00 PM
 
 4┤                    ██████                      ██████
  │                    ██████                      ██████
@@ -276,8 +276,8 @@ Histogram · s · step 1min                             updated 1:00:00 PM
 0┤█████ ██████ ██████ ██████ ██████ ██████ ██████ ██████ ██████ ██████
  └┬─────────────────────────────────┬─────────────────────────────────┬
 12:50 PM                        12:55 PM                         1:00 PM
-   service                                                   last  total
-●  api                                                       2     23
+   service                                             last     total
+●  api                                                 2 spans  23 spans
 t range  +/- zoom  ←/→ pan  f live  p p50/p99/avg  ? help  q quit
 "#,
     );
@@ -316,4 +316,42 @@ Gauge · ratio · step 1min                             updated 1:00:00 PM
 t range  +/- zoom  ←/→ pan  f live  space hide  s solo  ? help  q quit
 "#,
     );
+}
+
+#[test]
+fn a_distribution_says_what_its_bars_count() {
+    // `http rollup histogram(total_duration)`: one series with no labels.
+    let timestamps: Vec<i64> = (0..10).map(|i| NOW - 300 + i * 30).collect();
+    let out = series_output(
+        "Histogram",
+        30,
+        timestamps,
+        vec![SeriesEntry {
+            labels: BTreeMap::new(),
+            names: BTreeMap::new(),
+            values: (0..10)
+                .map(|i| json!({ "count": 900 + i, "sum": 1.0 }))
+                .collect(),
+        }],
+    );
+    let mut a = showing("http rollup histogram(total_duration)", 300, out);
+    set_unit(&mut a, "ms");
+    a.result
+        .as_mut()
+        .unwrap()
+        .series
+        .as_mut()
+        .unwrap()
+        .label_order
+        .clear();
+    let drawn = draw(&a, 100, 16);
+    let lines: Vec<&str> = drawn.lines().collect();
+    assert!(
+        lines[1].starts_with(
+            "Histogram of total_duration (ms) · bars: requests per 30s · p for p50, p99 or avg"
+        ),
+        "{drawn}"
+    );
+    assert!(drawn.contains("●  all requests"), "{drawn}");
+    assert!(drawn.contains("909 requests"), "{drawn}");
 }

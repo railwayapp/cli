@@ -59,6 +59,34 @@ fn colour(app: &App, entry: &SeriesEntry) -> Color {
     palette[app.colour_index(entry) % palette.len()]
 }
 
+/// What a query's events are called, for counts of them: `requests` for
+/// `http`, `spans` for `spans`, and so on.
+fn noun(query: &str) -> &'static str {
+    let source = query
+        .trim_start()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or_default();
+    match source {
+        "http" => "requests",
+        "spans" => "spans",
+        "traces" => "traces",
+        "logs" | "build_logs" => "logs",
+        "dns" => "queries",
+        "flows" => "flows",
+        "metric" => "observations",
+        _ => "events",
+    }
+}
+
+/// The field a query's `histogram(…)` reads, if it names one.
+fn histogram_field(query: &str) -> Option<&str> {
+    let (_, rest) = query.split_once("histogram(")?;
+    let (field, _) = rest.split_once(')')?;
+    let field = field.trim();
+    (!field.is_empty()).then_some(field)
+}
+
 /// A time on the screen: local, or UTC where the app says so (tests).
 fn clock(app: &App, ts: i64, format: &str) -> String {
     if app.utc {
@@ -86,9 +114,11 @@ fn label_cells(s: &SeriesOutput, entry: &SeriesEntry) -> Vec<String> {
         .collect()
 }
 
+/// The unit of what is drawn: a distribution draws how many events each
+/// step holds.
 fn unit_of(app: &App) -> String {
     match app.series() {
-        Some(s) if s.kind == "Histogram" => "{count}".to_string(),
+        Some(s) if s.kind == "Histogram" => format!("{{{}}}", noun(&app.query)),
         Some(s) => s.unit.clone(),
         None => app
             .result
@@ -205,15 +235,36 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
 
     let mut about = Vec::new();
     if let Some(s) = app.series() {
-        about.push(s.kind.clone());
         let unit = display_unit(&s.unit);
-        if !unit.is_empty() {
-            about.push(unit);
-        }
-        if s.timestamps.len() == 1 {
-            about.push("one step over the range".to_string());
-        } else {
-            about.push(format!("step {}", format_seconds(s.step_seconds)));
+        let step = format_seconds(s.step_seconds);
+        match app.chart() {
+            // What a bar is, which the axis alone doesn't say: a
+            // distribution draws how many events each step holds.
+            ChartKind::Bars if s.kind == "Histogram" => {
+                let of = match histogram_field(&app.query) {
+                    Some(field) if !unit.is_empty() => format!("{field} ({unit})"),
+                    Some(field) => field.to_string(),
+                    None => format!("{unit} values"),
+                };
+                about.push(format!("Histogram of {of}"));
+                about.push(format!("bars: {} per {step}", noun(&app.query)));
+                about.push("p for p50, p99 or avg".to_string());
+            }
+            ChartKind::Bars if !unit.is_empty() && unit != "ratio" && !unit.contains('/') => {
+                about.push(s.kind.clone());
+                about.push(format!("bars: {unit} per {step}"));
+            }
+            _ => {
+                about.push(s.kind.clone());
+                if !unit.is_empty() {
+                    about.push(unit);
+                }
+                if s.timestamps.len() == 1 {
+                    about.push("one step over the range".to_string());
+                } else {
+                    about.push(format!("step {step}"));
+                }
+            }
         }
         if let Some(w) = s.window_seconds {
             about.push(format!("window {}", format_seconds(w)));
@@ -781,14 +832,13 @@ fn render_legend(app: &App, frame: &mut Frame, area: Rect) {
             ))];
             let mut labels = label_cells(s, e);
             if labels.is_empty() {
-                labels.push(
-                    if app.extraction.is_some() {
-                        "value"
-                    } else {
-                        "all"
-                    }
-                    .to_string(),
-                );
+                labels.push(if app.extraction.is_some() {
+                    "value".to_string()
+                } else if histogram {
+                    format!("all {}", noun(&app.query))
+                } else {
+                    "all".to_string()
+                });
             }
             cells.extend(labels.into_iter().map(Cell::from));
             let mut values = vec![format_ucum(value, &unit)];
