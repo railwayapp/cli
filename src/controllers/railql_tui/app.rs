@@ -152,6 +152,9 @@ pub struct App {
     /// The query's own result is a distribution, so `p` reads numbers off it.
     pub distribution: bool,
     pub extraction: Option<Extraction>,
+    /// `v`'s choice for counts and rates: stacked bars (true) or lines,
+    /// rather than their kind's own. Kept across runs.
+    pub stacked: Option<bool>,
     pub initial: View,
     pub view: View,
     /// `--step`, kept for every run; otherwise the step follows the width.
@@ -223,6 +226,7 @@ impl App {
             environment: init.environment,
             distribution: false,
             extraction: None,
+            stacked: None,
             initial: view,
             view,
             fixed_step: init.step,
@@ -269,11 +273,27 @@ impl App {
             ResultType::Rows => ChartKind::Empty,
             ResultType::Series => match &result.series {
                 Some(s) if s.timestamps.len() == 1 => ChartKind::Ranking,
-                Some(s) if s.kind == "Counter" || s.kind == "Histogram" => ChartKind::Bars,
+                Some(s) if self.can_stack() => match self.stacked {
+                    Some(true) => ChartKind::Bars,
+                    Some(false) => ChartKind::Line,
+                    None if s.kind == "Counter" => ChartKind::Bars,
+                    None => ChartKind::Line,
+                },
+                Some(s) if s.kind == "Histogram" => ChartKind::Bars,
                 Some(_) => ChartKind::Line,
                 None => ChartKind::Empty,
             },
         }
+    }
+
+    /// Whether `v` switches the chart between lines and stacked bars: for
+    /// the kinds whose values add up, Counters (`rollup count`) and
+    /// UpDownCounters (`| rate`, memory), as the dashboard offers. A Gauge's
+    /// values don't add up, so stacking them would mislead.
+    pub fn can_stack(&self) -> bool {
+        self.series().is_some_and(|s| {
+            s.timestamps.len() > 1 && (s.kind == "Counter" || s.kind == "UpDownCounter")
+        })
     }
 
     /// A series' numbers: its values, or a distribution's counts.
@@ -627,6 +647,10 @@ impl App {
                 self.move_cursor(1);
                 Action::Redraw
             }
+            KeyCode::Char('v') if self.can_stack() => {
+                self.stacked = Some(self.chart() != ChartKind::Bars);
+                Action::Redraw
+            }
             KeyCode::Char('p') if self.distribution => {
                 self.extraction = Extraction::after(self.extraction);
                 Action::Fetch
@@ -969,6 +993,47 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(a.selected, 1);
+    }
+
+    #[test]
+    fn v_stacks_counts_and_rates_and_keeps_that_across_runs() {
+        let mut a = app(NOW - 3600, None);
+        let run = |a: &mut App, kind: &str| {
+            let f = a.fetch();
+            let series = vec![
+                entry("eu", vec![json!(1), json!(2)]),
+                entry("us", vec![json!(3), json!(4)]),
+            ];
+            a.apply(
+                f.id,
+                None,
+                Ok(series_output(kind, 60, vec![NOW - 120, NOW - 60], series)),
+            );
+        };
+        // `rollup count by region | rate` is an UpDownCounter: lines, and `v` stacks it.
+        run(&mut a, "UpDownCounter");
+        assert_eq!(a.chart(), ChartKind::Line);
+        assert_eq!(a.handle_key(key(KeyCode::Char('v'))), Action::Redraw);
+        assert_eq!(a.chart(), ChartKind::Bars);
+        // A zoom runs it again; the bars stay.
+        assert_eq!(a.handle_key(key(KeyCode::Char('-'))), Action::Fetch);
+        run(&mut a, "UpDownCounter");
+        assert_eq!(a.chart(), ChartKind::Bars);
+        a.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(a.chart(), ChartKind::Line);
+
+        // A Counter starts as bars and `v` draws it as lines.
+        let mut c = app(NOW - 3600, None);
+        run(&mut c, "Counter");
+        assert_eq!(c.chart(), ChartKind::Bars);
+        c.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(c.chart(), ChartKind::Line);
+
+        // A Gauge's values don't add up: `v` leaves it a line.
+        let mut g = app(NOW - 3600, None);
+        run(&mut g, "Gauge");
+        assert_eq!(g.handle_key(key(KeyCode::Char('v'))), Action::None);
+        assert_eq!(g.chart(), ChartKind::Line);
     }
 
     #[test]

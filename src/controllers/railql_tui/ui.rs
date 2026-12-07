@@ -254,10 +254,13 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
                 about.push(s.kind.clone());
                 about.push(format!("bars: {unit} per {step}"));
             }
-            _ => {
+            chart => {
                 about.push(s.kind.clone());
                 if !unit.is_empty() {
                     about.push(unit);
+                }
+                if chart == ChartKind::Bars {
+                    about.push("stacked bars".to_string());
                 }
                 if s.timestamps.len() == 1 {
                     about.push("one step over the range".to_string());
@@ -877,12 +880,24 @@ fn render_legend(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn key_hints(app: &App) -> Vec<(&'static str, &'static str)> {
-    let mut hints = vec![
+    let mut hints = Vec::new();
+    // First, so it shows however narrow the terminal: what `v` draws instead.
+    if app.can_stack() {
+        hints.push((
+            "v",
+            if app.chart() == ChartKind::Bars {
+                "lines"
+            } else {
+                "stacked bars"
+            },
+        ));
+    }
+    hints.extend([
         ("t", "range"),
         ("+/-", "zoom"),
         ("←/→", "pan"),
         ("f", "live"),
-    ];
+    ]);
     if app.distribution {
         hints.push(("p", "p50/p99/avg"));
     }
@@ -937,6 +952,7 @@ const HELP: &[(&str, &str)] = &[
     ("j / k", "select a series"),
     ("space", "hide or show the selected series"),
     ("s", "show only the selected series, or all again"),
+    ("v", "lines or stacked bars, for counts and rates"),
     ("p", "a distribution's p50, p99 or average"),
     ("r", "run the query again"),
     ("esc", "drop the cursor, then quit"),

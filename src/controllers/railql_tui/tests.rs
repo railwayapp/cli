@@ -159,7 +159,7 @@ Counter · bars: requests per 1min                     updated 1:00:00 PM
    service                        last         total         max
 ●  api                            38 requests  360 requests  38 requests
 ●  worker                         4 requests   100 requests  12 requests
-t range  +/- zoom  ←/→ pan  f live  space hide  s solo  ? help  q quit
+v lines  t range  +/- zoom  ←/→ pan  f live  s solo  ? help  q quit
 "#,
     );
 
@@ -354,4 +354,52 @@ fn a_distribution_says_what_its_bars_count() {
     );
     assert!(drawn.contains("●  all requests"), "{drawn}");
     assert!(drawn.contains("909 requests"), "{drawn}");
+}
+
+#[test]
+fn v_draws_a_rate_as_stacked_bars() {
+    // `http{service=api} rollup count by region | rate`: an UpDownCounter.
+    let timestamps: Vec<i64> = (0..10).map(|i| NOW - 600 + i * 60).collect();
+    let out = series_output(
+        "UpDownCounter",
+        60,
+        timestamps,
+        vec![
+            named(
+                "us-west2",
+                "us-west2",
+                (0..10).map(|i| json!(2 + i % 3)).collect(),
+            ),
+            named(
+                "europe-west4",
+                "europe-west4",
+                (0..10).map(|_| json!(1.5)).collect(),
+            ),
+        ],
+    );
+    let mut a = showing("http{service=api} rollup count by region | rate", 600, out);
+    set_unit(&mut a, "{requests}/s");
+    let drawn = draw(&a, 100, 16);
+    assert!(
+        drawn
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("v stacked bars  t range"),
+        "{drawn}"
+    );
+    assert!(!drawn.contains('█'), "{drawn}");
+
+    a.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    let drawn = draw(&a, 100, 16);
+    let lines: Vec<&str> = drawn.lines().collect();
+    assert!(
+        lines[1].starts_with("UpDownCounter · requests/s · stacked bars · step 1min"),
+        "{drawn}"
+    );
+    assert!(drawn.contains('█'), "{drawn}");
+    assert!(
+        lines.last().unwrap().starts_with("v lines  t range"),
+        "{drawn}"
+    );
 }
