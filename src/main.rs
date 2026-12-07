@@ -124,10 +124,10 @@ fn try_dispatch_update(
     skipped_version: Option<&str>,
     method: &util::install_method::InstallMethod,
 ) {
-    if skipped_version == Some(version) {
+    if skipped_version == Some(version) || util::install_method::is_dev_build() {
         return;
     }
-    if method.can_self_update() && method.can_write_binary() {
+    if method.can_auto_self_update() {
         let _ = util::self_update::spawn_background_download(version);
     } else if method.can_auto_run_package_manager() {
         let _ = util::check_update::spawn_package_manager_update(*method);

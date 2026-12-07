@@ -161,6 +161,15 @@ impl InstallMethod {
         matches!(self, InstallMethod::Shell) && is_self_update_platform()
     }
 
+    /// Whether automatic updates may download a release and swap it in for
+    /// the running binary. This is the gate for both staging a download and
+    /// applying a staged one: `~/.railway/staged-update` is shared by every
+    /// `railway` binary on the machine, so only a binary that would have
+    /// staged the update itself may apply it.
+    pub fn can_auto_self_update(&self) -> bool {
+        !is_dev_build() && self.can_self_update() && self.can_write_binary()
+    }
+
     /// Whether the current process can write to the directory containing the
     /// binary.  Returns `false` for paths like `/usr/local/bin` that were
     /// installed with `sudo` and are not writable by the current user.
@@ -242,10 +251,47 @@ impl InstallMethod {
     }
 }
 
+/// Whether this binary was built by `cargo build` or `cargo run` (debug
+/// assertions on). Automatic updates never install anything for a dev build:
+/// applying a staged release would replace it with that release, and a
+/// package manager update would touch whatever global install its path
+/// happens to resemble.
+pub fn is_dev_build() -> bool {
+    cfg!(debug_assertions)
+}
+
 /// Returns `true` when the release pipeline publishes a binary for the
 /// current OS, i.e. self-update can actually download an asset.
 /// FreeBSD is recognized by the install script but no release asset is
 /// published, so it must not enter the self-update path.
 fn is_self_update_platform() -> bool {
     matches!(std::env::consts::OS, "macos" | "linux" | "windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_manager_and_unknown_installs_never_auto_self_update() {
+        for method in [
+            InstallMethod::Homebrew,
+            InstallMethod::Npm,
+            InstallMethod::Bun,
+            InstallMethod::Cargo,
+            InstallMethod::Scoop,
+            InstallMethod::Unknown,
+        ] {
+            assert!(!method.can_auto_self_update(), "{method:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_builds_never_auto_self_update() {
+        assert!(is_dev_build());
+        // Even a binary that looks like a shell install must not replace
+        // itself with a release when it came from `cargo build`.
+        assert!(!InstallMethod::Shell.can_auto_self_update());
+    }
 }
