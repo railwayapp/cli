@@ -109,6 +109,12 @@ pub struct Args {
     #[clap(short, long)]
     /// Message to attach to the deployment
     message: Option<String>,
+
+    #[clap(long)]
+    /// Deploy this directory as a Website: a static site, or a site with a
+    /// server, served from Railway's edge. Creates a Website service when the
+    /// target service doesn't exist.
+    website: bool,
 }
 
 pub async fn command(args: Args) -> Result<()> {
@@ -202,7 +208,30 @@ pub async fn command(args: Args) -> Result<()> {
         })?;
     let environment_id = get_matched_environment(&project, environment)?.id;
 
-    let service = get_or_prompt_service(linked_project, project, args.service).await?;
+    let service = if args.website {
+        let linked_here = linked_project
+            .as_ref()
+            .filter(|lp| lp.project == project_id);
+        let linked_service = linked_here.and_then(|lp| lp.service.as_deref());
+        let (service_id, created) = website_service(
+            &client,
+            &configs,
+            &project,
+            &environment_id,
+            &args,
+            linked_service,
+        )
+        .await?;
+        // A new Website is linked when this directory is linked to its
+        // project and to no service, so the next run deploys to it again.
+        if created && linked_here.is_some() && linked_service.is_none() {
+            configs.link_service(service_id.clone())?;
+            configs.write()?;
+        }
+        Some(service_id)
+    } else {
+        get_or_prompt_service(linked_project, project, args.service).await?
+    };
 
     let is_tty = std::io::stdout().is_terminal() && !args.json;
 
@@ -628,6 +657,106 @@ fn get_deploy_paths(args: &Args, linked_project_path: Option<String>) -> Result<
     }
 }
 
+/// The name of the directory being deployed, used to name a new service.
+fn directory_name(args: &Args) -> Result<Option<String>> {
+    let path = match &args.path {
+        Some(path) => path.clone(),
+        None => std::env::current_dir().context("Failed to get current directory")?,
+    };
+    Ok(path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string()))
+}
+
+/// The Website service `railway up --website` deploys to: the service named by
+/// `--service`, else the linked one, else the one named after the directory.
+/// When none of them exists, a Website with that name is created. Returns the
+/// service's ID, and whether it was created.
+async fn website_service(
+    client: &reqwest::Client,
+    configs: &Configs,
+    project: &queries::project::ProjectProject,
+    environment_id: &str,
+    args: &Args,
+    linked_service: Option<&str>,
+) -> Result<(String, bool)> {
+    let directory = directory_name(args)?;
+    let find = |wanted: &str| {
+        project
+            .services
+            .edges
+            .iter()
+            .map(|edge| &edge.node)
+            .find(|service| service.id == wanted || service.name == wanted)
+    };
+    let existing = match &args.service {
+        Some(arg) => find(arg),
+        None => linked_service
+            .and_then(find)
+            .or_else(|| directory.as_deref().and_then(find)),
+    };
+
+    if let Some(service) = existing {
+        if service.kind != Some(queries::project::ServiceKind::WEBSITE) {
+            bail!(
+                "Service \"{}\" isn't a Website. Convert it in its settings, or pass `--service` with a new name to create a Website.",
+                service.name
+            );
+        }
+        return Ok((service.id.clone(), false));
+    }
+    if let Some(arg) = args
+        .service
+        .as_deref()
+        .filter(|arg| super::code::is_uuid(arg))
+    {
+        bail!("Service {arg} not found");
+    }
+
+    let name = args.service.clone().or(directory);
+    let id = create_website_service(
+        client,
+        configs,
+        &project.id,
+        environment_id,
+        name,
+        args.json,
+    )
+    .await?;
+    Ok((id, true))
+}
+
+/// Creates a Website service in one environment of a project, and returns
+/// its ID.
+async fn create_website_service(
+    client: &reqwest::Client,
+    configs: &Configs,
+    project_id: &str,
+    environment_id: &str,
+    name: Option<String>,
+    json: bool,
+) -> Result<String> {
+    let vars = mutations::website_service_create::Variables {
+        name,
+        project_id: project_id.to_owned(),
+        environment_id: Some(environment_id.to_owned()),
+    };
+    let created =
+        post_graphql::<mutations::WebsiteServiceCreate, _>(client, configs.get_backboard(), vars)
+            .await?
+            .service_create;
+    if !json {
+        println!(
+            "  {} Created Website service {}",
+            "✓".green(),
+            created.name.bold()
+        );
+    }
+    Ok(created.id)
+}
+
 /// Drop into the login flow when the user isn't signed in. Sign-up
 /// and sign-in go through the same OAuth surface, so we don't bother
 /// prompting the user to declare which they're doing — the backend
@@ -878,6 +1007,24 @@ async fn deploy_new_project(args: &Args) -> Result<()> {
     )?;
     configs.write()?;
 
+    // A Website needs its service created as one before the upload; an
+    // ordinary service is created by the upload itself.
+    let website_service_id = if args.website {
+        Some(
+            create_website_service(
+                &client,
+                &configs,
+                &project_create.id,
+                &environment.id,
+                Some(project_create.name.clone()),
+                args.json,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // Bundle the directory.
     let bundle_spinner = step_spinner(args.json, "Bundling project");
     let DeployTarball {
@@ -903,7 +1050,7 @@ async fn deploy_new_project(args: &Args) -> Result<()> {
         &hostname,
         &project_create.id,
         &environment.id,
-        None,
+        website_service_id.as_deref(),
         None,
         tarball,
     )
@@ -915,7 +1062,8 @@ async fn deploy_new_project(args: &Args) -> Result<()> {
     // backboard's /up endpoint creates a service implicitly but doesn't
     // return its id, so recover it from the logs_url
     // (.../project/<pid>/service/<sid>?...) to link the service too.
-    let service_id = parse_service_id_from_logs_url(&up_response.logs_url);
+    let service_id =
+        website_service_id.or_else(|| parse_service_id_from_logs_url(&up_response.logs_url));
     match &service_id {
         Some(service_id) => configs.link_service(service_id.clone())?,
         None => crate::util::reporter::warn(

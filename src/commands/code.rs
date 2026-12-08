@@ -2534,7 +2534,7 @@ fn combined_provision_payload(
 /// Railway ids take. Names can't collide with it in practice, and a
 /// pathological UUID-shaped name merely skips a convenience resolution — the
 /// mutation that follows still validates the id.
-fn is_uuid(value: &str) -> bool {
+pub(crate) fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 36 {
         return false;
