@@ -197,6 +197,37 @@ pub fn diff_graphs_following(
                 change["details"] = json!(details);
             }
             changes.push(change);
+            // Database creation applies the engine default image before the rest of
+            // the resource. Reassert the authored source in the same change set so
+            // the first deploy uses the pinned image instead of drifting on the next plan.
+            if resource_type(resource) == "database" {
+                reject_database_volume_attachments(resource, &mut diagnostics);
+                if let Some(volume) = resource
+                    .get("volume")
+                    .filter(|volume| volume.as_object().is_some_and(|fields| !fields.is_empty()))
+                {
+                    changes.push(update(
+                        &address,
+                        "volume",
+                        Value::Null,
+                        volume.clone(),
+                        format!("Set {} volume", resource_name(resource)),
+                        None,
+                        "safe",
+                    ));
+                }
+                if let Some(source) = resource.get("source").filter(|source| !source.is_null()) {
+                    changes.push(update(
+                        &address,
+                        "source",
+                        Value::Null,
+                        source.clone(),
+                        format!("Set {} source during creation", resource_name(resource)),
+                        None,
+                        "safe",
+                    ));
+                }
+            }
             continue;
         }
         let mut previous = previous.unwrap().clone();
@@ -267,7 +298,9 @@ pub fn diff_graphs_following(
         diff_top_level_field(previous, resource, "source", &mut changes);
         diff_top_level_field(previous, resource, "build", &mut changes);
         if resource_type(previous) == "database" && resource_type(resource) == "database" {
+            reject_database_volume_attachments(resource, &mut diagnostics);
             diff_database_deploy(previous, resource, &mut changes);
+            diff_database_volume(previous, resource, &mut changes);
         } else if resource_type(previous) == "service" && resource_type(resource) == "service" {
             diff_service_deploy(previous, resource, &mut changes, &mut diagnostics);
         } else {
@@ -279,6 +312,9 @@ pub fn diff_graphs_following(
             diff_top_level_field(previous, resource, "cdn", &mut changes);
         }
         diff_networking(previous, resource, &mut changes, &mut diagnostics);
+        if resource_type(resource) == "service" && field_str(resource, "kind") != Some("function") {
+            warn_omitted_values_left_in_place(previous, resource, &mut diagnostics);
+        }
         if resource_type(previous) == "bucket" && resource_type(resource) == "bucket" {
             if bucket_region(previous) != bucket_region(resource) {
                 diagnostics.push(Diagnostic {
@@ -1027,6 +1063,9 @@ fn diagnose_unsupported_custom_domains(
 }
 
 fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+    if resource_type(resource) == "database" {
+        return;
+    }
     let before = previous.get("volumeAttachments");
     let after = resource.get("volumeAttachments");
     let normalized_before = normalize_for_diff("volumeAttachments", before.unwrap_or(&Value::Null));
@@ -1265,6 +1304,9 @@ fn diff_top_level_field(
 ) {
     let mut before = previous.get(field_name).cloned().unwrap_or(Value::Null);
     let mut after = resource.get(field_name).cloned().unwrap_or(Value::Null);
+    if field_name == "build" {
+        (before, after) = align_build_command(&before, &after);
+    }
     if field_name == "source"
         && resource_type(previous) == "database"
         && is_equivalent_database_source(previous, &after)
@@ -1339,6 +1381,7 @@ fn diff_service_deploy(
             &desired_deploy,
         )
     };
+    let (before, after) = align_limit_override(&before, &after);
     let normalized_before = normalize_for_diff("deploy", &before);
     let normalized_after = normalize_for_diff("deploy", &after);
     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
@@ -1553,6 +1596,80 @@ fn diff_volume_config(previous: &Value, resource: &Value, changes: &mut Vec<Valu
     ));
 }
 
+fn reject_database_volume_attachments(resource: &Value, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(attachments) = resource.get("volumeAttachments").and_then(Value::as_object) else {
+        return;
+    };
+    if attachments.is_empty() {
+        return;
+    }
+    let helper = field_str(resource, "engine").unwrap_or("database");
+    diagnostics.push(Diagnostic {
+        severity: "error".into(),
+        path: format!("resources.{}.volumeAttachments", resource_addr(resource)),
+        message: format!(
+            "{helper}() owns its data volume. volumeAttachments on a database are not applied, so this plan would stay dirty. Set size, region, and alerts on {helper}(\"name\", {{ volume: {{ sizeMB: 50000 }} }}) instead."
+        ),
+    });
+}
+
+fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+    let Some(desired) = resource.get("volume").and_then(Value::as_object) else {
+        return;
+    };
+    if desired.is_empty() {
+        return;
+    }
+    let mut before = previous.get("volume").cloned().unwrap_or(json!({}));
+    if let Some(obj) = before.as_object_mut() {
+        obj.retain(|key, _| desired.contains_key(key));
+    } else {
+        before = json!({});
+    }
+    let after = Value::Object(desired.clone());
+    let normalized_before = normalize_for_diff("volume", &before);
+    let normalized_after = normalize_for_diff("volume", &after);
+    if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
+        return;
+    }
+    let previous_size = before.get("sizeMB").and_then(Value::as_i64);
+    let desired_size = desired.get("sizeMB").and_then(Value::as_i64);
+    let region_changed =
+        desired.get("region").is_some() && desired.get("region") != before.get("region");
+    let severity = if region_changed
+        || matches!((previous_size, desired_size), (Some(prev), Some(next)) if next < prev)
+    {
+        "destructive"
+    } else {
+        "safe"
+    };
+    let summary = if let (Some(prev), Some(next)) = (previous_size, desired_size) {
+        if next != prev {
+            format!(
+                "Resize {} volume from {prev}MB to {next}MB",
+                resource_name(resource)
+            )
+        } else {
+            summary_for_field(resource, "volume", &normalized_before, &normalized_after)
+        }
+    } else {
+        summary_for_field(resource, "volume", &normalized_before, &normalized_after)
+    };
+    changes.push(update(
+        &resource_addr(resource),
+        "volume",
+        before,
+        after,
+        summary,
+        Some(changed_leaf_paths(
+            &normalized_before,
+            &normalized_after,
+            "volume",
+        )),
+        severity,
+    ));
+}
+
 fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
     let (mut previous_deploy, resource_deploy) = strip_write_only_registry_credentials(
         previous.get("deploy").unwrap_or(&Value::Null),
@@ -1597,6 +1714,138 @@ fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Va
         Some(details),
         "safe",
     ));
+}
+
+/// A missing line leaves the live value. Warn only when the file still has the
+/// parent block, so a partial file that never mentions build or deploy stays quiet.
+fn warn_omitted_values_left_in_place(
+    previous: &Value,
+    resource: &Value,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (parent, field) in [
+        ("build", "buildCommand"),
+        ("deploy", "startCommand"),
+        ("deploy", "limitOverride"),
+    ] {
+        let Some(desired) = resource.get(parent).and_then(Value::as_object) else {
+            continue;
+        };
+        if desired.contains_key(field) {
+            continue;
+        }
+        let Some(live) = previous.get(parent).and_then(|block| block.get(field)) else {
+            continue;
+        };
+        if live.is_null() || live.as_str().is_some_and(|text| text.is_empty()) {
+            continue;
+        }
+        if live.as_object().is_some_and(|object| object.is_empty()) {
+            continue;
+        }
+        diagnostics.push(Diagnostic {
+            severity: "warning".into(),
+            path: format!("resources.{}.{parent}.{field}", resource_addr(resource)),
+            message: format!(
+                "{} {parent}.{field} is still {}. A missing line leaves it. Set {field} to null to clear it.",
+                resource_name(resource),
+                omitted_value(live)
+            ),
+        });
+    }
+}
+
+fn omitted_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => {
+            let shown: String = text.chars().take(80).collect();
+            if text.chars().count() > 80 {
+                format!("{shown}…")
+            } else {
+                format!("{shown:?}")
+            }
+        }
+        _ => "set".to_string(),
+    }
+}
+
+/// `buildCommand: null` or `""` clears. Omitting the key keeps the live command.
+fn align_build_command(before: &Value, after: &Value) -> (Value, Value) {
+    let explicit_clear = after.as_object().is_some_and(|build| {
+        build
+            .get("buildCommand")
+            .is_some_and(|command| command.is_null() || command.as_str() == Some(""))
+    });
+    if explicit_clear {
+        let mut after = after.clone();
+        if let Some(build) = after.as_object_mut() {
+            build.insert("buildCommand".into(), Value::Null);
+        }
+        return (before.clone(), after);
+    }
+    (
+        drop_unauthored_platform_fields(before, after, &["buildCommand"]),
+        after.clone(),
+    )
+}
+
+const LIMIT_DISPLAY_FIELDS: &[&str] = &["cpuDescription", "memoryDescription", "diskDescription"];
+
+/// Display strings are derived. A missing container field is not a clear.
+/// `null` still clears that field. Omitting `limitOverride` leaves it alone.
+fn align_limit_override(before: &Value, after: &Value) -> (Value, Value) {
+    let mut before = before.clone();
+    let mut after = after.clone();
+    strip_limit_display(&mut before);
+    strip_limit_display(&mut after);
+    let Some(after_obj) = after.as_object() else {
+        return (before, after);
+    };
+    if !after_obj.contains_key("limitOverride") {
+        if let Some(before_obj) = before.as_object_mut() {
+            before_obj.remove("limitOverride");
+        }
+        return (before, after);
+    }
+    if after_obj.get("limitOverride").is_some_and(Value::is_null) {
+        return (before, after);
+    }
+    let Some(after_containers) = after
+        .get("limitOverride")
+        .and_then(|limit| limit.get("containers"))
+        .and_then(Value::as_object)
+    else {
+        return (before, after);
+    };
+    let Some(before_containers) = before
+        .get_mut("limitOverride")
+        .and_then(|limit| limit.get_mut("containers"))
+        .and_then(Value::as_object_mut)
+    else {
+        return (before, after);
+    };
+    let drop_keys: Vec<String> = before_containers
+        .keys()
+        .filter(|key| !after_containers.contains_key(*key))
+        .cloned()
+        .collect();
+    for key in drop_keys {
+        before_containers.remove(&key);
+    }
+    (before, after)
+}
+
+fn strip_limit_display(deploy: &mut Value) {
+    let Some(containers) = deploy
+        .get_mut("limitOverride")
+        .and_then(|limit| limit.get_mut("containers"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for key in LIMIT_DISPLAY_FIELDS {
+        containers.remove(*key);
+    }
 }
 
 fn drop_unauthored_platform_fields(
@@ -1926,7 +2175,11 @@ fn update(
 /// settings live on the edge and never reach the container. Mirrors
 /// backboard's `changesThatSkipRedeploy`.
 fn deploy_effect_for_update(field_name: &str, details: Option<&[String]>) -> &'static str {
-    if field_name == "config" || field_name == "groupId" || field_name == "cdn" {
+    if field_name == "config"
+        || field_name == "groupId"
+        || field_name == "cdn"
+        || field_name == "volume"
+    {
         return "none";
     }
     if field_name == "tracing" {
@@ -2213,7 +2466,12 @@ fn normalize_for_diff(field_name: &str, value: &Value) -> Value {
         if copy.get("buildEnvironment") == Some(&json!("V3")) {
             copy.remove("buildEnvironment");
         }
-        if copy.get("buildCommand") == Some(&json!("")) {
+        // Absent, "", and null are the same cleared command. Keeping null
+        // would plan the clear again after it had already landed.
+        if copy
+            .get("buildCommand")
+            .is_some_and(|command| command.is_null() || command.as_str() == Some(""))
+        {
             copy.remove("buildCommand");
         }
         if copy.get("dockerfilePath") == Some(&json!("Dockerfile")) {

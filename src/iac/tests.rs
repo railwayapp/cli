@@ -341,6 +341,171 @@ fn count_only_replica_changes_keep_current_region() {
 }
 
 #[test]
+fn null_build_command_clears_and_omission_does_not() {
+    let current = graph_from(vec![service(
+        "backend",
+        json!({ "build": { "buildCommand": "npm run build" } }),
+    )]);
+    let omitted = graph_from(vec![service(
+        "backend",
+        json!({ "build": { "builder": "RAILPACK" } }),
+    )]);
+    let omitted_plan = diff(&current, &omitted);
+    assert!(
+        omitted_plan.changes.is_empty(),
+        "{:?}",
+        omitted_plan.changes
+    );
+    assert_eq!(omitted_plan.diagnostics.len(), 1);
+    assert_eq!(omitted_plan.diagnostics[0].severity, "warning");
+    assert!(omitted_plan.diagnostics[0].message.contains("leaves it"));
+    assert!(omitted_plan.diagnostics[0].message.contains("null"));
+
+    for command in [Value::Null, json!("")] {
+        let cleared = graph_from(vec![service(
+            "backend",
+            json!({ "build": { "buildCommand": command } }),
+        )]);
+        let change_set = diff(&current, &cleared);
+        assert_eq!(change_set.changes.len(), 1, "{:?}", change_set.changes);
+        assert_eq!(change_set.changes[0]["field"], "build");
+        assert!(change_set.changes[0]["after"]["buildCommand"].is_null());
+    }
+
+    let cleared = graph_from(vec![service(
+        "backend",
+        json!({ "build": { "builder": "DOCKERFILE" } }),
+    )]);
+    let still_null = graph_from(vec![service(
+        "backend",
+        json!({ "build": { "builder": "DOCKERFILE", "buildCommand": null } }),
+    )]);
+    assert!(
+        diff(&cleared, &still_null).changes.is_empty(),
+        "{:?}",
+        diff(&cleared, &still_null).changes
+    );
+}
+
+#[test]
+fn reasserts_a_custom_database_image_during_creation() {
+    let current = graph_from(vec![]);
+    let mut database = postgres("Postgres", Some("us-west2"));
+    let pinned_image = "ghcr.io/railwayapp-templates/postgres-ssl:17";
+    database["image"] = json!(pinned_image);
+    database["source"] = image(pinned_image);
+    let change_set = diff(&current, &graph_from(vec![database]));
+    let changes = &change_set.changes;
+
+    assert_eq!(
+        kinds(&change_set),
+        vec!["resource.create", "resource.update"]
+    );
+    assert_eq!(changes[1]["address"], "database.Postgres");
+    assert_eq!(changes[1]["field"], "source");
+    assert_eq!(changes[1]["after"], image(pinned_image));
+}
+
+#[test]
+fn project_pin_refuses_a_different_linked_project() {
+    let pinned = "11111111-1111-1111-1111-111111111111";
+    let linked = "22222222-2222-2222-2222-222222222222";
+    let message = super::engine::project_pin_error(Some(pinned), linked).unwrap();
+    assert!(message.contains(pinned));
+    assert!(message.contains(linked));
+    assert!(super::engine::project_pin_error(None, linked).is_none());
+    assert!(super::engine::project_pin_error(Some(linked), linked).is_none());
+    assert!(super::engine::project_pin_error(Some("  "), linked).is_none());
+
+    let graph = project_definition_to_graph(&json!({
+        "name": "app",
+        "id": pinned,
+        "resources": [],
+    }));
+    assert_eq!(graph.project.id.as_deref(), Some(pinned));
+    assert!(
+        unknown_field_diagnostics(&json!({
+            "name": "app",
+            "id": pinned,
+            "resources": [],
+        }))
+        .is_empty()
+    );
+}
+
+#[test]
+fn limit_display_fields_and_unmentioned_disk_do_not_plan() {
+    let current = graph_from(vec![service(
+        "backend",
+        json!({
+            "deploy": {
+                "limitOverride": {
+                    "containers": {
+                        "cpu": 1,
+                        "cpuDescription": "1 vCPU",
+                        "memoryBytes": 2147483648_i64,
+                        "memoryDescription": "2 GB",
+                        "diskBytes": 100000000000_i64,
+                        "diskDescription": "100 GB"
+                    }
+                }
+            }
+        }),
+    )]);
+    let omitted = graph_from(vec![service(
+        "backend",
+        json!({ "deploy": { "numReplicas": 1 } }),
+    )]);
+    assert!(
+        diff(&current, &omitted)
+            .changes
+            .iter()
+            .all(|change| !change.to_string().contains("limitOverride")),
+        "{:?}",
+        diff(&current, &omitted).changes
+    );
+
+    let partial = graph_from(vec![service(
+        "backend",
+        json!({
+            "deploy": {
+                "limitOverride": {
+                    "containers": { "cpu": 1, "memoryBytes": 2147483648_i64 }
+                }
+            }
+        }),
+    )]);
+    assert!(
+        diff(&current, &partial).changes.is_empty(),
+        "{:?}",
+        diff(&current, &partial).changes
+    );
+
+    let clear_disk = graph_from(vec![service(
+        "backend",
+        json!({
+            "deploy": {
+                "limitOverride": {
+                    "containers": {
+                        "cpu": 1,
+                        "memoryBytes": 2147483648_i64,
+                        "diskBytes": null
+                    }
+                }
+            }
+        }),
+    )]);
+    let change_set = diff(&current, &clear_disk);
+    assert!(
+        change_set.changes.iter().any(|change| {
+            change["after"]["limitOverride"]["containers"]["diskBytes"].is_null()
+        }),
+        "{:?}",
+        change_set.changes
+    );
+}
+
+#[test]
 fn dockerfile_build_defaults_do_not_drift() {
     let current = graph_from(vec![service(
         "backend",
@@ -447,6 +612,60 @@ fn database_region_maps_to_service_and_volume() {
         json!({ "europe-west4": { "numReplicas": 1 } })
     );
     assert_eq!(config["volumes"]["volume-id"]["region"], "europe-west4");
+}
+
+#[test]
+fn database_volume_round_trips_and_attachments_do_not() {
+    let current = environment_config_to_graph(
+        &json!({
+            "services": {
+                "db-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": {
+                        "multiRegionConfig": { "europe-west4-drams3a": { "numReplicas": 1 } },
+                        "requiredMountPath": "/var/lib/postgresql/data"
+                    },
+                    "volumeMounts": { "vol-id": { "mountPath": "/var/lib/postgresql/data" } }
+                }
+            },
+            "volumes": {
+                "vol-id": {
+                    "sizeMB": 50000,
+                    "region": "europe-west4-drams3a",
+                    "alerts": { "usage": { "80": {}, "95": {}, "100": {} } },
+                    "allowOnlineResize": true
+                }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("db-id", "Postgres")]),
+            volume_names_by_id: super::compiler::map_from_str(&[("vol-id", "postgres-volume")]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl-postgres")]),
+            ..Default::default()
+        },
+    );
+    let mut declared = postgres("Postgres", Some("europe-west4-drams3a"));
+    declared["volume"] = json!({ "sizeMB": 50000 });
+    let desired = graph_from(vec![declared]);
+    assert!(
+        diff(&current, &desired).changes.is_empty(),
+        "{:?}",
+        diff(&current, &desired).changes
+    );
+
+    let mut attached = postgres("Postgres", Some("europe-west4-drams3a"));
+    attached["volumeAttachments"] = json!({
+        "postgres-volume": {
+            "volume": "volume.postgres-volume",
+            "mountPath": "/var/lib/postgresql/data"
+        }
+    });
+    let dirty = diff(&current, &graph_from(vec![attached]));
+    assert!(dirty.changes.is_empty());
+    assert!(dirty.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "error" && diagnostic.message.contains("volumeAttachments")
+    }));
 }
 
 #[test]

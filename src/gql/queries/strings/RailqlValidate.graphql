@@ -1,0 +1,28 @@
+query RailqlValidate($environmentId: String!, $query: String!) {
+  railqlValidate(environmentId: $environmentId, query: $query) {
+    valid
+    resultType
+    kind
+    unit
+    keys
+    windowSeconds
+    source
+    columns {
+      name
+      type
+    }
+    canonical
+    diagnostics {
+      code
+      message
+      start
+      end
+      severity
+      details
+      fix {
+        title
+        query
+      }
+    }
+  }
+}

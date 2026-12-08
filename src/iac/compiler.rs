@@ -12,6 +12,7 @@ use super::json::{field, field_str, prune_empty};
 /// Top-level project keys `project_definition_to_graph` reads, plus `variables`.
 pub const IAC_PROJECT_FIELDS: &[&str] = &[
     "name",
+    "id",
     "resources",
     "services",
     "Resources",
@@ -49,6 +50,7 @@ pub const IAC_RESOURCE_FIELDS: &[&str] = &[
     "env",
     "output",
     "defaultMountPath",
+    "volume",
     "color",
     "icon",
     "isCollapsed",
@@ -95,6 +97,9 @@ pub fn project_definition_to_graph(definition: &Value) -> RailwayGraph {
         if !matches!(resource_type(&resource), "service" | "database") {
             continue;
         }
+        if resource_type(&resource) == "database" {
+            continue;
+        }
         let Some(attachments) = field(&resource, "volumeAttachments").and_then(Value::as_object)
         else {
             continue;
@@ -126,18 +131,22 @@ pub fn project_definition_to_graph(definition: &Value) -> RailwayGraph {
             continue;
         }
         let from = resource_addr(resource);
-        if let Some(attachments) = field(resource, "volumeAttachments").and_then(Value::as_object) {
-            for attachment in attachments.values() {
-                if let (Some(volume), Some(mount)) = (
-                    field_str(attachment, "volume"),
-                    field_str(attachment, "mountPath"),
-                ) {
-                    edges.push(Edge {
-                        from: from.clone(),
-                        to: volume.to_string(),
-                        kind: "mount".to_string(),
-                        key: Some(mount.to_string()),
-                    });
+        if resource_type(resource) != "database" {
+            if let Some(attachments) =
+                field(resource, "volumeAttachments").and_then(Value::as_object)
+            {
+                for attachment in attachments.values() {
+                    if let (Some(volume), Some(mount)) = (
+                        field_str(attachment, "volume"),
+                        field_str(attachment, "mountPath"),
+                    ) {
+                        edges.push(Edge {
+                            from: from.clone(),
+                            to: volume.to_string(),
+                            kind: "mount".to_string(),
+                            key: Some(mount.to_string()),
+                        });
+                    }
                 }
             }
         }
@@ -169,6 +178,9 @@ pub fn project_definition_to_graph(definition: &Value) -> RailwayGraph {
             name: field_str(definition, "name")
                 .unwrap_or("imported-project")
                 .to_string(),
+            id: field_str(definition, "id")
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
         },
         variables: variable_policy(definition),
         environments: definition
@@ -414,6 +426,11 @@ pub fn graph_to_environment_config(graph: &RailwayGraph, options: &CompileOption
                         let mut volume = json!({ "isCreated": true });
                         if let Some(region) = database_region(resource) {
                             volume["region"] = json!(region);
+                        }
+                        if let Some(authored) = resource.get("volume").and_then(Value::as_object) {
+                            for (key, value) in authored {
+                                volume[key] = value.clone();
+                            }
                         }
                         config
                             .as_object_mut()
@@ -883,6 +900,7 @@ pub fn environment_config_to_graph(
                     },
                     "deploy": service.get("deploy").cloned().unwrap_or(Value::Null),
                     "volumeMounts": service.get("volumeMounts").cloned().unwrap_or(Value::Null),
+                    "volume": database_volume_config(service, config.get("volumes")),
                 }));
                 if let Some(networking) =
                     networking_from_environment_config(service, service_id, options)
@@ -1170,6 +1188,32 @@ fn variables_from_environment_config(variables: &Value) -> Value {
         out.insert(key.clone(), entry);
     }
     Value::Object(out)
+}
+
+fn database_volume_config(service: &Value, volumes: Option<&Value>) -> Value {
+    let Some(mounts) = service.get("volumeMounts").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let Some(volumes) = volumes.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let Some((volume_id, _)) = mounts.iter().find(|(_, mount)| !mount.is_null()) else {
+        return Value::Null;
+    };
+    let Some(volume) = volumes.get(volume_id).and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut kept = Map::new();
+    for key in ["sizeMB", "region", "alerts", "allowOnlineResize"] {
+        if let Some(value) = volume.get(key).filter(|value| !value.is_null()) {
+            kept.insert(key.to_string(), value.clone());
+        }
+    }
+    if kept.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(kept)
+    }
 }
 
 fn volume_attachments_from_environment_config(

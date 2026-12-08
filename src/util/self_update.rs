@@ -618,6 +618,13 @@ fn validate_staged() -> Result<StagedUpdate> {
 pub fn try_apply_staged() -> Option<String> {
     use fs2::FileExt;
 
+    // Bail before touching the staged directory at all: it belongs to the
+    // shell install that downloaded it, and `validate_staged()` would clean
+    // it up from under that install.
+    if !super::install_method::InstallMethod::detect().can_auto_self_update() {
+        return None;
+    }
+
     let lock_path = match update_lock_path() {
         Ok(p) => p,
         Err(_) => return None,

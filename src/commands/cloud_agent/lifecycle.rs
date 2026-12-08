@@ -40,7 +40,7 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    /// Resolve creation/bootstrap scope with the launcher's directory and preference precedence.
+    /// Resolve creation scope with the launcher's directory and preference precedence.
     pub(crate) async fn resolve(
         self,
         configs: &mut Configs,
@@ -82,12 +82,10 @@ pub struct ListArgs {
 #[derive(Parser)]
 #[clap(after_help = r#"Examples:
   railway ca create my-box
-  railway ca create my-box --bootstrap dev
   railway ca create my-box --from-checkpoint <checkpoint-id>
 
-Creates a VM without connecting. Uses the local default bootstrap unless
---no-bootstrap or --from-checkpoint is given. --bootstrap accepts a name;
---from-checkpoint requires a cloud-agent checkpoint ID."#)]
+Creates a VM without connecting. Railway chooses any bootstrap for the
+environment. --from-checkpoint requires a cloud-agent checkpoint ID."#)]
 pub struct CreateArgs {
     /// Name for the agent (defaults to a generated one)
     #[clap(value_name = "NAME")]
@@ -104,14 +102,6 @@ pub struct CreateArgs {
     /// Restore this cloud-agent checkpoint into the new VM
     #[clap(long, value_name = "CHECKPOINT_ID")]
     from_checkpoint: Option<String>,
-
-    /// Start from this named bootstrap instead of your local environment default
-    #[clap(long, conflicts_with_all = ["from_checkpoint", "no_bootstrap"])]
-    bootstrap: Option<String>,
-
-    /// Create a clean VM without your local environment default bootstrap
-    #[clap(long, conflicts_with = "from_checkpoint")]
-    no_bootstrap: bool,
 
     /// Set a variable on the agent (repeatable, comma-separable). Values may
     /// reference other variables — `DB_URL=postgres.DATABASE_URL` or the full
@@ -394,15 +384,6 @@ pub async fn create(args: CreateArgs) -> Result<()> {
         .transpose()?;
 
     let backboard = configs.get_backboard();
-    let bootstrap = crate::controllers::agent_bootstrap::resolve_for_create(
-        configs,
-        client,
-        &backboard,
-        &environment_id,
-        args.bootstrap.as_deref(),
-        args.no_bootstrap || args.from_checkpoint.is_some(),
-    )
-    .await?;
     let spinner = (!args.json).then(|| create_shimmer_spinner("Creating cloud agent"));
     let agent = match ca::create(
         client,
@@ -413,7 +394,6 @@ pub async fn create(args: CreateArgs) -> Result<()> {
         ca::CreateOptions {
             code_port: args.code_port.or(args.code_endpoint.then_some(4096)),
             checkpoint_id: args.from_checkpoint,
-            bootstrap_id: bootstrap.map(|b| b.id),
         },
     )
     .await

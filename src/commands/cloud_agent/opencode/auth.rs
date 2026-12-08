@@ -118,11 +118,19 @@ pub(crate) fn read(
             let mut credentials = Vec::new();
             for row in rows {
                 let (id, provider, label, value) = row?;
-                if provider.starts_with("mcp_") || !providers.insert(provider.clone()) {
+                if provider.starts_with("mcp_") || providers.contains(&provider) {
                     continue;
                 }
                 let value: Value = serde_json::from_str(&value)
                     .map_err(|_| anyhow::anyhow!("Invalid OpenCode provider credential JSON"))?;
+                // Only key and OAuth credentials hold a secret the VM can use. Others,
+                // like `external` (`claude-agent` signs in through the local Claude
+                // CLI), only point at this machine: skip them rather than fail the
+                // launch, and let an older copyable account for the provider stand in.
+                if !matches!(value["type"].as_str(), Some("key" | "oauth")) {
+                    continue;
+                }
+                providers.insert(provider.clone());
                 if provider.is_empty() || !id.starts_with("cred_") || !valid_value(&value) {
                     bail!("Unsupported OpenCode provider credential; credentials were not copied");
                 }
@@ -237,6 +245,33 @@ mod tests {
             .is_some()
         );
         assert!(read(home.path(), None, Some(":memory:")).unwrap().is_none());
+    }
+
+    #[test]
+    fn external_credentials_are_skipped_not_fatal() {
+        let home = tempfile::tempdir().unwrap();
+        let (_path, db) = database(home.path());
+        let external = json!({"type":"external","methodID":"claude-code"});
+        insert(&db, "cred_claude", "claude-agent", &external, Some(1), 3);
+        insert(&db, "cred_go", "opencode-go", &key("go-key"), None, 2);
+        // An active external account falls back to the provider's older key.
+        insert(&db, "cred_ext", "openai", &external, Some(1), 5);
+        insert(&db, "cred_key", "openai", &key("openai-key"), Some(0), 1);
+        let (bytes, _) = read(home.path(), None, None).unwrap().unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<_> = payload["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cred_go", "cred_key"]);
+
+        // Only external credentials: nothing to copy, sign in on the agent.
+        let only = tempfile::tempdir().unwrap();
+        let (_path, db) = database(only.path());
+        insert(&db, "cred_claude", "claude-agent", &external, Some(1), 1);
+        assert!(read(only.path(), None, None).unwrap().is_none());
     }
 
     #[test]
