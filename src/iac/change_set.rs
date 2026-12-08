@@ -197,9 +197,9 @@ pub fn diff_graphs_following(
                 change["details"] = json!(details);
             }
             changes.push(change);
-            // Database creation applies the engine default image before the rest of
-            // the resource. Reassert the authored source in the same change set so
-            // the first deploy uses the pinned image instead of drifting on the next plan.
+            // Database creation deploys the database's template. An image the
+            // config declares is set in the same change set, so the first deploy
+            // already runs it; with none declared the template's image stands.
             if resource_type(resource) == "database" {
                 reject_database_volume_attachments(resource, &mut diagnostics);
                 if let Some(volume) = resource
@@ -216,12 +216,12 @@ pub fn diff_graphs_following(
                         "safe",
                     ));
                 }
-                if let Some(source) = resource.get("source").filter(|source| !source.is_null()) {
+                if let Some(source) = declared_database_source(resource) {
                     changes.push(update(
                         &address,
                         "source",
                         Value::Null,
-                        source.clone(),
+                        source,
                         format!("Set {} source during creation", resource_name(resource)),
                         None,
                         "safe",
@@ -295,7 +295,11 @@ pub fn diff_graphs_following(
             &compiled,
             &mut diagnostics,
         );
-        diff_top_level_field(previous, resource, "source", &mut changes);
+        if resource_type(resource) == "database" {
+            diff_database_source(previous, resource, &mut changes, &mut diagnostics);
+        } else {
+            diff_top_level_field(previous, resource, "source", &mut changes);
+        }
         diff_top_level_field(previous, resource, "build", &mut changes);
         if resource_type(previous) == "database" && resource_type(resource) == "database" {
             reject_database_volume_attachments(resource, &mut diagnostics);
@@ -2314,6 +2318,53 @@ fn database_region(resource: &Value) -> Option<String> {
         return None;
     }
     Some(present[0].0.clone())
+}
+
+/// The image source a database's config declares, if any. A database is its
+/// Railway template: `source` names the template and carries an image only
+/// when the config overrides the template's. Everything else about the
+/// database, the image included, is the template's and is left alone.
+fn declared_database_source(resource: &Value) -> Option<Value> {
+    let source = resource.get("source")?;
+    if field_str(source, "type") != Some("template") {
+        return None;
+    }
+    let image = field_str(source, "image")?;
+    Some(json!({ "type": "image", "image": image }))
+}
+
+fn diff_database_source(
+    previous: &Value,
+    resource: &Value,
+    changes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Some(source) = declared_database_source(resource) {
+        let mut declared = resource.clone();
+        declared["source"] = source;
+        diff_top_level_field(previous, &declared, "source", changes);
+        return;
+    }
+    // Older `railway` packages put their own default image on every database,
+    // so an image source here says nothing about what the config asked for.
+    let Some(source) = resource
+        .get("source")
+        .filter(|source| field_str(source, "type") == Some("image"))
+    else {
+        return;
+    };
+    if is_equivalent_database_source(previous, source) {
+        return;
+    }
+    diagnostics.push(Diagnostic {
+        severity: "warning".into(),
+        path: format!("resources.{}.source", resource_addr(resource)),
+        message: format!(
+            "{} keeps its image. The image \"{}\" comes from the installed `railway` package, not from this config, and is not applied. Upgrade the `railway` package; to run another image, declare `image` on the database.",
+            resource_name(resource),
+            field_str(source, "image").unwrap_or("")
+        ),
+    });
 }
 
 fn is_equivalent_database_source(previous: &Value, after: &Value) -> bool {

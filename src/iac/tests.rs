@@ -387,14 +387,29 @@ fn null_build_command_clears_and_omission_does_not() {
     );
 }
 
+/// A database as the `railway` package sends it: its template, plus an image
+/// only when the config declares one.
+fn template_database(name: &str, engine: &str, declared_image: Option<&str>) -> Value {
+    let mut node = json!({
+        "address": format!("database.{name}"),
+        "type": "database",
+        "kind": "database",
+        "engine": engine,
+        "name": name,
+        "output": "DATABASE_URL",
+        "source": { "type": "template", "template": engine },
+    });
+    if let Some(declared_image) = declared_image {
+        node["source"]["image"] = json!(declared_image);
+    }
+    node
+}
+
 #[test]
-fn reasserts_a_custom_database_image_during_creation() {
-    let current = graph_from(vec![]);
-    let mut database = postgres("Postgres", Some("us-west2"));
+fn sets_a_declared_database_image_during_creation() {
     let pinned_image = "ghcr.io/railwayapp-templates/postgres-ssl:17";
-    database["image"] = json!(pinned_image);
-    database["source"] = image(pinned_image);
-    let change_set = diff(&current, &graph_from(vec![database]));
+    let database = template_database("Postgres", "postgres", Some(pinned_image));
+    let change_set = diff(&graph_from(vec![]), &graph_from(vec![database]));
     let changes = &change_set.changes;
 
     assert_eq!(
@@ -404,6 +419,55 @@ fn reasserts_a_custom_database_image_during_creation() {
     assert_eq!(changes[1]["address"], "database.Postgres");
     assert_eq!(changes[1]["field"], "source");
     assert_eq!(changes[1]["after"], image(pinned_image));
+}
+
+#[test]
+fn database_creation_leaves_the_image_to_the_template() {
+    // No image declared: the database is created as its template ships it.
+    let created = diff(
+        &graph_from(vec![]),
+        &graph_from(vec![template_database("cache", "redis", None)]),
+    );
+    assert_eq!(kinds(&created), vec!["resource.create"]);
+
+    // Older `railway` packages send their own default image on every
+    // database. It is not what the config asked for, so it is not set either.
+    let legacy = diff(&graph_from(vec![]), &graph_from(vec![redis("cache")]));
+    assert_eq!(kinds(&legacy), vec!["resource.create"]);
+}
+
+#[test]
+fn existing_database_keeps_its_image_unless_the_config_declares_one() {
+    let current = managed_db_config(json!({
+        "services": { "sql": { "source": { "image": "mysql:8" } } }
+    }));
+
+    let unpinned = diff(
+        &current,
+        &graph_from(vec![template_database("sql", "mysql", None)]),
+    );
+    assert!(unpinned.changes.is_empty(), "{:?}", unpinned.changes);
+    assert!(unpinned.diagnostics.is_empty());
+
+    let pinned = diff(
+        &current,
+        &graph_from(vec![template_database("sql", "mysql", Some("mysql:9"))]),
+    );
+    assert_eq!(kinds(&pinned), vec!["resource.update"]);
+    assert_eq!(pinned.changes[0]["field"], "source");
+    assert_eq!(pinned.changes[0]["after"], image("mysql:9"));
+
+    // The default image of an older `railway` package is not a change: it
+    // used to plan this database from MySQL 8 to 9.
+    let mut legacy = template_database("sql", "mysql", None);
+    legacy["image"] = json!("mysql:9");
+    legacy["source"] = image("mysql:9");
+    let legacy = diff(&current, &graph_from(vec![legacy]));
+    assert!(legacy.changes.is_empty(), "{:?}", legacy.changes);
+    assert_eq!(legacy.diagnostics.len(), 1);
+    assert_eq!(legacy.diagnostics[0].severity, "warning");
+    assert_eq!(legacy.diagnostics[0].path, "resources.database.sql.source");
+    assert!(legacy.diagnostics[0].message.contains("mysql:9"));
 }
 
 #[test]
