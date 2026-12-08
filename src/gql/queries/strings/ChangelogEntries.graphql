@@ -1,0 +1,13 @@
+query ChangelogEntries($limit: Int, $query: String) {
+  changelogEntries(limit: $limit, query: $query) {
+    id
+    number
+    title
+    slug
+    description
+    publishedAt
+    updatedAt
+    url
+    previewImageUrl
+  }
+}

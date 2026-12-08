@@ -1,0 +1,14 @@
+query ChangelogEntry($slug: String!) {
+  changelogEntry(slug: $slug) {
+    id
+    number
+    title
+    slug
+    description
+    publishedAt
+    updatedAt
+    url
+    previewImageUrl
+    content
+  }
+}
