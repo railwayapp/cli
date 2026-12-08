@@ -137,6 +137,7 @@ fn command_is_exempt(command: &str) -> bool {
     matches!(
         command,
         "autoupdate"
+            | "changelog"
             | "check_updates"
             | "check-updates"
             | "completion"

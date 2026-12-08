@@ -702,3 +702,20 @@ pub struct RailqlValidate;
     response_derives = "Debug, Serialize, Clone"
 )]
 pub struct RailqlSchema;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/ChangelogEntries.graphql",
+    response_derives = "Debug, Serialize, Clone, PartialEq",
+    skip_serializing_none
+)]
+pub struct ChangelogEntries;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/ChangelogEntry.graphql",
+    response_derives = "Debug, Serialize, Clone, PartialEq"
+)]
+pub struct ChangelogEntry;

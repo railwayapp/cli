@@ -50,6 +50,7 @@ commands!(
     autoupdate,
     bucket,
     cdn,
+    changelog,
     cloud_agent as "ca",
     code,
     completion,
@@ -505,6 +506,7 @@ fn command_needs_refresh(cli: &clap::ArgMatches) -> bool {
         "login",
         "logout",
         "completion",
+        "changelog",
         "docs",
         "setup",
         "skills",
@@ -1084,6 +1086,37 @@ mod cli_tests {
             assert!(command_needs_refresh(&describe));
             assert!(command_needs_refresh(&schema));
             assert!(command_needs_refresh(&execute));
+        }
+
+        #[test]
+        fn changelog_subcommands_and_no_auth_refresh() {
+            let bare = parse(&["changelog"]).unwrap();
+            let bare_limit = parse(&["changelog", "--limit", "5", "--json"]).unwrap();
+            let list = parse(&["changelog", "list", "--limit", "10", "--json"]).unwrap();
+            let ls = parse(&["changelog", "ls"]).unwrap();
+            let search =
+                parse(&["changelog", "search", "volume", "auto-grow", "--limit", "5"]).unwrap();
+            let find = parse(&["changelog", "find", "railql", "--json"]).unwrap();
+            let describe = parse(&[
+                "changelog",
+                "describe",
+                "2026-12-04-free-plan-5-dollars",
+                "--json",
+            ])
+            .unwrap();
+            let show = parse(&["changelog", "show", "2026-12-04-free-plan-5-dollars"]).unwrap();
+            let get = parse(&["changelog", "get", "2026-12-04-free-plan-5-dollars"]).unwrap();
+
+            for matches in [
+                bare, bare_limit, list, ls, search, find, describe, show, get,
+            ] {
+                assert!(!command_needs_refresh(&matches));
+            }
+
+            assert!(parse(&["changelog", "--limit", "0"]).is_err());
+            assert!(parse(&["changelog", "--limit", "51"]).is_err());
+            assert!(parse(&["changelog", "search"]).is_err());
+            assert!(parse(&["changelog", "describe"]).is_err());
         }
 
         #[test]
