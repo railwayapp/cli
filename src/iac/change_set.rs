@@ -197,11 +197,11 @@ pub fn diff_graphs_following(
                 change["details"] = json!(details);
             }
             changes.push(change);
-            // Database creation deploys the database's template. An image the
+            // Creating a template resource deploys its template. What the
             // config declares is set in the same change set, so the first deploy
-            // already runs it; with none declared the template's image stands.
-            if resource_type(resource) == "database" {
-                reject_database_volume_attachments(resource, &mut diagnostics);
+            // already runs it; what it leaves out is the template's.
+            if is_template_resource(resource) {
+                reject_template_volume_attachments(resource, &mut diagnostics);
                 if let Some(volume) = resource
                     .get("volume")
                     .filter(|volume| volume.as_object().is_some_and(|fields| !fields.is_empty()))
@@ -216,7 +216,7 @@ pub fn diff_graphs_following(
                         "safe",
                     ));
                 }
-                if let Some(source) = declared_database_source(resource) {
+                if let Some(source) = declared_template_image(resource) {
                     changes.push(update(
                         &address,
                         "source",
@@ -227,6 +227,16 @@ pub fn diff_graphs_following(
                         "safe",
                     ));
                 }
+                // The variables the config names go on top of the template's.
+                diff_variables(
+                    &json!({}),
+                    resource,
+                    &mut changes,
+                    &desired_by,
+                    options.reveal_values,
+                    &compiled,
+                    &mut diagnostics,
+                );
             }
             continue;
         }
@@ -234,18 +244,21 @@ pub fn diff_graphs_following(
         if resource_type(&previous) != resource_type(resource) {
             // Paired across service/database: same service on Railway, only
             // the CLI's classification differs. Diff it as the declared kind so
-            // edits still apply; the server never sees a type change.
-            diagnostics.push(Diagnostic {
-                severity: "warning".into(),
-                path: format!("resources.{address}"),
-                message: format!(
-                    "{} exists on Railway as a {} but is declared as a {}. Changes are still applied; declare it with {}() so the config matches Railway.",
-                    resource_name(resource),
-                    resource_type(&previous),
-                    resource_type(resource),
-                    resource_type(&previous)
-                ),
-            });
+            // edits still apply; the server never sees a type change. A service
+            // that names its template already says what it is.
+            if template_code(resource).is_none() {
+                diagnostics.push(Diagnostic {
+                    severity: "warning".into(),
+                    path: format!("resources.{address}"),
+                    message: format!(
+                        "{} exists on Railway as a {} but is declared as a {}. Changes are still applied; declare it with {}() so the config matches Railway.",
+                        resource_name(resource),
+                        resource_type(&previous),
+                        resource_type(resource),
+                        resource_type(&previous)
+                    ),
+                });
+            }
             // Database nodes carry the image as top-level `image`; service
             // nodes as `source.image`. Mirror it so the source diff is honest.
             let image = field_str(&previous, "image")
@@ -295,16 +308,21 @@ pub fn diff_graphs_following(
             &compiled,
             &mut diagnostics,
         );
-        if resource_type(resource) == "database" {
-            diff_database_source(previous, resource, &mut changes, &mut diagnostics);
+        // A template resource states only what it changes; the rest is its
+        // template's and is left as it runs.
+        let template = is_template_resource(resource);
+        if template {
+            diff_template_source(previous, resource, &mut changes, &mut diagnostics);
         } else {
             diff_top_level_field(previous, resource, "source", &mut changes);
         }
-        diff_top_level_field(previous, resource, "build", &mut changes);
-        if resource_type(previous) == "database" && resource_type(resource) == "database" {
-            reject_database_volume_attachments(resource, &mut diagnostics);
-            diff_database_deploy(previous, resource, &mut changes);
-            diff_database_volume(previous, resource, &mut changes);
+        if !template || resource.get("build").is_some() {
+            diff_top_level_field(previous, resource, "build", &mut changes);
+        }
+        if template {
+            reject_template_volume_attachments(resource, &mut diagnostics);
+            diff_template_deploy(previous, resource, &mut changes);
+            diff_template_volume(previous, resource, &mut changes);
         } else if resource_type(previous) == "service" && resource_type(resource) == "service" {
             diff_service_deploy(previous, resource, &mut changes, &mut diagnostics);
         } else {
@@ -312,11 +330,17 @@ pub fn diff_graphs_following(
         }
         diff_top_level_field(previous, resource, "groupId", &mut changes);
         if resource_type(resource) == "service" {
-            diff_top_level_field(previous, resource, "tracing", &mut changes);
-            diff_top_level_field(previous, resource, "cdn", &mut changes);
+            for field_name in ["tracing", "cdn"] {
+                if !template || resource.get(field_name).is_some() {
+                    diff_top_level_field(previous, resource, field_name, &mut changes);
+                }
+            }
         }
         diff_networking(previous, resource, &mut changes, &mut diagnostics);
-        if resource_type(resource) == "service" && field_str(resource, "kind") != Some("function") {
+        if resource_type(resource) == "service"
+            && !template
+            && field_str(resource, "kind") != Some("function")
+        {
             warn_omitted_values_left_in_place(previous, resource, &mut diagnostics);
         }
         if resource_type(previous) == "bucket" && resource_type(resource) == "bucket" {
@@ -351,8 +375,14 @@ pub fn diff_graphs_following(
             continue;
         }
         if resource_type(resource) == "volume" {
+            // A template resource's volume is its template's, not a volume
+            // the config forgot to declare.
             let mounted = options.current.edges.iter().any(|edge| {
-                edge.kind == "mount" && edge.to == address && desired_by.contains_key(&edge.from)
+                edge.kind == "mount"
+                    && edge.to == address
+                    && desired_by
+                        .get(&edge.from)
+                        .is_some_and(|owner| !is_template_resource(owner))
             });
             if mounted {
                 diagnostics.push(Diagnostic {
@@ -810,10 +840,11 @@ fn diff_variables(
         return;
     }
     let name = resource_name(resource);
-    // Template databases do not carry variables on the imported graph. Only
-    // services are asked to declare env; a database with no variables key
+    // A template resource's variables are its template's. Only plain services
+    // are asked to declare env; a template resource with no variables key
     // keeps today's diff, which sees nothing to delete.
-    if resource_type(resource) == "service" && !has_variables_object(resource) {
+    let template = is_template_resource(resource);
+    if !template && resource_type(resource) == "service" && !has_variables_object(resource) {
         let keys = non_ignored_keys(previous.get("variables"), &policy.patterns, name);
         if !keys.is_empty() {
             diagnostics.push(Diagnostic {
@@ -834,9 +865,9 @@ fn diff_variables(
             continue;
         }
         let current = before.get(key);
-        // Explicit null is how a database file clears a variable it names.
-        // Omitting the key still leaves it alone.
-        if resource_type(resource) == "database" && value.is_null() {
+        // Explicit null is how a template resource clears a variable it
+        // names. Omitting the key still leaves it alone.
+        if template && value.is_null() {
             if let Some(current) = current {
                 changes.push(json!({
                     "kind": "variable.delete",
@@ -892,9 +923,9 @@ fn diff_variables(
         if after.contains_key(key) {
             continue;
         }
-        // A database file authors only the variables it names. Template
+        // A template resource authors only the variables it names. Template
         // credentials and anything the file does not mention stay put.
-        if resource_type(resource) == "database" {
+        if template {
             continue;
         }
         changes.push(json!({
@@ -918,10 +949,9 @@ fn diff_networking(
 ) {
     let before = previous.get("networking");
     let after = resource.get("networking");
-    // The database helpers take no networking, and pulled files only author it
-    // when a proxy exists, so a database node without a networking block keeps
-    // whatever exposure it has.
-    if resource_type(resource) == "database" && after.is_none() {
+    // A template resource without a networking block keeps whatever exposure
+    // its template gave it.
+    if is_template_resource(resource) && after.is_none() {
         return;
     }
     let before_domains = before.and_then(|n| n.get("customDomains"));
@@ -1067,7 +1097,7 @@ fn diagnose_unsupported_custom_domains(
 }
 
 fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
-    if resource_type(resource) == "database" {
+    if is_template_resource(resource) {
         return;
     }
     let before = previous.get("volumeAttachments");
@@ -1600,24 +1630,30 @@ fn diff_volume_config(previous: &Value, resource: &Value, changes: &mut Vec<Valu
     ));
 }
 
-fn reject_database_volume_attachments(resource: &Value, diagnostics: &mut Vec<Diagnostic>) {
+fn reject_template_volume_attachments(resource: &Value, diagnostics: &mut Vec<Diagnostic>) {
     let Some(attachments) = resource.get("volumeAttachments").and_then(Value::as_object) else {
         return;
     };
     if attachments.is_empty() {
         return;
     }
-    let helper = field_str(resource, "engine").unwrap_or("database");
+    let message = match field_str(resource, "engine") {
+        Some(helper) => format!(
+            "{helper}() owns its data volume. volumeAttachments on a database are not applied, so this plan would stay dirty. Set size, region, and alerts on {helper}(\"name\", {{ volume: {{ sizeMB: 50000 }} }}) instead."
+        ),
+        None => format!(
+            "{} is deployed from a template, which owns its volume. volumeAttachments on it are not applied, so this plan would stay dirty.",
+            resource_name(resource)
+        ),
+    };
     diagnostics.push(Diagnostic {
         severity: "error".into(),
         path: format!("resources.{}.volumeAttachments", resource_addr(resource)),
-        message: format!(
-            "{helper}() owns its data volume. volumeAttachments on a database are not applied, so this plan would stay dirty. Set size, region, and alerts on {helper}(\"name\", {{ volume: {{ sizeMB: 50000 }} }}) instead."
-        ),
+        message,
     });
 }
 
-fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+fn diff_template_volume(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
     let Some(desired) = resource.get("volume").and_then(Value::as_object) else {
         return;
     };
@@ -1674,12 +1710,17 @@ fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Va
     ));
 }
 
-fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+/// Only the deploy settings the config states are compared: the template set
+/// the others, and the config has nothing to say about them.
+fn diff_template_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
     let (mut previous_deploy, resource_deploy) = strip_write_only_registry_credentials(
         previous.get("deploy").unwrap_or(&Value::Null),
         resource.get("deploy").unwrap_or(&Value::Null),
     );
-    previous_deploy = drop_platform_start_command(&previous_deploy, &resource_deploy);
+    if let Some(live) = previous_deploy.as_object_mut() {
+        let stated = resource_deploy.as_object();
+        live.retain(|key, _| stated.is_some_and(|stated| stated.contains_key(key)));
+    }
     let previous_region = database_region(previous);
     let desired_region = database_region(resource);
     if desired_region.is_some() && desired_region != previous_region {
@@ -1882,19 +1923,6 @@ fn drop_unauthored_platform_fields(
     } else {
         Value::Object(copy)
     }
-}
-
-fn drop_platform_start_command(previous_deploy: &Value, resource_deploy: &Value) -> Value {
-    let previous =
-        drop_unauthored_platform_fields(previous_deploy, resource_deploy, &["startCommand"]);
-    // Absent means the file does not manage limits. Null means clear them.
-    if resource_deploy
-        .as_object()
-        .is_some_and(|deploy| deploy.contains_key("limitOverride"))
-    {
-        return previous;
-    }
-    drop_unauthored_platform_fields(&previous, &json!({}), &["limitOverride"])
 }
 
 fn is_masked_registry_credentials(value: Option<&Value>) -> bool {
@@ -2320,29 +2348,49 @@ fn database_region(resource: &Value) -> Option<String> {
     Some(present[0].0.clone())
 }
 
-/// The image source a database's config declares, if any. A database is its
-/// Railway template: `source` names the template and carries an image only
-/// when the config overrides the template's. Everything else about the
-/// database, the image included, is the template's and is left alone.
-fn declared_database_source(resource: &Value) -> Option<Value> {
+/// The template a resource is an instance of, when its source names one.
+fn template_code(resource: &Value) -> Option<&str> {
     let source = resource.get("source")?;
     if field_str(source, "type") != Some("template") {
         return None;
     }
-    let image = field_str(source, "image")?;
+    field_str(source, "template")
+}
+
+/// A resource the config declares as an instance of a template. The config
+/// states only what it changes: the rest is the template's when the resource
+/// is created and is left as it runs afterwards. `database` is how the
+/// database helpers, and `railway` packages that predate template sources,
+/// spell it.
+fn is_template_resource(resource: &Value) -> bool {
+    template_code(resource).is_some() || resource_type(resource) == "database"
+}
+
+/// The image source a template resource's config declares, if any. `source`
+/// names the template and carries an image only when the config overrides the
+/// template's.
+fn declared_template_image(resource: &Value) -> Option<Value> {
+    template_code(resource)?;
+    let image = field_str(resource.get("source")?, "image")?;
     Some(json!({ "type": "image", "image": image }))
 }
 
-fn diff_database_source(
+fn diff_template_source(
     previous: &Value,
     resource: &Value,
     changes: &mut Vec<Value>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some(source) = declared_database_source(resource) {
+    if let Some(source) = declared_template_image(resource) {
+        // Only the image is the config's; whatever else the live source
+        // carries is the template's.
+        let mut live = previous.clone();
+        if let Some(image) = previous.get("source").and_then(|s| field_str(s, "image")) {
+            live["source"] = json!({ "type": "image", "image": image });
+        }
         let mut declared = resource.clone();
         declared["source"] = source;
-        diff_top_level_field(previous, &declared, "source", changes);
+        diff_top_level_field(&live, &declared, "source", changes);
         return;
     }
     // Older `railway` packages put their own default image on every database,

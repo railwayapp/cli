@@ -470,6 +470,133 @@ fn existing_database_keeps_its_image_unless_the_config_declares_one() {
     assert!(legacy.diagnostics[0].message.contains("mysql:9"));
 }
 
+/// A service as `service(name, { source: template(code) })` sends it. Nothing
+/// about it tells the CLI what the template is.
+fn template_service(name: &str, code: &str, extra: Value) -> Value {
+    let mut node = service(name, extra);
+    node["kind"] = json!("template");
+    node["source"] = json!({ "type": "template", "template": code });
+    node
+}
+
+#[test]
+fn a_service_from_any_template_states_only_what_it_changes() {
+    // What the template deployed, as any live service reads.
+    let current = environment_config_to_graph(
+        &json!({
+            "services": {
+                "search": {
+                    "source": { "image": "example/search:1" },
+                    "build": { "builder": "RAILPACK" },
+                    "deploy": {
+                        "startCommand": "search --data /data",
+                        "restartPolicyType": "ALWAYS",
+                        "requiredMountPath": "/data",
+                        "multiRegionConfig": { "us-west2": { "numReplicas": 1 } }
+                    },
+                    "variables": { "SEARCH_PASSWORD": { "value": "secret" } },
+                    "volumeMounts": { "search-volume": { "mountPath": "/data" } }
+                }
+            },
+            "volumes": { "search-volume": { "sizeMB": 5000 } }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            ..Default::default()
+        },
+    );
+
+    let unchanged = diff(
+        &current,
+        &graph_from(vec![template_service("search", "search-engine", json!({}))]),
+    );
+    assert!(unchanged.changes.is_empty(), "{:?}", unchanged.changes);
+    assert!(
+        unchanged.diagnostics.is_empty(),
+        "{:?}",
+        unchanged.diagnostics
+    );
+
+    let mut stated = template_service(
+        "search",
+        "search-engine",
+        json!({
+            "deploy": { "multiRegionConfig": { "us-west2": { "numReplicas": 2 } } },
+            "variables": { "SEARCH_THREADS": "4" }
+        }),
+    );
+    stated["source"]["image"] = json!("example/search:2");
+    let stated = diff(&current, &graph_from(vec![stated]));
+    let summaries: Vec<&str> = stated
+        .changes
+        .iter()
+        .filter_map(|change| change["summary"].as_str())
+        .collect();
+    assert_eq!(
+        kinds(&stated),
+        vec!["variable.set", "resource.update", "resource.update"],
+        "{summaries:?}"
+    );
+    assert_eq!(stated.changes[0]["variable"], "SEARCH_THREADS");
+    assert_eq!(stated.changes[1]["field"], "source");
+    assert_eq!(stated.changes[1]["after"], image("example/search:2"));
+    assert_eq!(stated.changes[2]["field"], "deploy");
+    assert_eq!(
+        stated.changes[2]["before"],
+        json!({ "multiRegionConfig": { "us-west2": { "numReplicas": 1 } } })
+    );
+}
+
+#[test]
+fn a_database_template_declared_as_a_template_service_is_the_same_resource() {
+    let current = managed_db_config(json!({
+        "services": { "sql": { "source": { "image": "mysql:8" } } }
+    }));
+    let declared = diff(
+        &current,
+        &graph_from(vec![template_service("sql", "mysql", json!({}))]),
+    );
+    assert!(declared.changes.is_empty(), "{:?}", declared.changes);
+    assert!(
+        declared.diagnostics.is_empty(),
+        "{:?}",
+        declared.diagnostics
+    );
+}
+
+#[test]
+fn creating_a_service_from_a_template_leaves_everything_to_the_template() {
+    let unpinned = diff(
+        &graph_from(vec![]),
+        &graph_from(vec![template_service("search", "search-engine", json!({}))]),
+    );
+    assert_eq!(kinds(&unpinned), vec!["resource.create"]);
+    assert_eq!(
+        unpinned.changes[0]["resource"]["source"],
+        json!({ "type": "template", "template": "search-engine" })
+    );
+    assert!(
+        unpinned.diagnostics.is_empty(),
+        "{:?}",
+        unpinned.diagnostics
+    );
+
+    let mut stated = template_service(
+        "search",
+        "search-engine",
+        json!({ "variables": { "SEARCH_THREADS": "4" } }),
+    );
+    stated["source"]["image"] = json!("example/search:2");
+    let stated = diff(&graph_from(vec![]), &graph_from(vec![stated]));
+    assert_eq!(
+        kinds(&stated),
+        vec!["resource.create", "resource.update", "variable.set"]
+    );
+    assert_eq!(stated.changes[1]["field"], "source");
+    assert_eq!(stated.changes[1]["after"], image("example/search:2"));
+    assert_eq!(stated.changes[2]["variable"], "SEARCH_THREADS");
+}
+
 #[test]
 fn project_pin_refuses_a_different_linked_project() {
     let pinned = "11111111-1111-1111-1111-111111111111";
