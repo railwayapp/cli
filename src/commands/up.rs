@@ -112,8 +112,8 @@ pub struct Args {
 
     #[clap(long)]
     /// Deploy this directory as a Website: a static site, or a site with a
-    /// server, served from Railway's edge. Creates a Website service unless
-    /// the target service already is one.
+    /// server, served from Railway's edge. Creates a Website service when the
+    /// target service doesn't exist.
     website: bool,
 }
 
@@ -212,17 +212,19 @@ pub async fn command(args: Args) -> Result<()> {
         let linked_here = linked_project
             .as_ref()
             .filter(|lp| lp.project == project_id);
-        let service_id = website_service(
+        let linked_service = linked_here.and_then(|lp| lp.service.as_deref());
+        let (service_id, created) = website_service(
             &client,
             &configs,
             &project,
             &environment_id,
             &args,
-            linked_here.and_then(|lp| lp.service.as_deref()),
+            linked_service,
         )
         .await?;
-        // Link the Website only when this directory is linked to its project.
-        if linked_here.is_some() {
+        // A new Website is linked when this directory is linked to its
+        // project and to no service, so the next run deploys to it again.
+        if created && linked_here.is_some() && linked_service.is_none() {
             configs.link_service(service_id.clone())?;
             configs.write()?;
         }
@@ -670,7 +672,8 @@ fn directory_name(args: &Args) -> Result<Option<String>> {
 
 /// The Website service `railway up --website` deploys to: the service named by
 /// `--service`, else the linked one, else the one named after the directory.
-/// When none of them exists, a Website with that name is created.
+/// When none of them exists, a Website with that name is created. Returns the
+/// service's ID, and whether it was created.
 async fn website_service(
     client: &reqwest::Client,
     configs: &Configs,
@@ -678,7 +681,7 @@ async fn website_service(
     environment_id: &str,
     args: &Args,
     linked_service: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let directory = directory_name(args)?;
     let find = |wanted: &str| {
         project
@@ -702,11 +705,18 @@ async fn website_service(
                 service.name
             );
         }
-        return Ok(service.id.clone());
+        return Ok((service.id.clone(), false));
+    }
+    if let Some(arg) = args
+        .service
+        .as_deref()
+        .filter(|arg| super::code::is_uuid(arg))
+    {
+        bail!("Service {arg} not found");
     }
 
     let name = args.service.clone().or(directory);
-    create_website_service(
+    let id = create_website_service(
         client,
         configs,
         &project.id,
@@ -714,7 +724,8 @@ async fn website_service(
         name,
         args.json,
     )
-    .await
+    .await?;
+    Ok((id, true))
 }
 
 /// Creates a Website service in one environment of a project, and returns
