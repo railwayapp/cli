@@ -437,6 +437,74 @@ fn null_build_command_clears_and_omission_does_not() {
 }
 
 #[test]
+fn cleared_build_command_does_not_replan() {
+    let live = env_config(json!({
+        "services": { "backend": { "source": { "repo": "acme/backend" } } }
+    }));
+    let desired = graph_from(vec![service(
+        "backend",
+        json!({ "source": github("acme/backend"), "build": { "buildCommand": null } }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+
+    // A builder the file never mentions does not keep the clear planned.
+    let live = env_config(json!({
+        "services": { "backend": {
+            "source": { "repo": "acme/backend" },
+            "build": { "builder": "NIXPACKS" }
+        } }
+    }));
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn image_service_leaves_an_omitted_stale_builder() {
+    let live = env_config(json!({
+        "services": { "imgproxy": {
+            "source": { "image": "ghcr.io/imgproxy/imgproxy:v4" },
+            "build": { "builder": "NIXPACKS", "dockerfilePath": "docker/Dockerfile" }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "imgproxy",
+        json!({ "source": image("ghcr.io/imgproxy/imgproxy:v4") }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn null_builder_and_dockerfile_path_clear_and_converge() {
+    let live = env_config(json!({
+        "services": { "imgproxy": {
+            "source": { "image": "ghcr.io/imgproxy/imgproxy:v4" },
+            "build": { "builder": "NIXPACKS", "dockerfilePath": "docker/Dockerfile" }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "imgproxy",
+        json!({
+            "source": image("ghcr.io/imgproxy/imgproxy:v4"),
+            "build": { "builder": null, "dockerfilePath": null }
+        }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert_eq!(change_set.changes.len(), 1, "{:?}", change_set.changes);
+    assert_eq!(change_set.changes[0]["field"], "build");
+    assert!(change_set.changes[0]["after"]["builder"].is_null());
+    assert!(change_set.changes[0]["after"]["dockerfilePath"].is_null());
+
+    // Railway resets a null builder to RAILPACK, which it does not serialize.
+    let applied = env_config(json!({
+        "services": { "imgproxy": { "source": { "image": "ghcr.io/imgproxy/imgproxy:v4" } } }
+    }));
+    let change_set = diff(&applied, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
 fn reasserts_a_custom_database_image_during_creation() {
     let current = graph_from(vec![]);
     let mut database = postgres("Postgres", Some("us-west2"));
