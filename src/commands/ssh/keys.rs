@@ -13,6 +13,7 @@ use crate::controllers::ssh::keys::{
 use crate::gql::queries::git_hub_ssh_keys::GitHubSshKeysGitHubSshKeys;
 use crate::gql::queries::ssh_public_keys::SshPublicKeysSshPublicKeysEdgesNode;
 use crate::util::prompt::{prompt_options, prompt_text};
+use crate::util::two_factor::validate_two_factor_if_enabled;
 
 /// Wrapper for LocalSshKey to implement Display for prompts
 struct LocalKeyOption(LocalSshKey);
@@ -78,6 +79,10 @@ enum Commands {
         /// Name for the key (defaults to filename)
         #[clap(long, short)]
         name: Option<String>,
+
+        /// 2FA code for verification (required if 2FA is enabled in non-interactive mode)
+        #[clap(long = "2fa-code")]
+        two_factor_code: Option<String>,
     },
 
     /// Remove a registered SSH key
@@ -93,7 +98,11 @@ enum Commands {
 
     /// Import SSH keys from your GitHub account
     #[clap(visible_alias = "import")]
-    Github,
+    Github {
+        /// 2FA code for verification (required if 2FA is enabled in non-interactive mode)
+        #[clap(long = "2fa-code")]
+        two_factor_code: Option<String>,
+    },
 }
 
 pub async fn command(args: Args) -> Result<()> {
@@ -110,8 +119,16 @@ pub async fn command(args: Args) -> Result<()> {
         Some(Commands::List) | None => {
             super::tel::track("keys_list", list_keys(workspace_id).await).await
         }
-        Some(Commands::Add { key, name }) => {
-            super::tel::track("keys_add", add_key(key, name, workspace_id).await).await
+        Some(Commands::Add {
+            key,
+            name,
+            two_factor_code,
+        }) => {
+            super::tel::track(
+                "keys_add",
+                add_key(key, name, two_factor_code, workspace_id).await,
+            )
+            .await
         }
         Some(Commands::Remove {
             key,
@@ -123,7 +140,7 @@ pub async fn command(args: Args) -> Result<()> {
             )
             .await
         }
-        Some(Commands::Github) => {
+        Some(Commands::Github { two_factor_code }) => {
             if workspace_id.is_some() {
                 bail!(
                     "`--workspace` is not supported for GitHub import — GitHub keys belong to \
@@ -131,7 +148,7 @@ pub async fn command(args: Args) -> Result<()> {
                     `railway ssh keys add --workspace <id> --key <path>` after importing."
                 );
             }
-            super::tel::track("keys_github", import_github_keys().await).await
+            super::tel::track("keys_github", import_github_keys(two_factor_code).await).await
         }
     }
 }
@@ -271,6 +288,7 @@ async fn list_keys(workspace_id: Option<String>) -> Result<()> {
 async fn add_key(
     key_path: Option<String>,
     name: Option<String>,
+    two_factor_code: Option<String>,
     workspace_id: Option<String>,
 ) -> Result<()> {
     let configs = Configs::new()?;
@@ -337,6 +355,14 @@ async fn add_key(
         key_to_add.key_name(),
         key_to_add.fingerprint
     );
+
+    validate_two_factor_if_enabled(
+        &client,
+        &configs,
+        std::io::stdin().is_terminal(),
+        two_factor_code,
+    )
+    .await?;
 
     register_ssh_key(
         &client,
@@ -435,7 +461,7 @@ async fn remove_key(
     }
 }
 
-async fn import_github_keys() -> Result<()> {
+async fn import_github_keys(two_factor_code: Option<String>) -> Result<()> {
     let configs = Configs::new()?;
     let client = GQLClient::new_authorized(&configs)?;
 
@@ -497,6 +523,14 @@ async fn import_github_keys() -> Result<()> {
     };
 
     println!("Importing key: {}", key_to_import.title);
+
+    validate_two_factor_if_enabled(
+        &client,
+        &configs,
+        std::io::stdin().is_terminal(),
+        two_factor_code,
+    )
+    .await?;
 
     register_ssh_key(
         &client,
