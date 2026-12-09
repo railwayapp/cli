@@ -54,6 +54,10 @@ pub struct Args {
     #[clap(long, conflicts_with = "no_ssh")]
     tunnel_only: bool,
 
+    /// Show the password and full connection URL in the tunnel banner.
+    #[clap(long, requires = "tunnel_only")]
+    show_password: bool,
+
     /// Local port to bind for the SSH tunnel (defaults to an ephemeral port).
     #[clap(short = 'P', long)]
     port: Option<u16>,
@@ -169,7 +173,7 @@ pub async fn command(args: Args) -> Result<()> {
                 &variables,
                 &environment_id,
                 &service_id,
-                args.port,
+                &args,
             )
             .await?;
         } else if use_ssh {
@@ -335,9 +339,9 @@ async fn run_tunnel_only(
     variables: &BTreeMap<String, String>,
     environment_id: &str,
     service_id: &str,
-    requested_port: Option<u16>,
+    args: &Args,
 ) -> Result<()> {
-    let local_port = match requested_port {
+    let local_port = match args.port {
         Some(port) => port,
         None => pick_ephemeral_port()?,
     };
@@ -358,7 +362,12 @@ async fn run_tunnel_only(
         }],
     )?;
 
-    print_tunnel_info(database_type, &url);
+    write_tunnel_info(
+        &mut std::io::stderr().lock(),
+        database_type,
+        &url,
+        args.show_password,
+    )?;
 
     // Unlike run_ssh_connect, there's no client process to hand SIGINT to —
     // the tunnel itself is the session, so we let the default Ctrl+C
@@ -371,33 +380,47 @@ async fn run_tunnel_only(
     Ok(())
 }
 
-/// Print the local tunnel's connection details in the shape GUI clients
-/// (TablePlus, DBeaver, pgAdmin, ...) expect: host/port/user/password/db
-/// broken out, plus the full URL for tools that just want one string.
-fn print_tunnel_info(database_type: &DatabaseType, url: &Url) {
+/// Write the local connection details. The full URL can also contain
+/// credentials in its query parameters, so show it only on request.
+fn write_tunnel_info(
+    out: &mut impl std::io::Write,
+    database_type: &DatabaseType,
+    url: &Url,
+    show_password: bool,
+) -> std::io::Result<()> {
     let host = url.host_str().unwrap_or("127.0.0.1");
     let port = url.port().unwrap_or_default();
 
-    eprintln!();
-    eprintln!("{database_type} tunnel open — point an external client at:");
-    eprintln!();
-    eprintln!("  Host:     {host}");
-    eprintln!("  Port:     {port}");
+    writeln!(out)?;
+    writeln!(
+        out,
+        "{database_type} tunnel open — point an external client at:"
+    )?;
+    writeln!(out)?;
+    writeln!(out, "  Host:     {host}")?;
+    writeln!(out, "  Port:     {port}")?;
     if !url.username().is_empty() {
-        eprintln!("  User:     {}", url.username());
+        writeln!(out, "  User:     {}", url.username())?;
     }
-    if let Some(password) = url.password() {
-        eprintln!("  Password: {password}");
+    if let Some(password) = url.password().filter(|_| show_password) {
+        writeln!(out, "  Password: {password}")?;
     }
     let database = url.path().trim_start_matches('/');
     if !database.is_empty() {
-        eprintln!("  Database: {database}");
+        writeln!(out, "  Database: {database}")?;
     }
-    eprintln!();
-    eprintln!("  URL:      {url}");
-    eprintln!();
-    eprintln!("Press Ctrl+C to close the tunnel.");
-    eprintln!();
+    writeln!(out)?;
+    if show_password {
+        writeln!(out, "  URL:      {url}")?;
+    } else {
+        writeln!(
+            out,
+            "Use --show-password to display the full connection URL and password."
+        )?;
+    }
+    writeln!(out)?;
+    writeln!(out, "Press Ctrl+C to close the tunnel.")?;
+    writeln!(out)
 }
 
 /// Reserve an ephemeral local port by binding then immediately releasing it so
@@ -591,6 +614,63 @@ fn get_mysql_command(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn tunnel_banner_hides_password_by_default() {
+        let args = Args::try_parse_from(["connect", "--tunnel-only"]).unwrap();
+        let url = Url::parse(
+            "postgresql://postgres:example-secret@127.0.0.1:5433/railway?sslpassword=example-query-secret",
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        write_tunnel_info(
+            &mut output,
+            &DatabaseType::PostgreSQL,
+            &url,
+            args.show_password,
+        )
+        .unwrap();
+        let banner = String::from_utf8(output).unwrap();
+
+        assert!(banner.contains("127.0.0.1"));
+        assert!(banner.contains("5433"));
+        assert!(
+            !banner.contains("example-secret"),
+            "tunnel banner included the password"
+        );
+        assert!(!banner.contains("example-query-secret"));
+    }
+
+    #[test]
+    fn tunnel_banner_shows_credentials_on_request() {
+        let args = Args::try_parse_from(["connect", "--tunnel-only", "--show-password"]).unwrap();
+        let url =
+            Url::parse("postgresql://postgres:example-secret@127.0.0.1:5433/railway").unwrap();
+        let mut output = Vec::new();
+        write_tunnel_info(
+            &mut output,
+            &DatabaseType::PostgreSQL,
+            &url,
+            args.show_password,
+        )
+        .unwrap();
+        let banner = String::from_utf8(output).unwrap();
+
+        assert!(
+            banner
+                .lines()
+                .any(|line| line.trim() == "Password: example-secret")
+        );
+        assert!(banner.contains(url.as_str()));
+    }
+
+    #[test]
+    fn show_password_requires_tunnel_only() {
+        let err = Args::try_parse_from(["connect", "--show-password"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
 
     #[test]
     fn test_is_tcp_proxy() {
