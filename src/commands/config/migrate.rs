@@ -1103,6 +1103,17 @@ struct CacInstance {
     config_file: String,
 }
 
+const AUTO_DETECTED_LABEL: &str = "auto-detected railway.toml/json";
+
+/// An empty path means the service reads a root config file it auto-detected.
+fn config_file_label(config_file: &str) -> &str {
+    if config_file.is_empty() {
+        AUTO_DETECTED_LABEL
+    } else {
+        config_file
+    }
+}
+
 fn snapshot_path(cwd: &Path) -> PathBuf {
     cwd.join(".railway").join(SNAPSHOT_FILE)
 }
@@ -1194,16 +1205,33 @@ async fn fetch_cac_instances(configs: &Configs, environment_id: &str) -> Result<
         service_id: String,
         service_name: String,
         railway_config_file: Option<String>,
+        #[serde(default)]
+        uses_config_as_code: bool,
     }
 
     let client = GQLClient::new_authorized(configs)?;
-    let edges = post_graphql_raw::<EnvQuery, _>(
+    let endpoint = configs.get_backboard();
+    let vars = json!({ "id": environment_id });
+    let query = |fields: &str| {
+        format!(
+            "query IacCutoverInstances($id: String!) {{ environment(id: $id) {{ serviceInstances(first: 1000) {{ edges {{ node {{ serviceId serviceName railwayConfigFile {fields} }} }} }} }} }}"
+        )
+    };
+    // Older servers lack usesConfigAsCode; fall back to stored paths only.
+    let edges = match post_graphql_raw::<EnvQuery, _>(
         &client,
-        &configs.get_backboard(),
-        "query IacCutoverInstances($id: String!) { environment(id: $id) { serviceInstances(first: 1000) { edges { node { serviceId serviceName railwayConfigFile } } } } }",
-        json!({ "id": environment_id }),
+        &endpoint,
+        &query("usesConfigAsCode"),
+        vars.clone(),
     )
-    .await?
+    .await
+    {
+        Ok(data) => data,
+        Err(err) if err.to_string().contains("usesConfigAsCode") => {
+            post_graphql_raw::<EnvQuery, _>(&client, &endpoint, &query(""), vars).await?
+        }
+        Err(err) => return Err(err.into()),
+    }
     .environment
     .service_instances
     .edges;
@@ -1211,17 +1239,31 @@ async fn fetch_cac_instances(configs: &Configs, environment_id: &str) -> Result<
     Ok(edges
         .into_iter()
         .filter_map(|edge| {
-            let config_file = edge.node.railway_config_file.unwrap_or_default();
-            if config_file.trim().is_empty() {
-                return None;
-            }
-            Some(CacInstance {
-                service_id: edge.node.service_id,
-                service_name: edge.node.service_name,
-                config_file,
-            })
+            cac_instance(
+                edge.node.service_id,
+                edge.node.service_name,
+                edge.node.railway_config_file,
+                edge.node.uses_config_as_code,
+            )
         })
         .collect())
+}
+
+fn cac_instance(
+    service_id: String,
+    service_name: String,
+    railway_config_file: Option<String>,
+    uses_config_as_code: bool,
+) -> Option<CacInstance> {
+    let config_file = railway_config_file.unwrap_or_default().trim().to_string();
+    if config_file.is_empty() && !uses_config_as_code {
+        return None;
+    }
+    Some(CacInstance {
+        service_id,
+        service_name,
+        config_file,
+    })
 }
 
 async fn set_config_file(
@@ -1306,7 +1348,7 @@ async fn run_cutover(
             "  {} {}  clears {}",
             "-".red(),
             target.service_name.cyan(),
-            target.config_file.dimmed()
+            config_file_label(&target.config_file).dimmed()
         );
     }
     eprintln!();
@@ -1422,6 +1464,15 @@ async fn undo(args: &UndoArgs) -> Result<()> {
         snapshot.services.len().to_string().cyan()
     );
     for service in &snapshot.services {
+        if service.railway_config_file.is_empty() {
+            eprintln!(
+                "  {} {}  {} — can't be restored",
+                "!".yellow(),
+                service.service_name.cyan(),
+                AUTO_DETECTED_LABEL.dimmed()
+            );
+            continue;
+        }
         eprintln!(
             "  {} {}  {}",
             "+".green(),
@@ -1440,7 +1491,17 @@ async fn undo(args: &UndoArgs) -> Result<()> {
         return Ok(());
     }
 
+    let mut restored = 0;
     for service in &snapshot.services {
+        // Auto-detection was cleared server-side; there is no path to put back.
+        if service.railway_config_file.is_empty() {
+            eprintln!(
+                "{} {} used an auto-detected config file. Undo can't restore that; set its config file path in the dashboard to read it again.",
+                "Skipped".yellow().bold(),
+                service.service_name.cyan()
+            );
+            continue;
+        }
         set_config_file(
             &configs,
             &service.service_id,
@@ -1460,14 +1521,17 @@ async fn undo(args: &UndoArgs) -> Result<()> {
             service.service_name.cyan(),
             service.railway_config_file.dimmed()
         );
+        restored += 1;
     }
 
     // Consume the snapshot so a second undo can't replay a stale state.
     let _ = fs::remove_file(snapshot_path(&cwd));
-    eprintln!(
-        "\n{} Services are back on Config as Code.",
-        "Done.".green().bold()
-    );
+    if restored > 0 {
+        eprintln!(
+            "\n{} Services are back on Config as Code.",
+            "Done.".green().bold()
+        );
+    }
     Ok(())
 }
 
@@ -1532,7 +1596,7 @@ async fn migrate_status() -> Result<()> {
                 "  {} {}  {}  {}",
                 "-".red(),
                 instance.service_name.cyan(),
-                instance.config_file.dimmed(),
+                config_file_label(&instance.config_file).dimmed(),
                 marker
             );
         }
@@ -1939,6 +2003,35 @@ healthcheckPath = "/"
         assert_eq!(
             restored.services[0].railway_config_file,
             "packages/web/railway.json"
+        );
+    }
+
+    #[test]
+    fn includes_instances_with_auto_detected_config() {
+        let stored = cac_instance(
+            "a".into(),
+            "api".into(),
+            Some("api/railway.json".into()),
+            true,
+        )
+        .expect("stored path");
+        assert_eq!(config_file_label(&stored.config_file), "api/railway.json");
+        let detected = cac_instance("b".into(), "web".into(), None, true).expect("auto-detected");
+        assert_eq!(detected.config_file, "");
+        assert_eq!(
+            config_file_label(&detected.config_file),
+            AUTO_DETECTED_LABEL
+        );
+        // Older servers omit the flag, so only stored paths count.
+        assert!(cac_instance("c".into(), "worker".into(), Some(" ".into()), false).is_none());
+        assert!(
+            cac_instance(
+                "d".into(),
+                "cron".into(),
+                Some("railway.toml".into()),
+                false
+            )
+            .is_some()
         );
     }
 
