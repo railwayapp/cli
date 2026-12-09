@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -763,7 +763,9 @@ async fn handle_delete(params: &VolumeBrowserParams, remote_path: &str) -> Resul
 }
 
 async fn edit_remote_file(params: &VolumeBrowserParams, remote_path: &str) -> Result<EditOutcome> {
-    let temp_path = temp_edit_path(remote_path)?;
+    // Dropping the directory removes the local copy, except when the editor or
+    // the upload fails: then it stays on disk so the edits aren't lost.
+    let (temp_dir, temp_path) = temp_edit_path(remote_path)?;
     let mut sftp = VolumeSftp::new(
         params.service_instance_id.clone(),
         params.mount_path.clone(),
@@ -771,32 +773,51 @@ async fn edit_remote_file(params: &VolumeBrowserParams, remote_path: &str) -> Re
 
     sftp.download(remote_path, &temp_path, true).await?;
     let modified_before = modified_at(&temp_path)?;
-    run_editor(&temp_path, params.editor.as_deref()).await?;
+    if let Err(err) = run_editor(&temp_path, params.editor.as_deref()).await {
+        return Err(keep_edit_copy(temp_dir, &temp_path, err));
+    }
     let modified_after = modified_at(&temp_path)?;
 
     if modified_before == modified_after {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return Ok(EditOutcome::Unchanged);
     }
 
-    sftp.upload(&temp_path, remote_path, true).await?;
-    let _ = tokio::fs::remove_file(&temp_path).await;
+    if let Err(err) = sftp.upload(&temp_path, remote_path, true).await {
+        return Err(keep_edit_copy(temp_dir, &temp_path, err));
+    }
     Ok(EditOutcome::Changed)
 }
 
-fn temp_edit_path(remote_path: &str) -> Result<PathBuf> {
-    let filename = remote_path
+fn keep_edit_copy(dir: tempfile::TempDir, path: &Path, err: anyhow::Error) -> anyhow::Error {
+    let _ = dir.keep();
+    anyhow!("{err} (local copy kept at {})", path.display())
+}
+
+fn temp_edit_path(remote_path: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::Builder::new()
+        .prefix("railway-volume-edit-")
+        .tempdir()
+        .context("Failed to create a temporary directory")?;
+    // Only the extension carries over (so the editor picks a syntax); the rest
+    // of the name never reaches the local path or the editor command line.
+    let extension: String = remote_path
         .rsplit('/')
         .find(|segment| !segment.is_empty())
-        .unwrap_or("volume-file");
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("System clock is before UNIX epoch")?
-        .as_millis();
-    Ok(std::env::temp_dir().join(format!(
-        "railway-volume-edit-{}-{millis}-{filename}",
-        std::process::id()
-    )))
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| {
+            ext.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(16)
+                .collect()
+        })
+        .unwrap_or_default();
+    let filename = if extension.is_empty() {
+        "volume-file".to_string()
+    } else {
+        format!("volume-file.{extension}")
+    };
+    let path = dir.path().join(filename);
+    Ok((dir, path))
 }
 
 fn modified_at(path: &Path) -> Result<SystemTime> {
@@ -864,4 +885,33 @@ fn restore_terminal() {
     let _ = execute!(stdout(), LeaveAlternateScreen, Show);
     let _ = disable_raw_mode();
     crate::util::prompt::set_terminal_owned(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::temp_edit_path;
+
+    #[test]
+    fn edit_copy_gets_a_plain_name_in_its_own_directory() {
+        for remote in [
+            "/data/..\\..\\notes.txt",
+            "/data/a\"b.txt",
+            "/data/nested/dir/",
+        ] {
+            let (dir, path) = temp_edit_path(remote).unwrap();
+            assert_eq!(path.parent(), Some(dir.path()), "{remote}");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "{remote} -> {name}"
+            );
+        }
+
+        // The extension carries over so the editor still picks a syntax.
+        let (_dir, path) = temp_edit_path("/data/config.toml").unwrap();
+        assert_eq!(path.file_name().unwrap(), "volume-file.toml");
+    }
 }
