@@ -125,7 +125,7 @@ where
             map.insert(key.to_string(), parsed_value);
         }
 
-        serde_json::to_string(&map).unwrap()
+        json_line(&map)
     } else {
         match format {
             LogFormat::LevelOnly => format_attr_log_string(&log, false),
@@ -140,8 +140,8 @@ where
     T: LogLike + serde::Serialize,
 {
     let line = format_log_string(log, json, format);
-    // JSON is already escaped by serde; only the human path reaches a terminal
-    // with raw bytes in it.
+    // `json_line` writes every control character as `\u00XX`; only the human
+    // path reaches a terminal with raw ones in it.
     if json {
         println!("{line}");
     } else {
@@ -160,7 +160,7 @@ pub trait HttpLogLike: serde::Serialize {
 
 pub fn format_http_log_string<T: HttpLogLike>(log: &T, json: bool) -> String {
     if json {
-        serde_json::to_string(log).unwrap()
+        json_line(log)
     } else {
         let status = log.http_status();
         let status = match status {
@@ -174,13 +174,30 @@ pub fn format_http_log_string<T: HttpLogLike>(log: &T, json: bool) -> String {
         format!(
             "{} {} {} {} {} {}",
             log.timestamp().dimmed(),
-            log.method().bold(),
-            log.path(),
+            log.method().replace(char::is_control, "\u{FFFD}").bold(),
+            log.path().replace(char::is_control, "\u{FFFD}"),
             status.bold(),
             format!("{}ms", log.total_duration()).dimmed(),
-            log.request_id().dimmed()
+            log.request_id()
+                .replace(char::is_control, "\u{FFFD}")
+                .dimmed()
         )
     }
+}
+
+/// serde_json writes only U+0000..U+001F as `\u00XX`; do the same for DEL and
+/// U+0080..U+009F so a JSON line holds no raw control characters.
+fn json_line<T: Serialize + ?Sized>(value: &T) -> String {
+    let json = serde_json::to_string(value).unwrap();
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ('\u{7f}'..='\u{9f}').contains(&ch) {
+            out.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub fn print_http_log<T: HttpLogLike>(log: T, json: bool) {
@@ -720,6 +737,60 @@ mod tests {
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect()
         }
+    }
+
+    #[derive(serde::Serialize)]
+    struct TestHttpLog {
+        method: String,
+        path: String,
+        request_id: String,
+    }
+
+    impl HttpLogLike for TestHttpLog {
+        fn timestamp(&self) -> &str {
+            "2026-06-16T00:15:14.000Z"
+        }
+        fn method(&self) -> &str {
+            &self.method
+        }
+        fn path(&self) -> &str {
+            &self.path
+        }
+        fn http_status(&self) -> i64 {
+            200
+        }
+        fn total_duration(&self) -> i64 {
+            12
+        }
+        fn request_id(&self) -> &str {
+            &self.request_id
+        }
+    }
+
+    #[test]
+    fn http_log_line_replaces_control_characters() {
+        let log = TestHttpLog {
+            method: "GET\n".to_string(),
+            path: "/a\u{1b}]0;title\u{7}b\r\nGET /c\t\u{9b}".to_string(),
+            request_id: "req\u{1b}[2J".to_string(),
+        };
+        let out = format_http_log_string(&log, false);
+        assert!(!out.contains('\n'), "{out:?}");
+        assert!(!out.contains('\r'), "{out:?}");
+        assert!(!out.contains('\u{7}'), "{out:?}");
+        assert!(!out.contains('\u{9b}'), "{out:?}");
+        assert!(!out.contains("\u{1b}]"), "{out:?}");
+        assert!(!out.contains("\u{1b}[2J"), "{out:?}");
+        assert!(
+            out.contains("/a\u{FFFD}]0;title\u{FFFD}b\u{FFFD}\u{FFFD}GET /c\u{FFFD}\u{FFFD}"),
+            "{out:?}"
+        );
+
+        let json = format_http_log_string(&log, true);
+        assert!(!json.chars().any(char::is_control), "{json:?}");
+        assert!(json.contains("\\u009b"), "{json:?}");
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["path"], log.path);
     }
 
     #[derive(serde::Serialize)]
