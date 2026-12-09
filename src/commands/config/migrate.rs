@@ -700,7 +700,8 @@ fn default_cac_file(root: &Path, root_dir: &str) -> Option<String> {
 
 /// The platform stores `configFile` as repo-root-relative, but users commonly
 /// write a leading `/` (or `./`). Strip those so `root.join(rel)` doesn't
-/// discard `root`. Returns `None` for paths with `..` segments.
+/// discard `root`. Returns `None` for paths with `..` segments or, on Windows,
+/// a `:` (a drive or other prefix).
 fn normalize_config_file_path(config_file: &str) -> Option<String> {
     let mut rel = config_file.trim();
     loop {
@@ -712,7 +713,10 @@ fn normalize_config_file_path(config_file: &str) -> Option<String> {
         }
         rel = next;
     }
-    if rel.split(['/', '\\']).any(|segment| segment == "..") {
+    if rel
+        .split(['/', '\\'])
+        .any(|segment| segment == ".." || (cfg!(windows) && segment.contains(':')))
+    {
         return None;
     }
     Some(rel.to_string())
@@ -1836,6 +1840,16 @@ mod tests {
             normalize_config_file_path("/frontend/../../x/railway.json"),
             None
         );
+        #[cfg(windows)]
+        for path in [
+            "C:\\Users\\x",
+            "C:/x/railway.json",
+            "C:railway.json",
+            "\\\\?\\C:\\x\\railway.json",
+            "frontend/C:/railway.json",
+        ] {
+            assert_eq!(normalize_config_file_path(path), None, "{path}");
+        }
     }
 
     #[test]
