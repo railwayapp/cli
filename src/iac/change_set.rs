@@ -333,7 +333,7 @@ pub fn diff_graphs_following(
         } else {
             diff_top_level_field(previous, resource, "config", &mut changes);
         }
-        diff_volume_attachments(previous, resource, &mut changes);
+        diff_volume_attachments(previous, resource, &mut changes, &mut diagnostics);
     }
 
     for resource in &options.current.resources {
@@ -1076,33 +1076,34 @@ fn diagnose_unsupported_custom_domains(
     }
 }
 
-fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+fn diff_volume_attachments(
+    previous: &Value,
+    resource: &Value,
+    changes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if resource_type(resource) == "database" {
         return;
     }
     let before = previous.get("volumeAttachments");
     let after = resource.get("volumeAttachments");
-    let normalized_before = normalize_for_diff("volumeAttachments", before.unwrap_or(&Value::Null));
-    let normalized_after = normalize_for_diff("volumeAttachments", after.unwrap_or(&Value::Null));
+    reject_backup_schedule_removal(resource, before, after, diagnostics);
+    let (before, after) = align_backup_schedules(before, after);
+    let normalized_before = normalize_for_diff("volumeAttachments", &before);
+    let normalized_after = normalize_for_diff("volumeAttachments", &after);
     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
         return;
     }
-    let destructive = before
-        .and_then(Value::as_object)
-        .map(|before| {
-            let after = after
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            before.keys().any(|key| !after.contains_key(key))
-        })
-        .unwrap_or(false);
+    let destructive = before.as_object().is_some_and(|before| {
+        let after = after.as_object().cloned().unwrap_or_default();
+        before.keys().any(|key| !after.contains_key(key))
+    });
     let details = changed_leaf_paths(&normalized_before, &normalized_after, "volumeAttachments");
     changes.push(update(
         &resource_addr(resource),
         "volumeAttachments",
-        before.cloned().unwrap_or(Value::Null),
-        after.cloned().unwrap_or(Value::Null),
+        before,
+        after,
         summary_for_field(
             resource,
             "volumeAttachments",
@@ -1112,6 +1113,75 @@ fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec
         Some(details),
         if destructive { "destructive" } else { "safe" },
     ));
+}
+
+fn align_backup_schedules(before: Option<&Value>, after: Option<&Value>) -> (Value, Value) {
+    let mut before = before.cloned().unwrap_or(Value::Null);
+    let after = after.cloned().unwrap_or(Value::Null);
+    let Some(after_map) = after.as_object() else {
+        return (before, after);
+    };
+    let Some(before_map) = before.as_object_mut() else {
+        return (before, after);
+    };
+    for (name, attachment) in before_map.iter_mut() {
+        let desired = after_map.get(name);
+        let desired_schedules = desired.and_then(|attachment| attachment.get("backupSchedules"));
+        if desired_schedules.is_none() {
+            if let Some(obj) = attachment.as_object_mut() {
+                obj.remove("backupSchedules");
+            }
+        }
+    }
+    (before, after)
+}
+
+fn reject_backup_schedule_removal(
+    resource: &Value,
+    before: Option<&Value>,
+    after: Option<&Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(before_map) = before.and_then(Value::as_object) else {
+        return;
+    };
+    let after_map = after.and_then(Value::as_object);
+    for (name, attachment) in before_map {
+        let live = schedule_kinds(attachment.get("backupSchedules"));
+        if live.is_empty() {
+            continue;
+        }
+        let desired = after_map
+            .and_then(|map| map.get(name))
+            .and_then(|attachment| attachment.get("backupSchedules"));
+        let Some(desired) = desired else {
+            continue;
+        };
+        let wanted = schedule_kinds(Some(desired));
+        if live.iter().any(|kind| !wanted.contains(kind)) || desired.is_null() {
+            diagnostics.push(Diagnostic {
+                severity: "error".into(),
+                path: format!(
+                    "resources.{}.volumeAttachments.{name}.backupSchedules",
+                    resource_addr(resource)
+                ),
+                message: "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.".into(),
+            });
+        }
+    }
+}
+
+fn schedule_kinds(schedules: Option<&Value>) -> Vec<String> {
+    let Some(items) = schedules.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut kinds: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
 }
 
 enum CreateBranch {
