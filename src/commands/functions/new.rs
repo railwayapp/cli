@@ -505,6 +505,7 @@ fn prompt(args: New) -> Result<Arguments> {
     } else {
         bail!("Path must be provided when not running in a terminal");
     };
+    common::refuse_linked_file(&path)?;
     if !path.exists() {
         println!("Provided path doesn't exist, creating file");
         std::fs::write(&path, "console.log(`Hello from Bun v${Bun.version}!`)")?;

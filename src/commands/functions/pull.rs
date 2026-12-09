@@ -4,6 +4,7 @@ use super::*;
 
 pub async fn pull(environment_instances: &ProjectEnvironmentInstances, args: Pull) -> Result<()> {
     let (id, path) = common::get_function_from_path(args.path)?;
+    common::refuse_linked_file(&path)?;
     let service = common::find_service(environment_instances, &id)
         .ok_or_else(|| anyhow::anyhow!("Couldn't find service"))?;
 
