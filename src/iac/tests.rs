@@ -770,6 +770,18 @@ fn custom_domain_registration_is_diagnosed() {
 }
 
 #[test]
+fn removed_custom_domain_is_not_diagnosed() {
+    let current = env_config(json!({ "services": {} }));
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "networking": { "customDomains": { "app.example.com": null } } }),
+    )]);
+    let result = diff(&current, &desired);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(result.changes.iter().all(|c| c["kind"] != "domain.create"));
+}
+
+#[test]
 fn existing_custom_domains_are_plan_clean() {
     let current = environment_config_to_graph(
         &json!({ "services": { "web": {} } }),

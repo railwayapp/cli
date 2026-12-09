@@ -1048,8 +1048,9 @@ fn diagnose_unsupported_custom_domains(
         return;
     };
     let existing = existing_domains.and_then(Value::as_object);
-    for domain in desired.keys() {
-        if existing.is_some_and(|map| map.contains_key(domain)) {
+    for (domain, config) in desired {
+        // A null entry asks for the domain to be absent, not registered.
+        if config.is_null() || existing.is_some_and(|map| map.contains_key(domain)) {
             continue;
         }
         diagnostics.push(Diagnostic {
