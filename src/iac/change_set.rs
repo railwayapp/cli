@@ -1305,7 +1305,7 @@ fn diff_top_level_field(
     let mut before = previous.get(field_name).cloned().unwrap_or(Value::Null);
     let mut after = resource.get(field_name).cloned().unwrap_or(Value::Null);
     if field_name == "build" {
-        (before, after) = align_build_command(&before, &after);
+        (before, after) = align_build_fields(&before, &after);
     }
     if field_name == "source"
         && resource_type(previous) == "database"
@@ -1769,24 +1769,28 @@ fn omitted_value(value: &Value) -> String {
     }
 }
 
-/// `buildCommand: null` or `""` clears. Omitting the key keeps the live command.
-fn align_build_command(before: &Value, after: &Value) -> (Value, Value) {
-    let explicit_clear = after.as_object().is_some_and(|build| {
-        build
-            .get("buildCommand")
-            .is_some_and(|command| command.is_null() || command.as_str() == Some(""))
-    });
-    if explicit_clear {
-        let mut after = after.clone();
-        if let Some(build) = after.as_object_mut() {
-            build.insert("buildCommand".into(), Value::Null);
+/// Build fields Railway clears on an explicit `null`.
+const CLEARABLE_BUILD_FIELDS: &[&str] = &["buildCommand", "builder", "dockerfilePath"];
+
+/// `null` (or `""` for `buildCommand`) clears. Omitting the key keeps the live value.
+fn align_build_fields(before: &Value, after: &Value) -> (Value, Value) {
+    let mut after = after.clone();
+    if let Some(command) = after.get_mut("buildCommand") {
+        if command.as_str() == Some("") {
+            *command = Value::Null;
         }
-        return (before.clone(), after);
     }
-    (
-        drop_unauthored_platform_fields(before, after, &["buildCommand"]),
-        after.clone(),
-    )
+    let desired = after.as_object().cloned().unwrap_or_default();
+    let mut before = before.clone();
+    if let Some(live) = before.as_object_mut() {
+        live.retain(|key, _| {
+            !CLEARABLE_BUILD_FIELDS.contains(&key.as_str()) || desired.contains_key(key)
+        });
+        if live.is_empty() {
+            before = Value::Null;
+        }
+    }
+    (before, after)
 }
 
 const LIMIT_DISPLAY_FIELDS: &[&str] = &["cpuDescription", "memoryDescription", "diskDescription"];
@@ -2466,12 +2470,9 @@ fn normalize_for_diff(field_name: &str, value: &Value) -> Value {
         if copy.get("buildEnvironment") == Some(&json!("V3")) {
             copy.remove("buildEnvironment");
         }
-        // Absent, "", and null are the same cleared command. Keeping null
-        // would plan the clear again after it had already landed.
-        if copy
-            .get("buildCommand")
-            .is_some_and(|command| command.is_null() || command.as_str() == Some(""))
-        {
+        // Absent, "", and null are the same cleared value.
+        copy.retain(|_, child| !child.is_null());
+        if copy.get("buildCommand") == Some(&json!("")) {
             copy.remove("buildCommand");
         }
         if copy.get("dockerfilePath") == Some(&json!("Dockerfile")) {
