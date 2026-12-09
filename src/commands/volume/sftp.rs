@@ -214,7 +214,7 @@ impl russh::client::Handler for VolumeSftpHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         // Trust on first use, matching the `StrictHostKeyChecking=accept-new`
         // policy the native `railway ssh` path already uses: record the relay's
@@ -222,13 +222,15 @@ impl russh::client::Handler for VolumeSftpHandler {
         // unconditional `Ok(true)` here would mean anything that can answer on
         // the relay's address receives the SFTP session, including the file
         // contents and the credentials embedded in them.
-        match russh::keys::check_known_hosts(self.relay_host, self.relay_port, server_public_key) {
+        // A certificate is checked by the key it certifies. The relay presents a raw key.
+        let server_public_key = server_public_key.public_key();
+        match russh::keys::check_known_hosts(self.relay_host, self.relay_port, &server_public_key) {
             Ok(true) => Ok(true),
             Ok(false) => {
                 russh::keys::known_hosts::learn_known_hosts(
                     self.relay_host,
                     self.relay_port,
-                    server_public_key,
+                    &server_public_key,
                 )
                 .with_context(|| {
                     format!("Failed to record the host key for {}", self.relay_host)

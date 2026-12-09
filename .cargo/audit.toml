@@ -3,4 +3,8 @@ ignore = [
   # russh uses rsa for RSA SSH key authentication, and upstream has no fixed release yet.
   # Keep this scoped to the SFTP auth path and remove it when russh moves off the vulnerable rsa release.
   "RUSTSEC-2023-0071",
+  # The finding is rmcp's Streamable HTTP client, which reads an unbounded response body.
+  # This binary is an MCP server on stdio (`transport-io` only). It does not build that client.
+  # The patch is rmcp 3.9, and the server stays on 1.x because 3.x changes the handshake.
+  "RUSTSEC-2026-0462",
 ]

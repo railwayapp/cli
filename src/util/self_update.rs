@@ -372,7 +372,11 @@ fn extract_from_zip(bytes: &[u8], bin_name: &str, dest_dir: &Path) -> Result<()>
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("Failed to read zip entry")?;
-        let path = file.mangled_name();
+        // enclosed_name rejects absolute paths and `..`. A release zip that
+        // fails that check is not one we should extract.
+        let Some(path) = file.enclosed_name() else {
+            continue;
+        };
 
         if path.file_name().and_then(|n| n.to_str()) == Some(bin_name) {
             let dest_path = dest_dir.join(bin_name);
