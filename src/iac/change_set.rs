@@ -2351,6 +2351,7 @@ fn generated_secret_is_unchanged(current: Option<&Value>, desired: &Value) -> bo
     let Some(current) = current else {
         return false;
     };
+    let (current, desired) = (unwrap_raw_variable(current), unwrap_raw_variable(desired));
     let Some(desired_gen) = generator_text(desired).filter(|text| is_secret_generator(text)) else {
         return false;
     };
@@ -2365,6 +2366,14 @@ fn generated_secret_is_unchanged(current: Option<&Value>, desired: &Value) -> bo
         }
         None => !rotate_requested,
         Some(_) => false,
+    }
+}
+
+// The SDK sends object variables as `{ type: "raw", value: { generator, ... } }`.
+fn unwrap_raw_variable(value: &Value) -> &Value {
+    match value.get("value") {
+        Some(inner) if field_str(value, "type") == Some("raw") && inner.is_object() => inner,
+        _ => value,
     }
 }
 
