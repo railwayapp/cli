@@ -30,8 +30,8 @@ pub struct UpErrorResponse {
 pub struct DeployTarball {
     /// The gzipped tar archive.
     pub bytes: Vec<u8>,
-    /// Symlinks left out of the archive because they resolve to somewhere
-    /// outside the archive root, relative to that root.
+    /// Symlinks left out of the archive because they resolve outside the
+    /// archive root or into `.git` or `node_modules`, relative to that root.
     pub skipped_symlinks: Vec<PathBuf>,
 }
 
@@ -39,8 +39,8 @@ pub struct DeployTarball {
 ///
 /// Symlinks are followed, so a link to a sibling package in a monorepo is
 /// bundled as the files it points to. A link whose resolved target lies
-/// outside `archive_prefix_path` is not part of the project and is left out
-/// of the archive; such links are listed in
+/// outside `archive_prefix_path`, or inside `.git` or `node_modules`, is left
+/// out of the archive; such links are listed in
 /// [`DeployTarball::skipped_symlinks`] so the user can see what was omitted.
 ///
 /// `on_progress` is called with `(current, total)` after each entry is processed.
@@ -57,9 +57,8 @@ pub fn create_deploy_tarball(
         .num_threads(num_cpus::get())
         .from_writer(SynchronizedWriter::new(arc.clone()));
 
-    let ignore_paths = [".git", "node_modules"];
     let ignore_paths: Vec<&std::ffi::OsStr> =
-        ignore_paths.iter().map(std::ffi::OsStr::new).collect();
+        EXCLUDED_DIRS.iter().map(std::ffi::OsStr::new).collect();
 
     // The boundary symlink targets are checked against. Canonical, so that
     // `/tmp` vs `/private/tmp` style aliases of the root compare equal to
@@ -87,6 +86,9 @@ pub fn create_deploy_tarball(
         let skipped = Arc::clone(&skipped_symlinks);
         let prefix = archive_prefix_path.to_path_buf();
         builder.filter_entry(move |entry| {
+            if EXCLUDED_DIRS.iter().any(|d| entry.file_name() == *d) {
+                return false;
+            }
             if !entry.path_is_symlink() || symlink_stays_within(entry.path(), &archive_root) {
                 return true;
             }
@@ -142,13 +144,22 @@ pub fn create_deploy_tarball(
     })
 }
 
+/// Folders never bundled, whether reached directly or through a link.
+const EXCLUDED_DIRS: [&str; 2] = [".git", "node_modules"];
+
 /// Whether the symlink at `link` ultimately resolves to a path under
-/// `archive_root` (itself canonical). A dangling link resolves nowhere and
-/// so is treated as outside.
+/// `archive_root` (itself canonical) and outside [`EXCLUDED_DIRS`]. A
+/// dangling link resolves nowhere and so is treated as outside.
 fn symlink_stays_within(link: &Path, archive_root: &Path) -> bool {
-    link.canonicalize()
-        .map(|target| target.starts_with(archive_root))
-        .unwrap_or(false)
+    let Ok(target) = link.canonicalize() else {
+        return false;
+    };
+    let Ok(relative) = target.strip_prefix(archive_root) else {
+        return false;
+    };
+    !relative
+        .components()
+        .any(|c| EXCLUDED_DIRS.iter().any(|dir| c.as_os_str() == *dir))
 }
 
 /// Upload a deploy tarball to Railway's backboard API.
@@ -323,6 +334,60 @@ mod tests {
 
         assert_eq!(files.get("alias.txt").unwrap(), b"real");
         assert_eq!(files.get("libdir/real.txt").unwrap(), b"real");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    /// A link inside the project that points into `.git` or `node_modules`
+    /// is left out, the same as those folders themselves.
+    #[test]
+    fn symlink_into_excluded_folder_is_not_bundled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules").join("pkg")).unwrap();
+        fs::write(root.join(".git").join("config"), "git-config").unwrap();
+        fs::write(
+            root.join("node_modules").join("pkg").join("index.js"),
+            "pkg",
+        )
+        .unwrap();
+        fs::write(root.join("app.txt"), "app").unwrap();
+        symlink(".git/config", root.join("config.txt")).unwrap();
+        symlink(".git", root.join("gitdir")).unwrap();
+        symlink("node_modules/pkg", root.join("pkg")).unwrap();
+
+        let (files, mut skipped) = bundle(&root, &root);
+
+        assert_eq!(files.get("app.txt").unwrap(), b"app");
+        assert!(files.values().all(|c| c != b"git-config"), "{files:?}");
+        assert!(files.values().all(|c| c != b"pkg"), "{files:?}");
+        skipped.sort();
+        assert_eq!(skipped, vec!["config.txt", "gitdir", "pkg"]);
+    }
+
+    /// pnpm fills node_modules with links into node_modules/.pnpm. The walk
+    /// stops at node_modules, so none of them are listed.
+    #[test]
+    fn pnpm_links_inside_node_modules_are_not_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let store = root.join("node_modules/.pnpm/react@18/node_modules/react");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("index.js"), "react").unwrap();
+        fs::write(root.join("app.txt"), "app").unwrap();
+        symlink(
+            ".pnpm/react@18/node_modules/react",
+            root.join("node_modules/react"),
+        )
+        .unwrap();
+
+        let (files, skipped) = bundle(&root, &root);
+
+        assert_eq!(files.get("app.txt").unwrap(), b"app");
+        assert!(
+            files.keys().all(|k| !k.starts_with("node_modules")),
+            "{files:?}"
+        );
         assert!(skipped.is_empty(), "{skipped:?}");
     }
 

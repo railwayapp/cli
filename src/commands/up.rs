@@ -604,8 +604,8 @@ async fn poll_deployment_verdict(
 }
 
 /// Tell the user which symlinks were left out of the upload because they
-/// resolve outside the project. Written to stderr so `--json` output on
-/// stdout stays machine-readable.
+/// resolve outside the project or into `.git` or `node_modules`. Written to
+/// stderr so `--json` output on stdout stays machine-readable.
 fn warn_skipped_symlinks(skipped: &[PathBuf]) {
     if skipped.is_empty() {
         return;
@@ -616,7 +616,7 @@ fn warn_skipped_symlinks(skipped: &[PathBuf]) {
         "symlinks"
     };
     eprintln!(
-        "  {} Skipped {} {noun} pointing outside the project (not uploaded):",
+        "  {} Skipped {} {noun} pointing outside the project or into .git or node_modules (not uploaded):",
         "!".yellow().bold(),
         skipped.len(),
     );
