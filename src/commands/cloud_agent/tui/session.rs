@@ -936,7 +936,7 @@ impl Session {
             if let Some(uri) = screen.cell(row, col)?.hyperlink() {
                 let url = url::Url::parse(uri).ok()?;
                 return (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-                    .then(|| uri.to_owned());
+                    .then(|| url.into());
             }
             // The run of rows the emulator says are one wrapped line.
             let mut start = row;
@@ -1202,8 +1202,12 @@ fn url_in(line: &str, col: usize) -> Option<String> {
     }
 
     let known = url.starts_with("http://") || url.starts_with("https://");
-    // Something has to follow the scheme, or "https://" on its own is a link.
-    (known && url.len() > "https://".len()).then(|| url.to_string())
+    if !known {
+        return None;
+    }
+    // Parsing an http(s) URL requires a host, so a bare "https://" is not a
+    // link; the parsed form is what the browser launcher gets.
+    url::Url::parse(url).ok().map(Into::into)
 }
 
 #[cfg(test)]
@@ -2334,14 +2338,38 @@ assert (size.lines, size.columns) == (30, 100)
         assert_eq!(session.url_at(2, 4), None);
     }
 
+    /// A clicked link is handed on in its normalized form, with characters
+    /// like `"` percent-encoded.
+    #[test]
+    fn clicked_links_are_returned_normalized() {
+        let line = "see https://example.com/a\"b?q=\"c\"d now";
+        let col = line.find("https").unwrap() + 3;
+        assert_eq!(
+            url_in(line, col).as_deref(),
+            Some("https://example.com/a%22b?q=%22c%22d")
+        );
+
+        let mut session = Session::for_test("ca", "test").unwrap();
+        session.resize(6, 60);
+        session
+            .parser
+            .lock()
+            .unwrap()
+            .process(b"\x1b]8;;https://example.com/x\"y\x07label\x1b]8;;\x07");
+        assert_eq!(
+            session.url_at(0, 2).as_deref(),
+            Some("https://example.com/x%22y")
+        );
+    }
+
     /// Punctuation after a link belongs to the sentence.
     #[test]
     fn trailing_punctuation_is_not_part_of_the_link() {
         for (line, want) in [
-            ("open https://railway.com.", "https://railway.com"),
-            ("open https://railway.com,", "https://railway.com"),
-            ("(see https://railway.com)", "https://railway.com"),
-            ("[https://railway.com]", "https://railway.com"),
+            ("open https://railway.com.", "https://railway.com/"),
+            ("open https://railway.com,", "https://railway.com/"),
+            ("(see https://railway.com)", "https://railway.com/"),
+            ("[https://railway.com]", "https://railway.com/"),
         ] {
             let col = line.find("https").unwrap() + 3;
             assert_eq!(url_in(line, col).as_deref(), Some(want), "{line}");

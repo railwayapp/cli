@@ -47,7 +47,7 @@ graphql_client = "0.14.0"
 graphql-parser = "0.4.1"
 tokio = { version = "1.48.0", features = ["full"] }
 clap_complete = "4.5.40"
-open = "5.3.1"
+open = { version = "5.3.1", features = ["shellexecute-on-windows"] }
 inquire = "0.9.1"
 base64 = "0.22.1"
 rand = "0.8.5"
