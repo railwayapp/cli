@@ -282,6 +282,55 @@ fn generated_secret_still_plans_a_set_when_missing_or_rotated() {
     assert!(result.changes.is_empty(), "{:?}", result.changes);
 }
 
+#[test]
+fn sdk_wrapped_generated_secret_does_not_plan_a_change_when_the_variable_exists() {
+    let desired = graph_from(vec![service(
+        "api",
+        json!({
+            "variables": {
+                "SESSION_SECRET": {
+                    "type": "raw",
+                    "value": { "generator": "secret(32)", "isSealed": true }
+                }
+            }
+        }),
+    )]);
+    for current_variable in [
+        json!({ "type": "preserve", "generator": "secret(32)" }),
+        json!({ "type": "preserve" }),
+        json!({ "type": "literal", "value": "handmade" }),
+    ] {
+        let current = graph_from(vec![service(
+            "api",
+            json!({ "variables": { "SESSION_SECRET": current_variable } }),
+        )]);
+        let result = diff(&current, &desired);
+        assert!(result.changes.is_empty(), "{:?}", result.changes);
+    }
+
+    let current = graph_from(vec![service(
+        "api",
+        json!({ "variables": { "SESSION_SECRET": { "type": "preserve", "generator": "secret(32)" } } }),
+    )]);
+    let rotated = graph_from(vec![service(
+        "api",
+        json!({
+            "variables": {
+                "SESSION_SECRET": {
+                    "type": "raw",
+                    "value": { "generator": "secret(32)", "rotate": "2026-12" }
+                }
+            }
+        }),
+    )]);
+    let result = diff(&current, &rotated);
+    assert_eq!(kinds(&result), vec!["variable.set".to_string()]);
+
+    let missing = graph_from(vec![service("api", json!({}))]);
+    let result = diff(&missing, &desired);
+    assert_eq!(kinds(&result), vec!["variable.set".to_string()]);
+}
+
 fn kinds(change_set: &super::change_set::ChangeSet) -> Vec<String> {
     change_set
         .changes
