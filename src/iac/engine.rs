@@ -491,11 +491,12 @@ fn record_apply_outcome(apply_result: &Value, diagnostics: &mut Vec<Value>) -> b
         .iter()
         .filter(|change| change.get("status").and_then(Value::as_str) == Some("failed"))
         .map(|change| {
-            change
-                .get("summary")
-                .or_else(|| change.get("path"))
-                .or_else(|| change.get("kind"))
-                .and_then(Value::as_str)
+            // Backboard sends `summary: null` for some changes; skip nulls and
+            // empty strings so the path or kind still names the change.
+            ["summary", "path", "kind"]
+                .iter()
+                .filter_map(|key| change.get(*key).and_then(Value::as_str))
+                .find(|label| !label.is_empty())
                 .unwrap_or("change")
                 .to_string()
         })
@@ -518,6 +519,28 @@ fn record_apply_outcome(apply_result: &Value, diagnostics: &mut Vec<Value>) -> b
         "path": "",
         "message": message,
     }));
+    // The reason for the failure (e.g. "The new size must be larger than the
+    // current size.") is only in the apply result's own diagnostics; surface
+    // it so the default output shows why the apply failed, not just that it did.
+    for diagnostic in apply_result
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let message = diagnostic
+            .as_str()
+            .or_else(|| diagnostic.get("message").and_then(Value::as_str));
+        let Some(message) = message.filter(|message| !message.is_empty()) else {
+            continue;
+        };
+        diagnostics.push(json!({
+            "severity": "error",
+            "code": "APPLY_FAILED",
+            "path": diagnostic.get("path").and_then(Value::as_str).unwrap_or(""),
+            "message": message,
+        }));
+    }
     false
 }
 
@@ -1028,6 +1051,43 @@ mod tests {
         );
         assert_eq!(wire["ok"], false);
         assert!(has_apply_failed_diagnostic(&wire));
+    }
+
+    #[test]
+    fn failed_apply_names_changes_without_summary_and_keeps_server_reasons() {
+        let wire = wire_after_apply(
+            true,
+            json!({
+                "id": "cs-1",
+                "status": "failed",
+                "diagnostics": [
+                    { "message": "The new size must be larger than the current size." }
+                ],
+                "changes": [
+                    {
+                        "kind": "volume.update",
+                        "path": "volumes.data",
+                        "summary": null,
+                        "status": "failed"
+                    }
+                ]
+            }),
+        );
+        assert_eq!(wire["ok"], false);
+        assert!(has_apply_failed_diagnostic(&wire));
+        let messages = wire["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["message"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(messages[0].contains("volumes.data"), "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == "The new size must be larger than the current size."),
+            "{messages:?}"
+        );
     }
 
     #[test]
