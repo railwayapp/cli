@@ -82,7 +82,7 @@ struct InfoArgs {
 
 #[derive(Parser)]
 struct CredentialsArgs {
-    /// Reset S3 credentials
+    /// Reset S3 credentials and redeploy the services that reference the bucket
     #[clap(long)]
     reset: bool,
 
@@ -487,7 +487,7 @@ async fn credentials(
             true
         } else if context.is_terminal {
             prompt_confirm_with_default(
-                "This will invalidate existing credentials. Continue?",
+                "This will invalidate existing credentials and redeploy the services that reference this bucket. Continue?",
                 false,
             )?
         } else {
@@ -518,6 +518,10 @@ async fn credentials(
                 project_id: context.project.id.clone(),
                 environment_id: context.environment.id.clone(),
                 bucket_id: bucket.id.clone(),
+                // A service that references the bucket keeps the revoked key
+                // until it is redeployed, so the reset redeploys them, as the
+                // dashboard does.
+                redeploy_dependents: Some(true),
             },
         )
         .await?;
@@ -535,6 +539,9 @@ async fn credentials(
             print_credentials_json(&credentials)?;
         } else {
             println!("Credentials reset for {}", bucket.name);
+            println!(
+                "Services that reference this bucket are redeploying with the new credentials."
+            );
         }
 
         return Ok(());
