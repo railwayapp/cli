@@ -12,6 +12,7 @@ use crate::config::Configs;
 use crate::controllers::ssh::keys::{SshKeySource, find_local_ssh_keys, register_ssh_key};
 use crate::gql::queries::{ServiceInstance, service_instance};
 use crate::util::prompt::{prompt_confirm_with_default, prompt_select};
+use crate::util::two_factor::validate_two_factor_if_enabled;
 
 /// SSH relay endpoint (host, non-default port) for the current environment —
 /// must track `Configs::get_backboard()`'s environment, or key registration
@@ -200,6 +201,8 @@ async fn ensure_ssh_key_impl(
                You can also register your key at: https://railway.com/account/ssh-keys"
         );
     }
+
+    validate_two_factor_if_enabled(client, configs, true, None).await?;
 
     register_ssh_key(
         client,
