@@ -542,7 +542,12 @@ async fn pull_config(args: PullArgs) -> Result<()> {
     let railway_file = authoring_file_for_write(&cwd)?;
     let lang = AuthoringLang::from_path(&railway_file).unwrap_or(AuthoringLang::TypeScript);
     let relative_file = format!(".railway/{}", lang.file_name());
-    let readme_file = cwd.join(".railway").join("README.md");
+    // Assets go next to the authoring file, which may be in an ancestor's .railway.
+    let railway_dir = railway_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.join(".railway"));
+    let readme_file = railway_dir.join("README.md");
 
     let mode = if args.json {
         args.variables
@@ -589,7 +594,7 @@ async fn pull_config(args: PullArgs) -> Result<()> {
     )
     .await?;
     let wrote_readme = write_asset_if_missing(&readme_file, &iac_readme(lang))?;
-    write_language_support_files(lang, cwd.join(".railway").as_path())?;
+    write_language_support_files(lang, railway_dir.as_path())?;
 
     println!("{}", "Railway configuration imported".green().bold());
     println!(
