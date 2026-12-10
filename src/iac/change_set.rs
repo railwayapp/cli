@@ -2373,7 +2373,7 @@ fn normalize_variable_for_diff(
         .unwrap_or_else(|| resource.split('.').nth(1).unwrap_or(resource));
     json!({
         "type": "literal",
-        "value": format!("${{{{{}.{}}}}}", name, field_str(value, "output").unwrap_or("")),
+        "value": super::graph::reference_tag(name, field_str(value, "output").unwrap_or("")),
     })
 }
 

@@ -3465,3 +3465,44 @@ fn pre_deploy_timeout_round_trips_through_plan_and_apply() {
         json!(600)
     );
 }
+
+#[test]
+fn reference_tag_quotes_names_like_the_dashboard() {
+    use super::graph::reference_tag;
+    assert_eq!(reference_tag("Redis", "REDIS_URL"), "${{Redis.REDIS_URL}}");
+    assert_eq!(
+        reference_tag("Bree -  Redis", "REDIS_URL"),
+        "${{\"Bree -  Redis\".REDIS_URL}}"
+    );
+    assert_eq!(reference_tag("api.v2", "PORT"), "${{\"api.v2\".PORT}}");
+}
+
+#[test]
+fn typed_reference_to_a_spaced_name_matches_the_stored_quoted_reference() {
+    let current = env_config(json!({
+        "services": {
+            "App Database": {},
+            "Main App": { "variables": {
+                "DATABASE_URL": { "value": "${{\"App Database\".DATABASE_URL}}" }
+            } }
+        }
+    }));
+    let desired = graph_from(vec![
+        service("App Database", json!({})),
+        service(
+            "Main App",
+            json!({ "variables": { "DATABASE_URL": {
+                "type": "reference",
+                "resource": "service.App Database",
+                "output": "DATABASE_URL"
+            } } }),
+        ),
+    ]);
+    let changes = diff(&current, &desired).changes;
+    assert!(
+        !changes
+            .iter()
+            .any(|change| change["kind"] == "variable.set"),
+        "{changes:#?}"
+    );
+}
