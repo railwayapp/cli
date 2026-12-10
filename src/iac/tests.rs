@@ -737,11 +737,49 @@ fn empty_watch_patterns_do_not_drift() {
 }
 
 #[test]
-fn volume_upsize_is_safe_downsize_is_destructive() {
+fn volume_upsize_is_safe_and_a_smaller_size_in_the_file_is_not_planned() {
     let small = graph_from(vec![volume("data", json!({ "sizeMB": 1024 }))]);
     let large = graph_from(vec![volume("data", json!({ "sizeMB": 2048 }))]);
     assert_eq!(diff(&small, &large).changes[0]["severity"], "safe");
-    assert_eq!(diff(&large, &small).changes[0]["severity"], "destructive");
+
+    // The volume grew outside the file (auto-grow, the dashboard). Railway
+    // rejects a shrink, so the plan keeps the live size and warns.
+    let grown = diff(&large, &small);
+    assert!(grown.changes.is_empty(), "{:?}", grown.changes);
+    assert!(grown.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "warning"
+            && diagnostic.path == "resources.volume.data.config.sizeMB"
+            && diagnostic
+                .message
+                .contains("2048MB on Railway and 1024MB in the file")
+    }));
+
+    // Another field still changes, and the change carries the live size.
+    let alerts = graph_from(vec![volume(
+        "data",
+        json!({ "sizeMB": 1024, "alerts": { "usage": { "90": {} } } }),
+    )]);
+    let change = &diff(&large, &alerts).changes[0];
+    assert_eq!(change["severity"], "safe");
+    assert_eq!(change["after"]["sizeMB"], 2048);
+}
+
+#[test]
+fn database_volume_that_grew_outside_the_file_is_not_shrunk() {
+    let mut live = postgres("db", Some("us-west2"));
+    live["volume"] = json!({ "sizeMB": 51000, "region": "us-west2" });
+    let mut declared = postgres("db", Some("us-west2"));
+    declared["volume"] = json!({ "sizeMB": 50000, "region": "us-west2" });
+
+    let plan = diff(&graph_from(vec![live]), &graph_from(vec![declared]));
+    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    assert!(plan.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "warning"
+            && diagnostic.path == "resources.database.db.volume.sizeMB"
+            && diagnostic
+                .message
+                .contains("51000MB on Railway and 50000MB in the file")
+    }));
 }
 
 #[test]
