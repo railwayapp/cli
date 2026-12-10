@@ -97,7 +97,7 @@ fn interactive(json: bool) -> bool {
 
 async fn list(args: ListArgs) -> Result<()> {
     let (configs, linked, _, _) =
-        super::runner::ensure_config_context_with_prompt(interactive(args.json)).await?;
+        super::runner::ensure_config_context_with_prompt(interactive(args.json), None).await?;
     let client = GQLClient::new_authorized(&configs)?;
     let snapshot =
         ownership::fetch_snapshot(&client, &configs.get_backboard(), linked.environment_id()?)
@@ -147,7 +147,7 @@ async fn change(from: String, to: Option<String>, args: ChangeArgs) -> Result<()
         bail!("Review with --dry-run, then use --yes to change ownership non-interactively.");
     }
     let (configs, linked, _, _) =
-        super::runner::ensure_config_context_with_prompt(interactive && !args.yes).await?;
+        super::runner::ensure_config_context_with_prompt(interactive && !args.yes, None).await?;
     let client = GQLClient::new_authorized(&configs)?;
     let endpoint = configs.get_backboard();
     let snapshot = ownership::fetch_snapshot(&client, &endpoint, linked.environment_id()?).await?;
