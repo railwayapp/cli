@@ -576,3 +576,48 @@ async fn check_reports_the_type() {
         "✓ series · UpDownCounter · By · by service\n  canonical: metric railway.memory.usage | sum by service"
     );
 }
+
+#[test]
+fn series_labels_are_cleaned() {
+    let label = |key: &str, value: &str, display: Option<&str>| json!({ "key": key, "value": value, "display": display });
+    let payload = json!({
+        "__typename": "RailqlSeriesResult",
+        "stepSeconds": 3600,
+        "kind": "Counter",
+        "unit": "{requests}",
+        "windowSeconds": null,
+        "liveTail": false,
+        "rangeStart": "2026-12-01T13:00:00.000Z",
+        "rangeEnd": "2026-12-01T14:00:00.000Z",
+        "timestamps": [1796130000],
+        "series": [
+            { "labels": [label("path", "/a-\u{1b}]0;T\u{7}-b", None)], "values": [5] },
+            { "labels": [label("path", "/c-\r\u{1b}[2KX", None)], "values": [4] },
+            { "labels": [label("path", "/d-\u{9b}31m", None)], "values": [3] },
+            { "labels": [label("path", "/e-\nrow", None)], "values": [2] },
+            { "labels": [label("path", "/f", Some("n-\u{1b}[2J\u{7}"))], "values": [1] }
+        ],
+        "warnings": []
+    });
+    let out = query_output(&request("q", Page::Latest, 100), &env(), result(payload));
+    for style in [
+        Style::PLAIN,
+        Style {
+            tty: true,
+            width: Some(80),
+        },
+    ] {
+        let stdout = render::query(&out, style).stdout;
+        // Everything above the rows is the table's own title and header.
+        let lines: Vec<&str> = stdout.lines().collect();
+        let header = lines.iter().position(|l| l.contains("value")).unwrap();
+        let body = &lines[header + 1..];
+        assert_eq!(body.len(), 5, "{stdout:?}");
+        let stray: Vec<char> = body
+            .iter()
+            .flat_map(|l| l.chars())
+            .filter(|c| c.is_control())
+            .collect();
+        assert!(stray.is_empty(), "control characters in rows: {stray:?}");
+    }
+}
