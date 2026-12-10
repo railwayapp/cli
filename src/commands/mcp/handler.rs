@@ -1935,7 +1935,9 @@ impl RailwayMcp {
                 .map(|p| format!("  {}", p.display()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("\n\nSkipped symlinks pointing outside the project (not uploaded):\n{listed}")
+            format!(
+                "\n\nSkipped symlinks pointing outside the project or into .git or node_modules (not uploaded):\n{listed}"
+            )
         };
         let body = tarball.bytes;
 

@@ -68,6 +68,18 @@ pub fn get_start_cmd(path: &Path) -> Result<String> {
     Ok(cmd)
 }
 
+/// Function files are read and written in place, so a link would send the
+/// write to whatever it points at.
+pub fn refuse_linked_file(path: &Path) -> Result<()> {
+    if path.is_symlink() {
+        bail!(
+            "Local path {} is a symlink. Point at the function file itself instead.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn get_function_from_path(path: Option<PathBuf>) -> Result<(String, PathBuf)> {
     let configs = Configs::new()?;
     let terminal = std::io::stdout().is_terminal();
@@ -181,4 +193,29 @@ pub fn extract_function_content(function: &ProjectServiceInstanceNode) -> Result
 
     String::from_utf8(BASE64_STANDARD.decode(encoded)?)
         .map_err(|e| anyhow::anyhow!("Failed to decode function content: {}", e))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::refuse_linked_file;
+
+    #[test]
+    fn linked_function_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "unchanged").unwrap();
+        let link = dir.path().join("fn.ts");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(refuse_linked_file(&link).is_err());
+
+        let dangling = dir.path().join("other.ts");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(refuse_linked_file(&dangling).is_err());
+
+        let plain = dir.path().join("plain.ts");
+        std::fs::write(&plain, "").unwrap();
+        assert!(refuse_linked_file(&plain).is_ok());
+        assert!(refuse_linked_file(&dir.path().join("new.ts")).is_ok());
+    }
 }
