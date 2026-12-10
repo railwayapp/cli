@@ -230,7 +230,8 @@ struct StagedPatch {
 }
 
 pub(super) async fn run(args: &Args, command: &str) -> Result<RunnerResponse> {
-    let (configs, linked_project, token, auth_type) = ensure_config_context().await?;
+    let (configs, linked_project, token, auth_type) =
+        ensure_config_context(args.project.as_deref()).await?;
     let (response, _) =
         invoke_runner(args, &configs, &linked_project, &token, auth_type, command).await?;
     Ok(response)
@@ -241,7 +242,8 @@ pub(super) async fn run_command(args: Args) -> Result<()> {
         return apply_pinned_plan(&args, path).await;
     }
 
-    let (configs, linked_project, token, auth_type) = ensure_config_context().await?;
+    let (configs, linked_project, token, auth_type) =
+        ensure_config_context(args.project.as_deref()).await?;
     let command = if args.stage {
         "stage"
     } else if args.apply {
@@ -410,12 +412,16 @@ fn guard_destructive_apply(args: &Args, destructive: bool) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_config_context() -> Result<(Configs, LinkedProject, String, &'static str)> {
-    ensure_config_context_with_prompt(std::io::stdout().is_terminal()).await
+async fn ensure_config_context(
+    project: Option<&str>,
+) -> Result<(Configs, LinkedProject, String, &'static str)> {
+    ensure_config_context_with_prompt(std::io::stdout().is_terminal(), project).await
 }
 
+/// `project` is `--project`: with it, an unlinked directory is not an error.
 pub(super) async fn ensure_config_context_with_prompt(
     interactive: bool,
+    project: Option<&str>,
 ) -> Result<(Configs, LinkedProject, String, &'static str)> {
     let configs = Configs::new()?;
     let (token, auth_type) = match get_runner_token(&configs) {
@@ -428,8 +434,18 @@ pub(super) async fn ensure_config_context_with_prompt(
         Err(error) => return Err(error),
     };
 
+    let requested = project.map(str::trim).filter(|value| !value.is_empty());
     let linked_project = match configs.get_linked_project().await {
         Ok(linked_project) => linked_project,
+        // target_linked_project resolves it and requires --environment.
+        Err(_error) if requested.is_some() => LinkedProject {
+            project_path: std::env::current_dir()?.display().to_string(),
+            name: None,
+            project: String::new(),
+            environment: None,
+            environment_name: None,
+            service: None,
+        },
         Err(_error) if interactive => {
             println!();
             println!("{}", "Connect Railway configuration".bold());
@@ -583,7 +599,8 @@ async fn apply_pinned_plan(args: &Args, path: &PathBuf) -> Result<()> {
     let plan = crate::iac::saved_plan::read_plan(path)?;
     crate::iac::saved_plan::assert_source_tree(&plan, &cwd)?;
     if let Some(requested) = args.environment.as_deref() {
-        let (configs, linked, _, auth_type) = ensure_config_context().await?;
+        let (configs, linked, _, auth_type) =
+            ensure_config_context(args.project.as_deref()).await?;
         let targeted =
             target_linked_environment(&configs, &linked, Some(requested), auth_type).await?;
         super::environment::ensure_pinned_plan_environment(
@@ -610,7 +627,7 @@ async fn apply_pinned_plan(args: &Args, path: &PathBuf) -> Result<()> {
         println!();
     }
 
-    let (configs, _, _, _) = ensure_config_context().await?;
+    let (configs, _, _, _) = ensure_config_context(args.project.as_deref()).await?;
     let result = crate::iac::saved_plan::apply_saved_plan(&configs, &plan).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
