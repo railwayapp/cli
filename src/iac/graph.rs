@@ -139,6 +139,18 @@ pub fn resource_name(resource: &Value) -> &str {
     field_str(resource, "name").unwrap_or("")
 }
 
+/// `${{name.output}}`, quoting the name like the dashboard (`escapeNamespace`).
+pub fn reference_tag(name: &str, output: &str) -> String {
+    let quote = name
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '.' | '{' | '}' | '[' | ']'));
+    if quote {
+        format!("${{{{\"{name}\".{output}}}}}")
+    } else {
+        format!("${{{{{name}.{output}}}}}")
+    }
+}
+
 pub fn resource_addr(resource: &Value) -> String {
     field_str(resource, "address")
         .map(str::to_string)

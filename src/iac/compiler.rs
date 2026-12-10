@@ -725,7 +725,7 @@ fn variable_to_config(value: &Value, resource_names_by_id: &Map<String, Value>) 
                 .and_then(Value::as_str)
                 .unwrap_or(resource);
             let output = field_str(value, "output").unwrap_or("");
-            json!({ "value": format!("${{{{{name}.{output}}}}}") })
+            json!({ "value": super::graph::reference_tag(name, output) })
         }
         _ => {
             let mut copy = value.clone();
