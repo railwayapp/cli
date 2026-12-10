@@ -170,7 +170,7 @@ fn series(out: &QueryOutput, s: &SeriesOutput, style: Style) -> Rendered {
                     .names
                     .get(k)
                     .or_else(|| entry.labels.get(k))
-                    .cloned()
+                    .map(|v| clean(v).replace('\n', " ⏎ "))
                     .unwrap_or_default()
             })
             .collect();
