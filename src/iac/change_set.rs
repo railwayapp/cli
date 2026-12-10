@@ -300,7 +300,7 @@ pub fn diff_graphs_following(
         if resource_type(previous) == "database" && resource_type(resource) == "database" {
             reject_database_volume_attachments(resource, &mut diagnostics);
             diff_database_deploy(previous, resource, &mut changes);
-            diff_database_volume(previous, resource, &mut changes);
+            diff_database_volume(previous, resource, &mut changes, &mut diagnostics);
         } else if resource_type(previous) == "service" && resource_type(resource) == "service" {
             diff_service_deploy(previous, resource, &mut changes, &mut diagnostics);
         } else {
@@ -1136,6 +1136,8 @@ fn align_backup_schedules(before: Option<&Value>, after: Option<&Value>) -> (Val
     (before, after)
 }
 
+const BACKUP_SCHEDULE_REMOVAL_UNSUPPORTED: &str = "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.";
+
 fn reject_backup_schedule_removal(
     resource: &Value,
     before: Option<&Value>,
@@ -1165,8 +1167,43 @@ fn reject_backup_schedule_removal(
                     "resources.{}.volumeAttachments.{name}.backupSchedules",
                     resource_addr(resource)
                 ),
-                message: "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.".into(),
+                message: BACKUP_SCHEDULE_REMOVAL_UNSUPPORTED.into(),
             });
+        }
+    }
+}
+
+/// Schedules compare as a sorted set, and an empty list equals none. Dropping
+/// a live schedule is the same error it is on a service's volume.
+fn align_database_backup_schedules(
+    resource: &Value,
+    before: &mut Value,
+    after: &mut Value,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if after.get("backupSchedules").is_none() {
+        return;
+    }
+    let live = schedule_kinds(before.get("backupSchedules"));
+    let wanted = schedule_kinds(after.get("backupSchedules"));
+    if live.iter().any(|kind| !wanted.contains(kind)) {
+        diagnostics.push(Diagnostic {
+            severity: "error".into(),
+            path: format!(
+                "resources.{}.volume.backupSchedules",
+                resource_addr(resource)
+            ),
+            message: BACKUP_SCHEDULE_REMOVAL_UNSUPPORTED.into(),
+        });
+    }
+    for (side, kinds) in [(before, live), (after, wanted)] {
+        let Some(fields) = side.as_object_mut() else {
+            continue;
+        };
+        if kinds.is_empty() {
+            fields.remove("backupSchedules");
+        } else {
+            fields.insert("backupSchedules".into(), json!(kinds));
         }
     }
 }
@@ -1736,7 +1773,12 @@ fn reject_database_volume_attachments(resource: &Value, diagnostics: &mut Vec<Di
     });
 }
 
-fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+fn diff_database_volume(
+    previous: &Value,
+    resource: &Value,
+    changes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let Some(desired) = resource.get("volume").and_then(Value::as_object) else {
         return;
     };
@@ -1749,7 +1791,8 @@ fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Va
     } else {
         before = json!({});
     }
-    let after = Value::Object(desired.clone());
+    let mut after = Value::Object(desired.clone());
+    align_database_backup_schedules(resource, &mut before, &mut after, diagnostics);
     let normalized_before = normalize_for_diff("volume", &before);
     let normalized_after = normalize_for_diff("volume", &after);
     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
