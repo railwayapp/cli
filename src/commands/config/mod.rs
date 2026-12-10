@@ -1767,10 +1767,18 @@ fn render_database_variable_overrides(
             {
                 preserve_variables.then(|| format!("{}()", lang.helper("preserve")))?
             } else {
-                value
+                let literal = value
                     .get("value")
                     .and_then(|value| value.as_str())
-                    .map(|literal| ts_string(literal))?
+                    .map(|literal| ts_string(literal))?;
+                // `variables` on a TypeScript node holds graph values, so a
+                // literal is spelled out. `env` there is the read-only
+                // reference accessor (`db.env.DATABASE_URL`).
+                if lang == AuthoringLang::TypeScript {
+                    format!("{{ type: \"literal\", value: {literal} }}")
+                } else {
+                    literal
+                }
             };
             Some((key, rendered))
         })
@@ -1785,7 +1793,7 @@ fn render_database_variable_overrides(
                 .map(|(key, value)| format!("    {key}: {value},"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            out.push_str(&format!("  {var_name}.env = {{\n{inner}\n  }};\n"));
+            out.push_str(&format!("  {var_name}.variables = {{\n{inner}\n  }};\n"));
         }
         AuthoringLang::Python => {
             let inner = pairs
@@ -3414,6 +3422,37 @@ mod tests {
         assert_eq!(
             VariablesMode::Unmanaged.to_string(),
             "unmanaged — IaC never reads or writes variables (use with secret managers like Doppler)"
+        );
+    }
+
+    #[test]
+    fn pull_renderer_assigns_database_pitr_variables_to_variables() {
+        let mut resource = database_resource("MySQL", "mysql", None);
+        resource.variables = Some(
+            json!({
+                "BINLOG_ARCHIVE_SECRET": { "type": "preserve" },
+                "BINLOG_ARCHIVE_PATH": { "type": "literal", "value": "binlogs/main" }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let graph = runner::DesiredGraph {
+            project: Some(runner::DesiredProject {
+                name: "demo".into(),
+            }),
+            resources: vec![resource],
+        };
+
+        let ts = render_graph_as_railway(&graph, true, AuthoringLang::TypeScript, true);
+        // `env` on a database node is the read-only reference accessor:
+        // assigning to it throws when the file is evaluated.
+        assert!(!ts.contains(".env = "), "{ts}");
+        assert!(ts.contains(".variables = {"), "{ts}");
+        assert!(ts.contains("BINLOG_ARCHIVE_SECRET: preserve(),"), "{ts}");
+        assert!(
+            ts.contains("BINLOG_ARCHIVE_PATH: { type: \"literal\", value: \"binlogs/main\" },"),
+            "{ts}"
         );
     }
 
