@@ -886,8 +886,8 @@ fn diff_variables(
                 "{}.{} ({} → {})",
                 resource_name(resource),
                 key,
-                format_variable_diff_value(current, resources_by_address, reveal_values),
-                format_variable_diff_value(Some(value), resources_by_address, reveal_values)
+                format_variable_diff_value(current, resources_by_address, reveal_values, false),
+                format_variable_diff_value(Some(value), resources_by_address, reveal_values, true)
             )],
             "severity": "safe",
             "deployEffect": "deploy",
@@ -2326,10 +2326,14 @@ fn format_variable_diff_value(
     value: Option<&Value>,
     resources_by_address: &Map<String, Value>,
     reveal_values: bool,
+    is_desired: bool,
 ) -> String {
     let Some(value) = value else {
         return "unset".to_string();
     };
+    if is_unknown_current_variable(Some(value)) && !is_desired {
+        return REDACTED_VARIABLE_VALUE.into();
+    }
     match field_str(value, "type") {
         Some("preserve") => "preserve()".into(),
         Some("reference") => {
@@ -2341,6 +2345,13 @@ fn format_variable_diff_value(
             format!("{name}.{}", field_str(value, "output").unwrap_or(""))
         }
         Some("sharedReference") => format!("shared.{}", field_str(value, "name").unwrap_or("")),
+        // References carry no secret, so show them even when values are hidden.
+        Some("literal")
+            if value.get("generator").is_none_or(Value::is_null)
+                && field_str(value, "value").is_some_and(super::graph::is_reference_only) =>
+        {
+            format_diff_value(value.get("value").unwrap_or(&Value::Null))
+        }
         _ if !reveal_values => REDACTED_VARIABLE_VALUE.into(),
         Some("literal") => format_diff_value(value.get("value").unwrap_or(&Value::Null)),
         _ => format_diff_value(&normalize_variable_for_diff(

@@ -176,9 +176,18 @@ fn resolve_variables_mode(flag: Option<VariablesMode>, interactive: bool) -> Res
     )
 }
 
-fn reject_unmanaged_include(mode: VariablesMode, include_variables: bool) -> Result<()> {
-    if include_variables && !mode.managed() {
-        bail!("--include-variables cannot be used with --variables=unmanaged.");
+fn reject_unmanaged_include(mode: VariablesMode, values: PulledValues) -> Result<()> {
+    if mode.managed() {
+        return Ok(());
+    }
+    match values {
+        PulledValues::All => {
+            bail!("--include-variables cannot be used with --variables=unmanaged.")
+        }
+        PulledValues::References => {
+            bail!("--include-references cannot be used with --variables=unmanaged.")
+        }
+        PulledValues::Masked => {}
     }
     Ok(())
 }
@@ -238,6 +247,10 @@ struct PullArgs {
     /// Decrypt and inline non-sealed variable values into the authoring file.
     #[clap(long)]
     include_variables: bool,
+
+    /// Inline variables whose value is only Railway references (`${{...}}`); every other value stays preserve().
+    #[clap(long, conflicts_with = "include_variables")]
+    include_references: bool,
 
     /// Ask an agent to turn imported state into idiomatic authoring code.
     #[clap(long)]
@@ -430,7 +443,7 @@ async fn init_config(args: InitArgs) -> Result<()> {
                 args.force,
                 None,
                 true,
-                false,
+                PulledValues::Masked,
                 None,
                 None,
                 false,
@@ -557,8 +570,9 @@ async fn pull_config(args: PullArgs) -> Result<()> {
             session_is_interactive(),
         )?)
     };
+    let values = PulledValues::from_flags(args.include_variables, args.include_references);
     if let Some(mode) = mode {
-        reject_unmanaged_include(mode, args.include_variables)?;
+        reject_unmanaged_include(mode, values)?;
     }
     if args.include_variables {
         eprintln!(
@@ -568,13 +582,9 @@ async fn pull_config(args: PullArgs) -> Result<()> {
     }
 
     if args.json {
-        let graph = load_current_graph(
-            args.runner,
-            args.include_variables,
-            args.environment,
-            args.project,
-        )
-        .await?;
+        let graph = load_pulled_import(args.runner, values, args.environment, args.project)
+            .await?
+            .graph;
         println!("{}", serde_json::to_string_pretty(&graph)?);
         return Ok(());
     }
@@ -586,7 +596,7 @@ async fn pull_config(args: PullArgs) -> Result<()> {
         args.force,
         args.runner,
         !args.omit_preserved_variables,
-        args.include_variables,
+        values,
         args.environment,
         args.project,
         args.pin,
@@ -652,13 +662,13 @@ async fn write_pulled_config(
     force: bool,
     runner: Option<String>,
     preserve_variables: bool,
-    include_variables: bool,
+    values: PulledValues,
     environment: Option<String>,
     project: Option<String>,
     pin: bool,
     variables_managed: bool,
 ) -> Result<WrittenFunctionSources> {
-    let imported = load_current_import(runner, include_variables, environment, project).await?;
+    let imported = load_pulled_import(runner, values, environment, project).await?;
     let lang = AuthoringLang::from_path(path).unwrap_or(AuthoringLang::TypeScript);
     let project_id = if pin {
         Some(
@@ -726,6 +736,78 @@ fn stale_function_sources(functions_dir: &Path, written: &[PathBuf]) -> Vec<Path
         .collect();
     stale.sort();
     stale
+}
+
+/// Which variable values `config pull` writes; anything not written is preserve().
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PulledValues {
+    Masked,
+    References,
+    All,
+}
+
+impl PulledValues {
+    fn from_flags(include_variables: bool, include_references: bool) -> Self {
+        match (include_variables, include_references) {
+            (true, _) => Self::All,
+            (false, true) => Self::References,
+            (false, false) => Self::Masked,
+        }
+    }
+}
+
+async fn load_pulled_import(
+    runner: Option<String>,
+    values: PulledValues,
+    environment: Option<String>,
+    project: Option<String>,
+) -> Result<CurrentImport> {
+    let decrypt = values != PulledValues::Masked;
+    let mut imported = load_current_import(runner, decrypt, environment, project).await?;
+    if values == PulledValues::References {
+        keep_only_reference_variables(&mut imported.graph);
+    }
+    Ok(imported)
+}
+
+/// Downgrades every variable whose value is not made only of references to preserve().
+fn keep_only_reference_variables(graph: &mut runner::DesiredGraph) {
+    for variables in graph
+        .resources
+        .iter_mut()
+        .filter_map(|resource| resource.variables.as_mut())
+    {
+        for value in variables.values_mut() {
+            if is_reference_variable(value) {
+                continue;
+            }
+            let generator = value
+                .get("generator")
+                .filter(|generator| !generator.is_null())
+                .cloned();
+            *value = serde_json::json!({ "type": "preserve" });
+            if let Some(generator) = generator {
+                value["generator"] = generator;
+            }
+        }
+    }
+}
+
+fn is_reference_variable(value: &serde_json::Value) -> bool {
+    let generated = value
+        .get("generator")
+        .is_some_and(|generator| !generator.is_null());
+    match value.get("type").and_then(|kind| kind.as_str()) {
+        Some("reference" | "sharedReference") => !generated,
+        Some("literal") => {
+            !generated
+                && value
+                    .get("value")
+                    .and_then(|text| text.as_str())
+                    .is_some_and(crate::iac::is_reference_only)
+        }
+        _ => false,
+    }
 }
 
 struct CurrentImport {
@@ -3399,15 +3481,122 @@ mod tests {
 
     #[test]
     fn include_variables_conflicts_with_unmanaged() {
-        let error = reject_unmanaged_include(VariablesMode::Unmanaged, true)
+        let error = reject_unmanaged_include(VariablesMode::Unmanaged, PulledValues::All)
             .unwrap_err()
             .to_string();
         assert_eq!(
             error,
             "--include-variables cannot be used with --variables=unmanaged."
         );
-        assert!(reject_unmanaged_include(VariablesMode::Managed, true).is_ok());
-        assert!(reject_unmanaged_include(VariablesMode::Unmanaged, false).is_ok());
+        let error = reject_unmanaged_include(VariablesMode::Unmanaged, PulledValues::References)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "--include-references cannot be used with --variables=unmanaged."
+        );
+        assert!(reject_unmanaged_include(VariablesMode::Managed, PulledValues::All).is_ok());
+        assert!(reject_unmanaged_include(VariablesMode::Managed, PulledValues::References).is_ok());
+        assert!(reject_unmanaged_include(VariablesMode::Unmanaged, PulledValues::Masked).is_ok());
+    }
+
+    #[test]
+    fn include_references_conflicts_with_include_variables() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[clap(flatten)]
+            pull: PullArgs,
+        }
+        assert!(Cli::try_parse_from(["pull", "--include-references"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["pull", "--include-references", "--include-variables"]).is_err()
+        );
+    }
+
+    #[test]
+    fn reference_only_values_are_recognised() {
+        for text in [
+            "${{Postgres.DATABASE_URL}}",
+            "${{shared.API_URL}}",
+            "${{\"api.v2\".PORT}}",
+            " ${{RAILWAY_PRIVATE_DOMAIN}} ",
+            "${{RAILWAY_PRIVATE_DOMAIN}}:${{PORT}}",
+            "postgresql://${{PGUSER}}:${{POSTGRES_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:${{PGPORT}}/${{PGDATABASE}}",
+            "redis://${{Redis.REDISHOST}}",
+        ] {
+            assert!(crate::iac::is_reference_only(text), "{text}");
+        }
+        for text in [
+            "",
+            "production",
+            "postgres://${{X}}:secret@${{Y}}",
+            "${{Postgres.PGHOST}}:5432",
+            "https://${{web.RAILWAY_PUBLIC_DOMAIN}}/v1",
+            "Bearer ${{shared.TOKEN}}",
+            "${{}}",
+            "${{unterminated",
+            "${{X}}$",
+            "secret ://${{X}}",
+        ] {
+            assert!(!crate::iac::is_reference_only(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn include_references_keeps_references_and_preserves_everything_else() {
+        let mut resource = service_resource(json!({ "image": "nginx" }), json!({}));
+        resource.variables = Some(
+            json!({
+                "DATABASE_URL": { "type": "literal", "value": "${{Postgres.DATABASE_URL}}" },
+                "MIXED": { "type": "literal", "value": "postgres://${{Postgres.PGUSER}}:hunter2@${{Postgres.PGHOST}}" },
+                "NODE_ENV": { "type": "literal", "value": "production" },
+                "SESSION_KEY": { "type": "literal", "value": "abc", "generator": "${{secret(32)}}" },
+                "GENERATED_REF": { "type": "literal", "value": "${{X.Y}}", "generator": "${{secret(32)}}" },
+                "SEALED": { "type": "preserve" }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let mut graph = runner::DesiredGraph {
+            project: Some(runner::DesiredProject {
+                name: "demo".into(),
+            }),
+            resources: vec![resource],
+        };
+        keep_only_reference_variables(&mut graph);
+        let variables = graph.resources[0].variables.as_ref().unwrap();
+        assert_eq!(
+            variables["DATABASE_URL"],
+            json!({ "type": "literal", "value": "${{Postgres.DATABASE_URL}}" })
+        );
+        for key in ["MIXED", "NODE_ENV", "SEALED"] {
+            assert_eq!(variables[key], json!({ "type": "preserve" }), "{key}");
+        }
+        for key in ["SESSION_KEY", "GENERATED_REF"] {
+            assert_eq!(
+                variables[key],
+                json!({ "type": "preserve", "generator": "${{secret(32)}}" }),
+                "{key}"
+            );
+        }
+
+        let rendered = render_graph_as_railway(&graph, true, AuthoringLang::TypeScript, true);
+        assert!(
+            rendered.contains("DATABASE_URL: \"${{Postgres.DATABASE_URL}}\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("MIXED: preserve()"), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("production"), "{rendered}");
+
+        let mut again = graph.clone();
+        keep_only_reference_variables(&mut again);
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&graph).unwrap()
+        );
     }
 
     #[test]

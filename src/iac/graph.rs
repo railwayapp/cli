@@ -179,3 +179,40 @@ pub fn validate_graph(graph: &RailwayGraph) -> Vec<String> {
     }
     errors
 }
+
+/// True when `text` is `${{...}}` references joined only by punctuation or whitespace,
+/// optionally after a URL scheme such as `postgres://`.
+pub fn is_reference_only(text: &str) -> bool {
+    let mut rest = strip_url_scheme(text);
+    let mut references = 0;
+    while let Some(start) = rest.find("${{") {
+        if !is_glue(&rest[..start]) {
+            return false;
+        }
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("}}") else {
+            return false;
+        };
+        let inner = &after[..end];
+        if inner.trim().is_empty() || inner.contains(['{', '}', '$']) {
+            return false;
+        }
+        references += 1;
+        rest = &after[end + 2..];
+    }
+    references > 0 && is_glue(rest)
+}
+
+fn strip_url_scheme(text: &str) -> &str {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return text;
+    };
+    let mut chars = scheme.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+    if valid { rest } else { text }
+}
+
+fn is_glue(text: &str) -> bool {
+    !text.chars().any(|c| c.is_alphanumeric() || c == '$')
+}
