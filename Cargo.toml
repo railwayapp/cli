@@ -1,6 +1,6 @@
 [package]
 name = "railwayapp"
-version = "5.80.3"
+version = "5.80.4"
 edition = "2024"
 license = "MIT"
 authors = ["Railway <contact@railway.com>"]
