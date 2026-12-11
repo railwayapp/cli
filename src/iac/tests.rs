@@ -1223,6 +1223,86 @@ fn round_tripped_config_plans_no_changes() {
 }
 
 #[test]
+fn pulled_reference_variable_plans_no_changes() {
+    let current = env_config(json!({
+        "services": { "web": {
+            "source": { "image": "ghcr.io/acme/web:1" },
+            "variables": {
+                "DATABASE_URL": { "value": "${{Postgres.DATABASE_URL}}" },
+                "API_URL": { "value": "https://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}" }
+            }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "web",
+        json!({
+            "source": image("ghcr.io/acme/web:1"),
+            "variables": {
+                "DATABASE_URL": { "type": "literal", "value": "${{Postgres.DATABASE_URL}}" },
+                "API_URL": { "type": "literal", "value": "https://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}" }
+            }
+        }),
+    )]);
+    let change_set = diff(&current, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn variable_details_hide_unread_values_and_show_references() {
+    let masked = env_config(json!({
+        "services": { "worker": {
+            "source": { "image": "ghcr.io/acme/worker:1" },
+            "variables": { "LOG_LEVEL": { "value": null }, "DATABASE_URL": { "value": null } }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "worker",
+        json!({
+            "source": image("ghcr.io/acme/worker:1"),
+            "variables": {
+                "LOG_LEVEL": { "type": "literal", "value": "debug" },
+                "DATABASE_URL": { "type": "literal", "value": "${{Postgres.DATABASE_URL}}" }
+            }
+        }),
+    )]);
+    let details = |change_set: &super::change_set::ChangeSet, key: &str| {
+        change_set
+            .changes
+            .iter()
+            .find(|change| change["variable"] == key)
+            .unwrap()["details"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let change_set = diff(&masked, &desired);
+    assert_eq!(
+        details(&change_set, "LOG_LEVEL"),
+        "worker.LOG_LEVEL («hidden» → «hidden»)"
+    );
+    assert_eq!(
+        details(&change_set, "DATABASE_URL"),
+        "worker.DATABASE_URL («hidden» → \"${{Postgres.DATABASE_URL}}\")"
+    );
+
+    let decrypted = env_config(json!({
+        "services": { "worker": {
+            "source": { "image": "ghcr.io/acme/worker:1" },
+            "variables": {
+                "LOG_LEVEL": { "value": "debug" },
+                "DATABASE_URL": { "value": "${{Postgres2.DATABASE_URL}}" }
+            }
+        } }
+    }));
+    let change_set = diff(&decrypted, &desired);
+    assert_eq!(change_set.changes.len(), 1, "{:?}", change_set.changes);
+    assert_eq!(
+        details(&change_set, "DATABASE_URL"),
+        "worker.DATABASE_URL (\"${{Postgres2.DATABASE_URL}}\" → \"${{Postgres.DATABASE_URL}}\")"
+    );
+}
+
+#[test]
 fn tracing_round_trips_and_false_switches_are_not_drift() {
     let desired = graph_from(vec![service(
         "web",
