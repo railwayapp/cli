@@ -1607,8 +1607,166 @@ fn warns_instead_of_deleting_mounted_volume() {
         result
             .diagnostics
             .iter()
-            .any(|d| d.message.contains("never deleted"))
+            .any(|d| d.path == "resources.volume.data" && d.message.contains("mounted by"))
     );
+}
+
+/// A pulled project: two databases, a service, and each database's volume.
+fn database_volume_project() -> super::graph::RailwayGraph {
+    environment_config_to_graph(
+        &json!({
+            "services": {
+                "pg-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": { "requiredMountPath": "/var/lib/postgresql/data" },
+                    "volumeMounts": { "vol-pg": { "mountPath": "/var/lib/postgresql/data" } }
+                },
+                "redis-id": {
+                    "source": { "image": "railwayapp/redis:8.2" },
+                    "deploy": { "requiredMountPath": "/bitnami" },
+                    "volumeMounts": { "vol-redis": { "mountPath": "/bitnami" } }
+                },
+                "web-id": { "source": { "image": "ghcr.io/acme/api:1.2.3" } }
+            },
+            "volumes": {
+                "vol-pg": { "sizeMB": 50000, "region": "us-west2" },
+                "vol-redis": { "sizeMB": 50000, "region": "us-west2" }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[
+                ("pg-id", "Postgres"),
+                ("redis-id", "Redis"),
+                ("web-id", "web"),
+            ]),
+            volume_names_by_id: super::compiler::map_from_str(&[
+                ("vol-pg", "postgres-volume"),
+                ("vol-redis", "redis-volume"),
+            ]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[
+                ("pg-id", "tpl-postgres"),
+                ("redis-id", "tpl-redis"),
+            ]),
+            ..Default::default()
+        },
+    )
+}
+
+fn deletes(result: &super::change_set::ChangeSet) -> Vec<String> {
+    result
+        .changes
+        .iter()
+        .filter(|change| change["kind"] == "resource.delete")
+        .map(|change| change["address"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn removing_a_database_and_its_volume_deletes_both_once() {
+    let current = database_volume_project();
+    let web = service("web", json!({ "source": image("ghcr.io/acme/api:1.2.3") }));
+    let desired = graph_from(vec![
+        postgres("Postgres", None),
+        web.clone(),
+        volume(
+            "postgres-volume",
+            json!({ "sizeMB": 50000, "region": "us-west2" }),
+        ),
+    ]);
+    let result = diff(&current, &desired);
+    assert_eq!(
+        deletes(&result),
+        vec!["database.Redis", "volume.redis-volume"],
+        "{:?}",
+        result.changes
+    );
+    let volume_delete = result
+        .changes
+        .iter()
+        .find(|change| change["address"] == "volume.redis-volume")
+        .unwrap();
+    assert_eq!(volume_delete["severity"], "destructive");
+    assert_eq!(volume_delete["previous"]["type"], "volume");
+    assert!(render_change_set(&result).contains("- Delete volume redis-volume"));
+
+    // Same result when the file never declared the volumes separately.
+    let result = diff(&current, &graph_from(vec![postgres("Postgres", None), web]));
+    assert_eq!(
+        deletes(&result),
+        vec!["database.Redis", "volume.redis-volume"]
+    );
+}
+
+#[test]
+fn declared_database_owns_its_undeclared_volume() {
+    let current = database_volume_project();
+    let desired = graph_from(vec![
+        postgres("Postgres", None),
+        redis("Redis"),
+        service("web", json!({ "source": image("ghcr.io/acme/api:1.2.3") })),
+    ]);
+    let result = diff(&current, &desired);
+    assert!(deletes(&result).is_empty(), "{:?}", result.changes);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}
+
+#[test]
+fn volume_declared_without_its_database_is_kept() {
+    let current = database_volume_project();
+    let desired = graph_from(vec![
+        postgres("Postgres", None),
+        service("web", json!({ "source": image("ghcr.io/acme/api:1.2.3") })),
+        volume(
+            "redis-volume",
+            json!({ "sizeMB": 50000, "region": "us-west2" }),
+        ),
+    ]);
+    assert_eq!(deletes(&diff(&current, &desired)), vec!["database.Redis"]);
+}
+
+#[test]
+fn detached_undeclared_volume_is_deleted() {
+    let current = environment_config_to_graph(
+        &json!({
+            "services": { "web": { "source": { "image": "ghcr.io/acme/api:1.2.3" } } },
+            "volumes": { "vol-1": { "sizeMB": 50000, "region": "us-west2" } }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            volume_names_by_id: super::compiler::map_from_str(&[("vol-1", "orphan")]),
+            ..Default::default()
+        },
+    );
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "source": image("ghcr.io/acme/api:1.2.3") }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(deletes(&result), vec!["volume.orphan"]);
+    assert_ne!(render_change_set(&result), "No changes.");
+    assert!(render_change_set(&result).contains("- Delete volume orphan"));
+}
+
+#[test]
+fn pull_renders_a_database_volume_only_on_the_database() {
+    let graph = super::compiler::without_database_volumes(database_volume_project());
+    let addresses: Vec<String> = graph
+        .resources
+        .iter()
+        .map(super::graph::resource_addr)
+        .collect();
+    assert!(
+        !addresses
+            .iter()
+            .any(|address| address.starts_with("volume."))
+    );
+    let redis = graph
+        .resources
+        .iter()
+        .find(|resource| resource["address"] == "database.Redis")
+        .unwrap();
+    assert_eq!(redis["volume"]["sizeMB"], 50000);
 }
 
 #[test]

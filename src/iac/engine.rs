@@ -15,7 +15,9 @@ use super::change_set::{
     needs_default_branch_lookup, preserve_resolved_create_branches, render_change_set,
     variable_policy_report,
 };
-use super::compiler::{EnvironmentConfigToGraphOptions, environment_config_to_graph};
+use super::compiler::{
+    EnvironmentConfigToGraphOptions, environment_config_to_graph, without_database_volumes,
+};
 use super::eval::{EvalContext, PrContext, evaluate_file_with_context};
 use super::graph::{VariablePolicyReport, validate_graph};
 use super::partial::needs_partial_claim_apply;
@@ -447,7 +449,8 @@ async fn import_current_environment(
         )
         .await?;
     }
-    let current_graph = environment_config_to_graph(&current.config, &options);
+    let current_graph =
+        without_database_volumes(environment_config_to_graph(&current.config, &options));
     Ok(serde_json::to_value(RunnerWire {
         ok: true,
         command: "current".to_string(),
