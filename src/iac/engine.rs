@@ -11,12 +11,13 @@ use crate::{
 };
 
 use super::change_set::{
-    BranchFollow, ChangeSetTelemetry, DiffOptions, diff_graphs_following,
+    BranchFollow, ChangeSetTelemetry, DiffOptions, add_staged_overrides, diff_graphs_following,
     needs_default_branch_lookup, preserve_resolved_create_branches, render_change_set,
-    variable_policy_report,
+    staged_overrides, variable_policy_report,
 };
 use super::compiler::{
-    EnvironmentConfigToGraphOptions, environment_config_to_graph, without_database_volumes,
+    EnvironmentConfigToGraphOptions, environment_config_to_graph, overlay_staged, staged_entries,
+    without_database_volumes,
 };
 use super::eval::{EvalContext, PrContext, evaluate_file_with_context};
 use super::graph::{VariablePolicyReport, validate_graph};
@@ -337,6 +338,30 @@ pub async fn run(
         },
         Some(&follow),
     );
+    // Apply can merge into an existing staged patch, so diff against live + staged too.
+    let staged_changes = match fetch_staged_patch(&client, &endpoint, &current.id).await {
+        Some(patch) => {
+            let staged_graph =
+                environment_config_to_graph(&overlay_staged(&current.config, &patch), &options);
+            let staged_diff = diff_graphs_following(
+                DiffOptions {
+                    current: &staged_graph,
+                    desired: &evaluated.graph,
+                    reveal_values: args.show_values,
+                    partial: evaluated.partial.as_deref(),
+                    owners: owners.as_ref(),
+                },
+                Some(&follow),
+            );
+            staged_overrides(
+                &staged_diff,
+                &staged_entries(&patch, &options.service_names_by_id),
+                &current_graph,
+            )
+        }
+        None => Vec::new(),
+    };
+    add_staged_overrides(&mut change_set.changes, &staged_changes);
     change_set.telemetry = Some(ChangeSetTelemetry {
         language: authoring_language(&evaluated.file).to_string(),
     });
@@ -367,6 +392,8 @@ pub async fn run(
         {
             let mut changes = changes.clone();
             preserve_resolved_create_branches(&change_set.changes, &mut changes);
+            // Preview drops sets equal to the live value; a staged override still has to land.
+            add_staged_overrides(&mut changes, &staged_changes);
             change_set.changes = changes;
         }
         preview = Some(previewed);
@@ -755,6 +782,34 @@ fn parse_owners(value: Option<&Value>) -> Option<super::partial::IacPartials> {
         }
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+/// The environment's staged patch with decrypted values, or None when nothing is staged or it can't be read.
+async fn fetch_staged_patch(
+    client: &reqwest::Client,
+    endpoint: &str,
+    environment_id: &str,
+) -> Option<Value> {
+    #[derive(Deserialize)]
+    struct StagedQuery {
+        #[serde(rename = "environmentStagedChanges")]
+        staged: Option<StagedPatch>,
+    }
+    #[derive(Deserialize)]
+    struct StagedPatch {
+        patch: Option<Value>,
+    }
+    let data = post_graphql_raw::<StagedQuery, _>(
+        client,
+        endpoint,
+        "query IacStagedPatch($environmentId: String!) { environmentStagedChanges(environmentId: $environmentId) { patch(decryptVariables: true) } }",
+        json!({ "environmentId": environment_id }),
+    )
+    .await
+    .ok()?;
+    data.staged?
+        .patch
+        .filter(|patch| patch.as_object().is_some_and(|object| !object.is_empty()))
 }
 
 async fn preview_change_set(

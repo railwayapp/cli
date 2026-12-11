@@ -450,6 +450,78 @@ fn change_set_result(
     }
 }
 
+fn change_target(change: &Value) -> Option<String> {
+    let address = field_str(change, "address")?;
+    match field_str(change, "variable") {
+        Some(variable) => Some(format!("{address}.variables.{variable}")),
+        None => field_str(change, "field").map(|field| format!("{address}.{field}")),
+    }
+}
+
+/// Changes from a diff against live + staged state that land on entries the
+/// staged patch holds, so apply replaces stale staged values with the file's.
+pub fn staged_overrides(
+    staged_diff: &ChangeSet,
+    touched: &std::collections::HashMap<String, HashSet<String>>,
+    current: &RailwayGraph,
+) -> Vec<Value> {
+    staged_diff
+        .changes
+        .iter()
+        .filter_map(|change| {
+            let kind = field_str(change, "kind")?;
+            if !matches!(kind, "variable.set" | "variable.delete" | "resource.update") {
+                return None;
+            }
+            let (_, name) = field_str(change, "address")?.split_once('.')?;
+            let live = current.resources.iter().find(|resource| {
+                matches!(resource_type(resource), "service" | "database")
+                    && resource_name(resource) == name
+            })?;
+            let variable = field_str(change, "variable");
+            let entry = match variable {
+                Some(variable) => format!("variables.{variable}"),
+                None => field_str(change, "field")?.to_string(),
+            };
+            if !touched.get(name)?.contains(&entry) {
+                return None;
+            }
+            let mut change = change.clone();
+            let staged_only = variable.is_some_and(|variable| {
+                live.get("variables")
+                    .and_then(|variables| variables.get(variable))
+                    .is_none()
+            });
+            if kind == "variable.delete" && staged_only {
+                change["severity"] = json!("safe");
+                change["summary"] = json!(format!(
+                    "Drop staged variable {name}.{}",
+                    variable.unwrap_or_default()
+                ));
+            } else {
+                let summary = field_str(&change, "summary")
+                    .unwrap_or("Change")
+                    .to_string();
+                change["summary"] = json!(format!("{summary} (replaces staged change)"));
+            }
+            Some(change)
+        })
+        .collect()
+}
+
+/// Add staged overrides the plain diff (or the server preview) left out.
+pub fn add_staged_overrides(changes: &mut Vec<Value>, overrides: &[Value]) {
+    for change in overrides {
+        let target = change_target(change);
+        if !changes
+            .iter()
+            .any(|existing| change_target(existing) == target)
+        {
+            changes.push(change.clone());
+        }
+    }
+}
+
 pub fn render_change_set(change_set: &ChangeSet) -> String {
     if change_set.changes.is_empty() {
         return "No changes.".to_string();

@@ -3744,3 +3744,147 @@ fn typed_reference_to_a_spaced_name_matches_the_stored_quoted_reference() {
         "{changes:#?}"
     );
 }
+
+/// Plan the way the engine does: diff against live, then add overrides for staged entries.
+fn plan_with_staged(
+    live: &Value,
+    staged: &Value,
+    desired: &super::graph::RailwayGraph,
+) -> super::change_set::ChangeSet {
+    let options = EnvironmentConfigToGraphOptions {
+        project_name: Some("app".into()),
+        service_names_by_id: super::compiler::map_from_str(&[("worker-id", "worker")]),
+        ..Default::default()
+    };
+    let current = environment_config_to_graph(live, &options);
+    let staged_graph =
+        environment_config_to_graph(&super::compiler::overlay_staged(live, staged), &options);
+    let mut result = diff(&current, desired);
+    let overrides = super::change_set::staged_overrides(
+        &diff(&staged_graph, desired),
+        &super::compiler::staged_entries(staged, &options.service_names_by_id),
+        &current,
+    );
+    super::change_set::add_staged_overrides(&mut result.changes, &overrides);
+    result
+}
+
+fn live_worker() -> Value {
+    json!({
+        "services": {
+            "worker-id": {
+                "source": { "image": "ghcr.io/acme/worker:1" },
+                "deploy": { "numReplicas": 1 },
+                "variables": { "LOG_LEVEL": { "value": "info" } }
+            }
+        }
+    })
+}
+
+fn worker(variables: Value, deploy: Value) -> Value {
+    service(
+        "worker",
+        json!({
+            "source": image("ghcr.io/acme/worker:1"),
+            "deploy": deploy,
+            "variables": variables,
+        }),
+    )
+}
+
+fn info() -> Value {
+    json!({ "LOG_LEVEL": { "type": "literal", "value": "info" } })
+}
+
+#[test]
+fn plan_replaces_a_stale_staged_variable_the_file_reverted() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "LOG_LEVEL": { "value": "debug" } } } }
+    });
+    let desired = graph_from(vec![worker(
+        info(),
+        json!({ "numReplicas": 2, "restartPolicyMaxRetries": 5 }),
+    )]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    let log_level = result
+        .changes
+        .iter()
+        .find(|change| change["variable"] == "LOG_LEVEL")
+        .expect("staged LOG_LEVEL must be planned");
+    assert_eq!(log_level["kind"], "variable.set");
+    assert_eq!(log_level["after"]["value"], "info");
+    assert_eq!(log_level["before"]["value"], "debug");
+    let rendered = render_change_set(&result);
+    assert!(
+        rendered.contains("~ Update variable worker.LOG_LEVEL (replaces staged change)"),
+        "{rendered}"
+    );
+    assert!(
+        result
+            .changes
+            .iter()
+            .any(|change| change["field"] == "deploy"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn staged_change_matching_the_file_needs_no_override() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "LOG_LEVEL": { "value": "debug" } } } }
+    });
+    let desired = graph_from(vec![worker(
+        json!({ "LOG_LEVEL": { "type": "literal", "value": "debug" } }),
+        json!({ "numReplicas": 1 }),
+    )]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    assert!(
+        !render_change_set(&result).contains("staged"),
+        "{:?}",
+        result.changes
+    );
+}
+
+#[test]
+fn staged_entries_the_file_does_not_own_are_left_alone() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "LOG_LEVEL": { "value": "debug" } } } }
+    });
+    let desired = graph_from(vec![worker(
+        json!({ "LOG_LEVEL": { "type": "preserve" } }),
+        json!({ "numReplicas": 1 }),
+    )]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    assert!(result.changes.is_empty(), "{:?}", result.changes);
+}
+
+#[test]
+fn staged_variable_missing_from_the_file_is_dropped_safely() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "DEBUG_SQL": { "value": "1" } } } }
+    });
+    let desired = graph_from(vec![worker(info(), json!({ "numReplicas": 1 }))]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    let dropped = result
+        .changes
+        .iter()
+        .find(|change| change["variable"] == "DEBUG_SQL")
+        .expect("staged-only variable must be planned");
+    assert_eq!(dropped["kind"], "variable.delete");
+    assert_eq!(dropped["severity"], "safe");
+    assert_eq!(dropped["summary"], "Drop staged variable worker.DEBUG_SQL");
+}
+
+#[test]
+fn staged_overlay_removes_null_entries() {
+    let merged = super::compiler::overlay_staged(
+        &live_worker(),
+        &json!({ "services": { "worker-id": { "variables": { "LOG_LEVEL": null } } } }),
+    );
+    assert!(
+        merged["services"]["worker-id"]["variables"]
+            .get("LOG_LEVEL")
+            .is_none()
+    );
+    assert_eq!(merged["services"]["worker-id"]["deploy"]["numReplicas"], 1);
+}
