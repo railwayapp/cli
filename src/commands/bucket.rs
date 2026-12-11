@@ -217,7 +217,11 @@ struct BucketInfo {
     region: String,
     size_bytes: i64,
     object_count: i64,
+    /// None when the API cannot tell.
+    access_suspended: Option<bool>,
 }
+
+const ACCESS_SUSPENDED_EXPLANATION: &str = "Every request to this bucket is refused. That happens when a subscription is cancelled or unpaid, a hard usage limit is reached, or trial or plan credit runs out. Access returns when the workspace is active again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BucketPatchMode {
@@ -444,35 +448,54 @@ async fn info(context: &CommandContext, bucket: Option<String>, args: InfoArgs) 
         region: bucket.region.unwrap_or_else(|| "unknown".to_string()),
         size_bytes: details.size_bytes,
         object_count: details.object_count,
+        access_suspended: details.is_access_suspended,
     };
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "id": info.id,
-                "name": info.name,
-                "environmentId": info.environment_id,
-                "environment": info.environment_name,
-                "region": info.region,
-                "storageBytes": info.size_bytes,
-                "storage": format_bytes(info.size_bytes),
-                "objects": info.object_count,
-            }))?
-        );
+        println!("{}", serde_json::to_string_pretty(&info_json(&info))?);
     } else {
-        println!("Name:          {}", info.name);
-        println!("Bucket ID:     {}", info.id);
-        println!("Environment:   {}", info.environment_name);
-        println!(
-            "Region:        {}",
-            BucketRegion::display_for_code(&info.region)
-        );
-        println!("Storage:       {}", format_bytes(info.size_bytes));
-        println!("Objects:       {}", format_count(info.object_count));
+        for line in info_lines(&info) {
+            println!("{line}");
+        }
     }
 
     Ok(())
+}
+
+fn info_json(info: &BucketInfo) -> serde_json::Value {
+    serde_json::json!({
+        "id": info.id,
+        "name": info.name,
+        "environmentId": info.environment_id,
+        "environment": info.environment_name,
+        "region": info.region,
+        "storageBytes": info.size_bytes,
+        "storage": format_bytes(info.size_bytes),
+        "objects": info.object_count,
+        "accessSuspended": info.access_suspended,
+    })
+}
+
+/// The lines `bucket info` prints. A suspended bucket still reports its size
+/// and object count, so without the last lines it looks like a working one.
+fn info_lines(info: &BucketInfo) -> Vec<String> {
+    let mut lines = vec![
+        format!("Name:          {}", info.name),
+        format!("Bucket ID:     {}", info.id),
+        format!("Environment:   {}", info.environment_name),
+        format!(
+            "Region:        {}",
+            BucketRegion::display_for_code(&info.region)
+        ),
+        format!("Storage:       {}", format_bytes(info.size_bytes)),
+        format!("Objects:       {}", format_count(info.object_count)),
+    ];
+    if info.access_suspended == Some(true) {
+        lines.push("Access:        Suspended".to_string());
+        lines.push(String::new());
+        lines.push(ACCESS_SUSPENDED_EXPLANATION.to_string());
+    }
+    lines
 }
 
 async fn credentials(
@@ -549,6 +572,13 @@ async fn credentials(
 
     let credentials = fetch_bucket_credentials(context, &bucket.id).await?;
 
+    // On stderr, so the credentials on stdout stay as scripts expect them.
+    if is_access_suspended(context, &bucket.id).await {
+        eprintln!(
+            "Warning: access to this bucket is suspended, so these credentials are refused. {ACCESS_SUSPENDED_EXPLANATION}"
+        );
+    }
+
     if args.json {
         print_credentials_json(&credentials)?;
     } else {
@@ -556,6 +586,24 @@ async fn credentials(
     }
 
     Ok(())
+}
+
+/// Whether the API says access to the bucket is suspended. A failed read or
+/// an answer of "cannot tell" is false: it only decides whether to warn.
+async fn is_access_suspended(context: &CommandContext, bucket_id: &str) -> bool {
+    post_graphql::<queries::BucketInstanceDetails, _>(
+        &context.client,
+        context.configs.get_backboard(),
+        queries::bucket_instance_details::Variables {
+            bucket_id: bucket_id.to_string(),
+            environment_id: context.environment.id.clone(),
+        },
+    )
+    .await
+    .ok()
+    .and_then(|response| response.bucket_instance_details)
+    .and_then(|details| details.is_access_suspended)
+    .unwrap_or(false)
 }
 
 async fn rename(context: &CommandContext, bucket: Option<String>, args: RenameArgs) -> Result<()> {
@@ -822,4 +870,65 @@ fn format_count(value: i64) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bucket_info(access_suspended: Option<bool>) -> BucketInfo {
+        BucketInfo {
+            id: "bucket-id".to_string(),
+            name: "uploads".to_string(),
+            environment_id: "environment-id".to_string(),
+            environment_name: "production".to_string(),
+            region: "ams".to_string(),
+            size_bytes: 405_926,
+            object_count: 9,
+            access_suspended,
+        }
+    }
+
+    #[test]
+    fn info_says_a_suspended_bucket_is_suspended_and_why() {
+        let lines = info_lines(&bucket_info(Some(true)));
+
+        assert!(lines.contains(&"Objects:       9".to_string()));
+        assert!(lines.contains(&"Access:        Suspended".to_string()));
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(ACCESS_SUSPENDED_EXPLANATION)
+        );
+    }
+
+    #[test]
+    fn info_is_unchanged_for_an_active_bucket_and_when_the_api_cannot_tell() {
+        for access_suspended in [Some(false), None] {
+            let lines = info_lines(&bucket_info(access_suspended));
+
+            assert_eq!(lines.len(), 6);
+            assert_eq!(lines.last().map(String::as_str), Some("Objects:       9"));
+            assert!(!lines.iter().any(|line| line.contains("Access")));
+        }
+    }
+
+    #[test]
+    fn info_json_carries_the_state_as_true_false_or_null() {
+        assert_eq!(
+            info_json(&bucket_info(Some(true)))["accessSuspended"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            info_json(&bucket_info(Some(false)))["accessSuspended"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            info_json(&bucket_info(None))["accessSuspended"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            info_json(&bucket_info(Some(true)))["objects"],
+            serde_json::json!(9)
+        );
+    }
 }
