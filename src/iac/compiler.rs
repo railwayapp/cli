@@ -784,6 +784,7 @@ pub fn environment_config_to_graph(
         })
         .collect();
 
+    let mut database_mounts = Vec::new();
     let mut referenced = std::collections::HashSet::new();
     if let Some(services) = config.get("services").and_then(Value::as_object) {
         for service in services.values() {
@@ -920,6 +921,15 @@ pub fn environment_config_to_graph(
                             .and_then(Value::as_str)
                             .unwrap_or(group_id)
                     );
+                }
+                if let Some(mounts) = service.get("volumeMounts").and_then(Value::as_object) {
+                    for (volume_id, mount) in mounts.iter().filter(|(_, mount)| !mount.is_null()) {
+                        database_mounts.push((
+                            resource_addr(&node),
+                            volume_id.clone(),
+                            field_str(mount, "mountPath").map(str::to_string),
+                        ));
+                    }
                 }
                 resources.push(node);
                 continue;
@@ -1076,10 +1086,49 @@ pub fn environment_config_to_graph(
         }
     }
 
-    project_definition_to_graph(&json!({
+    let mut graph = project_definition_to_graph(&json!({
         "name": options.project_name.clone().unwrap_or_else(|| "imported-project".to_string()),
         "resources": resources,
-    }))
+    }));
+    // A database owns the volume it mounts; record that so diffs and pull can see it.
+    for (database, volume_id, mount_path) in database_mounts {
+        let name = options
+            .volume_names_by_id
+            .get(&volume_id)
+            .and_then(Value::as_str)
+            .unwrap_or(&volume_id);
+        let to = resource_address("volume", name);
+        if graph.resources.iter().any(|r| resource_addr(r) == to) {
+            graph.edges.push(Edge {
+                from: database,
+                to,
+                kind: "mount".to_string(),
+                key: mount_path,
+            });
+        }
+    }
+    graph
+}
+
+/// Drop volumes a database mounts: pull renders them as the database's `volume` option.
+pub fn without_database_volumes(mut graph: RailwayGraph) -> RailwayGraph {
+    let databases: std::collections::HashSet<String> = graph
+        .resources
+        .iter()
+        .filter(|r| resource_type(r) == "database")
+        .map(resource_addr)
+        .collect();
+    let owned: std::collections::HashSet<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "mount" && databases.contains(&edge.from))
+        .map(|edge| edge.to.clone())
+        .collect();
+    graph
+        .resources
+        .retain(|r| !owned.contains(&resource_addr(r)));
+    graph.edges.retain(|edge| !owned.contains(&edge.to));
+    graph
 }
 
 /// Import a service's live networking (TCP proxies, domains) as graph state.

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -336,6 +336,20 @@ pub fn diff_graphs_following(
         diff_volume_attachments(previous, resource, &mut changes, &mut diagnostics);
     }
 
+    let current_paired: HashMap<String, (String, String)> = options
+        .current
+        .resources
+        .iter()
+        .map(|resource| {
+            (
+                resource_addr(resource),
+                (
+                    paired_address(resource, &desired_by),
+                    resource_type(resource).to_string(),
+                ),
+            )
+        })
+        .collect();
     for resource in &options.current.resources {
         let address = paired_address(resource, &desired_by);
         if desired_by.contains_key(&address) {
@@ -347,20 +361,30 @@ pub fn diff_graphs_following(
             continue;
         }
         if resource_type(resource) == "volume" {
-            let mounted = options.current.edges.iter().any(|edge| {
-                edge.kind == "mount" && edge.to == address && desired_by.contains_key(&edge.from)
-            });
-            if mounted {
-                diagnostics.push(Diagnostic {
-                    severity: "warning".into(),
-                    path: format!("resources.{address}"),
-                    message: format!(
-                        "Volume {} exists on Railway but is not declared in the config. Volumes are never deleted by config apply; delete it from the dashboard if that is intended.",
-                        resource_name(resource)
-                    ),
-                });
+            let declared_mounter = options
+                .current
+                .edges
+                .iter()
+                .filter(|edge| edge.kind == "mount" && edge.to == address)
+                .filter_map(|edge| current_paired.get(&edge.from))
+                .find(|(paired, _)| desired_by.contains_key(paired));
+            match declared_mounter {
+                // A declared database owns its volume through its `volume` option.
+                Some((_, kind)) if kind == "database" => continue,
+                Some((paired, _)) => {
+                    diagnostics.push(Diagnostic {
+                        severity: "warning".into(),
+                        path: format!("resources.{address}"),
+                        message: format!(
+                            "Volume {} is mounted by {} but not declared in the config. It is kept while mounted; declare it with volume() to manage it, or remove the mount to delete it.",
+                            resource_name(resource),
+                            paired
+                        ),
+                    });
+                    continue;
+                }
+                None => {}
             }
-            continue;
         }
         // The API has no bucket delete, so Backboard drops this change and the
         // apply still succeeds. Warn instead of planning a delete that never happens.
