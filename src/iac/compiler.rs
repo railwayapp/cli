@@ -1308,6 +1308,59 @@ fn volume_attachments_from_environment_config(
     }
 }
 
+/// Live config with a staged patch merged in. A null entry removes the key.
+pub fn overlay_staged(config: &Value, patch: &Value) -> Value {
+    match (config, patch) {
+        (Value::Object(base), Value::Object(over)) => {
+            let mut merged = base.clone();
+            for (key, value) in over {
+                if value.is_null() {
+                    merged.remove(key);
+                } else {
+                    let next = merged
+                        .get(key)
+                        .map_or_else(|| value.clone(), |current| overlay_staged(current, value));
+                    merged.insert(key.clone(), next);
+                }
+            }
+            Value::Object(merged)
+        }
+        (_, patch) => patch.clone(),
+    }
+}
+
+/// Fields and variables (`variables.KEY`) a staged patch touches, by service name.
+pub fn staged_entries(
+    patch: &Value,
+    service_names_by_id: &Map<String, Value>,
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    let mut entries = std::collections::HashMap::new();
+    let Some(services) = patch.get("services").and_then(Value::as_object) else {
+        return entries;
+    };
+    for (service_id, service) in services {
+        let Some(fields) = service.as_object() else {
+            continue;
+        };
+        let name = service_names_by_id
+            .get(service_id)
+            .and_then(Value::as_str)
+            .unwrap_or(service_id)
+            .to_string();
+        let touched: &mut std::collections::HashSet<String> = entries.entry(name).or_default();
+        for (field, value) in fields {
+            if field == "variables" {
+                if let Some(variables) = value.as_object() {
+                    touched.extend(variables.keys().map(|key| format!("variables.{key}")));
+                }
+            } else {
+                touched.insert(field.clone());
+            }
+        }
+    }
+    entries
+}
+
 pub fn compose_patch(current_config: &Value, desired_config: &Value) -> Value {
     prune_empty(add_deletion_markers(current_config, desired_config))
 }
