@@ -1550,6 +1550,262 @@ fn template_database_start_command_does_not_churn() {
     assert!(diff(&current, &desired).changes.is_empty());
 }
 
+const REDIS_TEMPLATE_START: &str = "/bin/sh -c \"rm -rf $RAILWAY_VOLUME_MOUNT_PATH/lost+found/ && exec docker-entrypoint.sh redis-server --requirepass $REDIS_PASSWORD --save 60 1 --dir $RAILWAY_VOLUME_MOUNT_PATH\"";
+
+/// A template Redis as Railway reports it: `required` is the requirement
+/// stamped on the instance, `mounted` is where each of its volumes sits.
+fn imported_redis(
+    image: &str,
+    start: Option<&str>,
+    required: Option<&str>,
+    mounted: &[&str],
+) -> super::graph::RailwayGraph {
+    let mut deploy = json!({ "multiRegionConfig": { "us-east4-eqdc4a": { "numReplicas": 1 } } });
+    if let Some(start) = start {
+        deploy["startCommand"] = json!(start);
+    }
+    if let Some(required) = required {
+        deploy["requiredMountPath"] = json!(required);
+    }
+    let mut service = json!({ "source": { "image": image }, "deploy": deploy });
+    let mut volumes = json!({});
+    let mut volume_names = Vec::new();
+    for (index, path) in mounted.iter().enumerate() {
+        let id = format!("vol-{index}");
+        service["volumeMounts"][&id] = json!({ "mountPath": path });
+        volumes[&id] = json!({ "sizeMB": 5000, "region": "us-east4-eqdc4a" });
+        volume_names.push((id, format!("redis-volume-{index}")));
+    }
+    environment_config_to_graph(
+        &json!({ "services": { "redis-id": service }, "volumes": volumes }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("redis-id", "Redis")]),
+            volume_names_by_id: super::compiler::map_from_str(
+                &volume_names
+                    .iter()
+                    .map(|(id, name)| (id.as_str(), name.as_str()))
+                    .collect::<Vec<_>>(),
+            ),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("redis-id", "tpl-redis")]),
+            ..Default::default()
+        },
+    )
+}
+
+/// What a `redis()` or `database()` call compiles to for this image and mount path.
+fn declared_redis(image_name: &str, mount_path: &str) -> super::graph::RailwayGraph {
+    let mut node = redis("Redis");
+    node["image"] = json!(image_name);
+    node["source"] = image(image_name);
+    node["defaultMountPath"] = json!(mount_path);
+    graph_from(vec![node])
+}
+
+/// Every image and mount path a `redis()` helper has shipped, and the pair a
+/// file can spell out with `database()`.
+const REDIS_HELPER_DEFAULTS: &[(&str, &str)] = &[
+    ("railwayapp/redis:8.2", "/bitnami"),
+    ("redis:8.2", "/bitnami"),
+    ("redis:8.2", "/data"),
+];
+
+#[test]
+fn healthy_template_redis_plans_nothing_under_every_helper_default() {
+    let healthy = [
+        // The current template, with and without a stamped requirement.
+        imported_redis("redis:8.2", Some(REDIS_TEMPLATE_START), None, &["/data"]),
+        imported_redis(
+            "redis:8.2.1",
+            Some(REDIS_TEMPLATE_START),
+            Some("/data"),
+            &["/data"],
+        ),
+        // The Bitnami mirror template, with and without a stamped requirement.
+        imported_redis(
+            "railwayapp/redis:8.2",
+            None,
+            Some("/bitnami"),
+            &["/bitnami"],
+        ),
+        imported_redis("railwayapp/redis:8.2", None, None, &["/bitnami"]),
+    ];
+    for current in &healthy {
+        for (image_name, mount_path) in REDIS_HELPER_DEFAULTS {
+            let result = diff(current, &declared_redis(image_name, mount_path));
+            assert!(
+                result.changes.is_empty() && result.diagnostics.is_empty(),
+                "{image_name} at {mount_path} against {}: {:?} {:?}",
+                current.resources[0],
+                result.changes,
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn stale_database_mount_requirement_follows_the_mounted_volume() {
+    // The instance was created requiring /bitnami; its volume has since been
+    // moved to /data, where the file says it belongs. Every deploy is refused
+    // until the requirement follows.
+    let current = imported_redis(
+        "redis:8.2",
+        Some(REDIS_TEMPLATE_START),
+        Some("/bitnami"),
+        &["/data"],
+    );
+    let result = diff(&current, &declared_redis("redis:8.2", "/data"));
+    assert_eq!(kinds(&result), vec!["resource.update"]);
+    let change = &result.changes[0];
+    assert_eq!(change["address"], "database.Redis");
+    assert_eq!(change["field"], "deploy");
+    assert_eq!(change["severity"], "safe");
+    assert_eq!(change["summary"], "Update Redis deploy.requiredMountPath");
+    assert_eq!(
+        change["details"],
+        json!(["deploy.requiredMountPath (\"/bitnami\" → \"/data\")"])
+    );
+    // Backboard clears every key `before` holds and `after` omits, so the
+    // region and the start command must not ride along.
+    assert_eq!(change["before"], json!({ "requiredMountPath": "/bitnami" }));
+    assert_eq!(change["after"], json!({ "requiredMountPath": "/data" }));
+    assert!(result.diagnostics.is_empty());
+}
+
+#[test]
+fn database_mount_requirement_is_planned_only_onto_the_mounted_volume() {
+    let cases = [
+        // The file names another path than the volume's: nothing to follow.
+        (
+            imported_redis("redis:8.2", None, Some("/bitnami"), &["/data"]),
+            "/bitnami",
+        ),
+        // No stamped requirement: nothing refuses the deploy, nothing to repair.
+        (imported_redis("redis:8.2", None, None, &["/data"]), "/data"),
+        // No volume, or more than one: the requirement cannot be read off a mount.
+        (
+            imported_redis("redis:8.2", None, Some("/bitnami"), &[]),
+            "/data",
+        ),
+        (
+            imported_redis("redis:8.2", None, Some("/bitnami"), &["/data", "/backup"]),
+            "/data",
+        ),
+    ];
+    for (current, mount_path) in &cases {
+        let result = diff(current, &declared_redis("redis:8.2", mount_path));
+        assert!(
+            result.changes.is_empty(),
+            "{}: {:?}",
+            current.resources[0],
+            result.changes
+        );
+    }
+}
+
+#[test]
+fn plan_does_not_move_a_database_volume_or_change_its_image_family() {
+    // Open product decision, pinned as it stands: the plan never moves the
+    // volume of a database that already runs, and never swaps a Bitnami-layout
+    // Redis for the stock image. Neither change carries the data along.
+    let declared = declared_redis("redis:8.2", "/data");
+    let stock_at_bitnami = imported_redis("redis:8.2", None, Some("/bitnami"), &["/bitnami"]);
+    assert!(diff(&stock_at_bitnami, &declared).changes.is_empty());
+    let mirror_at_bitnami = imported_redis(
+        "railwayapp/redis:8.2",
+        None,
+        Some("/bitnami"),
+        &["/bitnami"],
+    );
+    assert!(diff(&mirror_at_bitnami, &declared).changes.is_empty());
+    let mirror_at_data = imported_redis(
+        "railwayapp/redis:8.2",
+        Some(REDIS_TEMPLATE_START),
+        None,
+        &["/data"],
+    );
+    assert!(diff(&mirror_at_data, &declared).changes.is_empty());
+}
+
+#[test]
+fn stale_mount_requirement_joins_the_database_region_move() {
+    let current = imported_redis("redis:8.2", None, Some("/bitnami"), &["/data"]);
+    let mut node = redis("Redis");
+    node["image"] = json!("redis:8.2");
+    node["source"] = image("redis:8.2");
+    node["defaultMountPath"] = json!("/data");
+    node["deploy"] =
+        json!({ "multiRegionConfig": { "europe-west4-drams3a": { "numReplicas": 1 } } });
+    let result = diff(&current, &graph_from(vec![node]));
+    // One deploy update: Backboard keeps only the last one per service.
+    assert_eq!(kinds(&result), vec!["resource.update"]);
+    let change = &result.changes[0];
+    assert_eq!(change["field"], "deploy");
+    assert_eq!(change["severity"], "destructive");
+    assert_eq!(
+        change["after"],
+        json!({
+            "multiRegionConfig": { "europe-west4-drams3a": { "numReplicas": 1 } },
+            "requiredMountPath": "/data"
+        })
+    );
+    assert_eq!(change["before"]["requiredMountPath"], "/bitnami");
+}
+
+#[test]
+fn healthy_template_databases_of_every_engine_plan_nothing() {
+    let engines = [
+        (
+            "postgres",
+            "ghcr.io/railwayapp-templates/postgres-ssl:18",
+            "/var/lib/postgresql/data",
+        ),
+        ("mysql", "mysql:9", "/var/lib/mysql"),
+        ("mongo", "mongo:8", "/data/db"),
+    ];
+    for (engine, image_name, mount_path) in engines {
+        for required in [Some(mount_path), None] {
+            let mut deploy =
+                json!({ "multiRegionConfig": { "us-east4-eqdc4a": { "numReplicas": 1 } } });
+            if let Some(required) = required {
+                deploy["requiredMountPath"] = json!(required);
+            }
+            let current = environment_config_to_graph(
+                &json!({
+                    "services": {
+                        "db-id": {
+                            "source": { "image": image_name },
+                            "deploy": deploy,
+                            "volumeMounts": { "vol-id": { "mountPath": mount_path } }
+                        }
+                    },
+                    "volumes": { "vol-id": { "sizeMB": 5000, "region": "us-east4-eqdc4a" } }
+                }),
+                &EnvironmentConfigToGraphOptions {
+                    project_name: Some("app".into()),
+                    service_names_by_id: super::compiler::map_from_str(&[("db-id", "db")]),
+                    volume_names_by_id: super::compiler::map_from_str(&[("vol-id", "db-volume")]),
+                    template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl")]),
+                    ..Default::default()
+                },
+            );
+            let mut node = redis("db");
+            node["engine"] = json!(engine);
+            node["image"] = json!(image_name);
+            node["source"] = image(image_name);
+            node["defaultMountPath"] = json!(mount_path);
+            let result = diff(&current, &graph_from(vec![node]));
+            assert!(
+                result.changes.is_empty() && result.diagnostics.is_empty(),
+                "{engine}: {:?} {:?}",
+                result.changes,
+                result.diagnostics
+            );
+        }
+    }
+}
+
 #[test]
 fn inline_volume_config_is_hoisted() {
     let graph = project_definition_to_graph(&json!({

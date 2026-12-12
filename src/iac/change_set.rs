@@ -1889,18 +1889,61 @@ fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Va
     ));
 }
 
+/// The mount path a database's file declares, when the live requirement is
+/// stale and the volume already sits there.
+///
+/// Railway stamps `deploy.requiredMountPath` when the instance is created and
+/// refuses every deploy while the volume is mounted elsewhere. Planning the
+/// requirement moves no data: the volume stays where it is. A volume mounted
+/// anywhere else than the file says is left alone, and so is a database with no
+/// requirement, because the helper's mount path is a default, not a statement
+/// about a database that already runs.
+fn stale_required_mount_path(previous: &Value, resource: &Value) -> Option<(String, String)> {
+    let declared = field_str(resource, "defaultMountPath")?;
+    let required = previous
+        .get("deploy")
+        .and_then(|deploy| field_str(deploy, "requiredMountPath"))?;
+    let mut mounted = previous
+        .get("volumeMounts")
+        .and_then(Value::as_object)?
+        .values()
+        .filter(|mount| !mount.is_null())
+        .map(|mount| field_str(mount, "mountPath"));
+    let (Some(Some(mounted)), None) = (mounted.next(), mounted.next()) else {
+        return None;
+    };
+    (mounted != required && mounted == declared)
+        .then(|| (required.to_string(), mounted.to_string()))
+}
+
 fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
-    let (mut previous_deploy, resource_deploy) = strip_write_only_registry_credentials(
+    let (mut previous_deploy, mut resource_deploy) = strip_write_only_registry_credentials(
         previous.get("deploy").unwrap_or(&Value::Null),
         resource.get("deploy").unwrap_or(&Value::Null),
     );
     previous_deploy = drop_platform_start_command(&previous_deploy, &resource_deploy);
+    let stale_requirement = stale_required_mount_path(previous, resource);
+    if let Some((_, mounted)) = &stale_requirement {
+        if !resource_deploy.is_object() {
+            resource_deploy = json!({});
+        }
+        resource_deploy["requiredMountPath"] = json!(mounted);
+    }
+    // The requirement is compared only while it is stale.
+    let compares_requirement = stale_requirement.is_some();
+    let normalized = |deploy: &Value| {
+        if compares_requirement {
+            normalize_for_diff("deploy", deploy)
+        } else {
+            normalize_database_deploy(deploy)
+        }
+    };
     let previous_region = database_region(previous);
     let desired_region = database_region(resource);
     if desired_region.is_some() && desired_region != previous_region {
         let details = changed_leaf_paths(
-            &normalize_database_deploy(&previous_deploy),
-            &normalize_database_deploy(&resource_deploy),
+            &normalized(&previous_deploy),
+            &normalized(&resource_deploy),
             "deploy",
         );
         changes.push(update(
@@ -1918,18 +1961,25 @@ fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Va
         ));
         return;
     }
-    let before = normalize_database_deploy(&previous_deploy);
-    let after = normalize_database_deploy(&resource_deploy);
+    let before = normalized(&previous_deploy);
+    let after = normalized(&resource_deploy);
     if stable_stringify(&before) == stable_stringify(&after) {
         return;
     }
     let details = changed_leaf_paths(&before, &after, "deploy");
+    let summary = summary_for_field(resource, "deploy", &before, &after);
+    // Backboard clears every deploy key `before` has and `after` lacks. When the
+    // requirement is all that changes, send it alone.
+    if let Some((required, mounted)) = stale_requirement.filter(|_| details.len() == 1) {
+        previous_deploy = json!({ "requiredMountPath": required });
+        resource_deploy = json!({ "requiredMountPath": mounted });
+    }
     changes.push(update(
         &resource_addr(resource),
         "deploy",
         previous_deploy,
         resource_deploy,
-        summary_for_field(resource, "deploy", &before, &after),
+        summary,
         Some(details),
         "safe",
     ));
