@@ -12,6 +12,7 @@
 //! This lets an agent always parse stdout regardless of outcome, while
 //! humans get readable progress on stderr.
 
+use std::io::Write;
 use std::sync::OnceLock;
 
 use colored::Colorize;
@@ -209,10 +210,13 @@ fn render_error_message(err: &anyhow::Error, mode: OutputMode) -> (Stream, Strin
 /// contract); in human mode it goes to stderr — keeping the debug-
 /// formatted message and appending the actionable hint when present.
 pub fn render_error(err: &anyhow::Error) {
-    match render_error_message(err, mode()) {
-        (Stream::Stdout, text) => println!("{text}"),
-        (Stream::Stderr, text) => eprintln!("{text}"),
-    }
+    // `println!`/`eprintln!` panic when the write fails, e.g. because the
+    // caller already closed its end of the pipe. There is nowhere left to
+    // report that, so ignore it and let `main` exit with its error status.
+    let _ = match render_error_message(err, mode()) {
+        (Stream::Stdout, text) => writeln!(std::io::stdout(), "{text}"),
+        (Stream::Stderr, text) => writeln!(std::io::stderr(), "{text}"),
+    };
 }
 
 #[cfg(test)]
