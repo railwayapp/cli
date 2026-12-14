@@ -1580,6 +1580,9 @@ fn diff_service_deploy(
         for deploy in [&mut normalized_before, &mut normalized_after] {
             if let Some(obj) = deploy.as_object_mut() {
                 obj.remove("requiredMountPath");
+                if obj.is_empty() {
+                    *deploy = Value::Null;
+                }
             }
         }
         diagnose_required_mount_path(previous, resource, diagnostics);
