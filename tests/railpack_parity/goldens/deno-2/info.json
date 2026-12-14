@@ -1,0 +1,18 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "deno": {
+      "name": "deno",
+      "requestedVersion": "2",
+      "resolvedVersion": "2.8.2",
+      "source": "railpack default"
+    }
+  },
+  "metadata": {
+    "providers": "deno"
+  },
+  "detectedProviders": [
+    "deno"
+  ],
+  "success": true
+}

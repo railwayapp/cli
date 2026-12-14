@@ -1,0 +1,26 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "node": {
+      "name": "node",
+      "requestedVersion": "22.19.0",
+      "resolvedVersion": "22.19.0",
+      "source": "package.json > engines > node"
+    },
+    "pnpm": {
+      "name": "pnpm",
+      "requestedVersion": "8.15.9",
+      "resolvedVersion": "8.15.9",
+      "source": "package.json > engines > pnpm"
+    }
+  },
+  "metadata": {
+    "nodePackageManager": "pnpm",
+    "nodeRuntime": "node",
+    "providers": "node"
+  },
+  "detectedProviders": [
+    "node"
+  ],
+  "success": true
+}

@@ -1,0 +1,26 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "python": {
+      "name": "python",
+      "requestedVersion": "3.9.23",
+      "resolvedVersion": "3.9.23",
+      "source": ".tool-versions"
+    },
+    "uv": {
+      "name": "uv",
+      "requestedVersion": "0.7.22",
+      "resolvedVersion": "0.7.22",
+      "source": ".tool-versions"
+    }
+  },
+  "metadata": {
+    "providers": "python",
+    "pythonPackageManager": "uv",
+    "pythonRuntime": "python"
+  },
+  "detectedProviders": [
+    "python"
+  ],
+  "success": true
+}

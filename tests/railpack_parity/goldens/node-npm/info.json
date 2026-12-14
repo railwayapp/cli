@@ -1,0 +1,20 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "node": {
+      "name": "node",
+      "requestedVersion": "23.5.0",
+      "resolvedVersion": "23.5.0",
+      "source": "package.json > engines > node"
+    }
+  },
+  "metadata": {
+    "nodePackageManager": "npm",
+    "nodeRuntime": "node",
+    "providers": "node"
+  },
+  "detectedProviders": [
+    "node"
+  ],
+  "success": true
+}

@@ -1,0 +1,18 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "ruby": {
+      "name": "ruby",
+      "requestedVersion": "3.3.0",
+      "resolvedVersion": "3.3.0",
+      "source": "mise.toml"
+    }
+  },
+  "metadata": {
+    "providers": "ruby"
+  },
+  "detectedProviders": [
+    "ruby"
+  ],
+  "success": true
+}

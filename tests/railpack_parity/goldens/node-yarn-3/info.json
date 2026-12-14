@@ -1,0 +1,27 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "node": {
+      "name": "node",
+      "requestedVersion": "22",
+      "resolvedVersion": "22.22.3",
+      "source": "railpack default"
+    },
+    "yarn": {
+      "name": "yarn",
+      "requestedVersion": "3.8.7",
+      "resolvedVersion": "3.8.7",
+      "source": "package.json > packageManager"
+    }
+  },
+  "metadata": {
+    "nodePackageManager": "yarnberry",
+    "nodeRuntime": "node",
+    "nodeUsesCorepack": "true",
+    "providers": "node"
+  },
+  "detectedProviders": [
+    "node"
+  ],
+  "success": true
+}

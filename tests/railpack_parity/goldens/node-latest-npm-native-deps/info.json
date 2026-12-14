@@ -1,0 +1,20 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "node": {
+      "name": "node",
+      "requestedVersion": "26.3.0",
+      "resolvedVersion": "26.3.0",
+      "source": "mise.toml"
+    }
+  },
+  "metadata": {
+    "nodePackageManager": "npm",
+    "nodeRuntime": "node",
+    "providers": "node"
+  },
+  "detectedProviders": [
+    "node"
+  ],
+  "success": true
+}

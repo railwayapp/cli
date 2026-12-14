@@ -1,0 +1,18 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "rust": {
+      "name": "rust",
+      "requestedVersion": "1.56.0",
+      "resolvedVersion": "1.56.0",
+      "source": "Cargo.toml"
+    }
+  },
+  "metadata": {
+    "providers": "rust"
+  },
+  "detectedProviders": [
+    "rust"
+  ],
+  "success": true
+}

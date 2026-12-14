@@ -1,0 +1,26 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "python": {
+      "name": "python",
+      "requestedVersion": "3.13.1",
+      "resolvedVersion": "3.13.1",
+      "source": "idiomatic-version-file"
+    },
+    "uv": {
+      "name": "uv",
+      "requestedVersion": "latest",
+      "resolvedVersion": "0.11.19",
+      "source": "railpack default"
+    }
+  },
+  "metadata": {
+    "providers": "python",
+    "pythonPackageManager": "uv",
+    "pythonRuntime": "python"
+  },
+  "detectedProviders": [
+    "python"
+  ],
+  "success": true
+}

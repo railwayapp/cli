@@ -1,0 +1,34 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "caddy": {
+      "name": "caddy",
+      "requestedVersion": "latest",
+      "resolvedVersion": "2.11.4",
+      "source": "railpack default"
+    },
+    "node": {
+      "name": "node",
+      "requestedVersion": "22",
+      "resolvedVersion": "22.22.3",
+      "source": "railpack default"
+    },
+    "pnpm": {
+      "name": "pnpm",
+      "requestedVersion": "8",
+      "resolvedVersion": "8.15.9",
+      "source": "pnpm-lock.yaml"
+    }
+  },
+  "metadata": {
+    "nodeIsSPA": "true",
+    "nodePackageManager": "pnpm",
+    "nodeRuntime": "vite",
+    "nodeSPAFramework": "vite",
+    "providers": "node"
+  },
+  "detectedProviders": [
+    "node"
+  ],
+  "success": true
+}

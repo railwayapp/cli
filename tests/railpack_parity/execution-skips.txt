@@ -1,0 +1,10 @@
+# Execution-parity skips: fixtures whose oracle can't pass at this railpack
+# pin, with reasons. Format: skip <name> <reason...>
+# Curated from sweeps — every exclusion must be explicit; no silent drops.
+# The suite runs as linux/amd64 (the sandbox VM's arch) by default, so there are no
+# arch-conditional skips; PLATFORM=native runs may hit arm64 artifacts.
+skip node-bun expectedOutput pins "Node 22.22.0" resolved at tag time; node@22 resolves newer today (tag-time drift)
+skip python-fasthtml unpinned python-fasthtml dep: current release dropped picolink, the tag-time app code no longer runs anywhere (dep drift)
+skip python-uv-tool-versions self-contradictory at this tag: .tool-versions pins python 3.9.23 and the oracle expects it, but pyproject requires-python >=3.11 — uv cannot produce that venv anywhere
+skip node-latest-npm-native-deps node@latest channel drift: node 26 ABI breaks better-sqlite3@11 (compiled fine at tag time)
+skip node-latest-pnpm-mise-native-deps node@latest channel drift: node 26 ABI breaks better-sqlite3@11 (compiled fine at tag time)

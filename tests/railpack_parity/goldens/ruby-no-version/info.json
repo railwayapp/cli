@@ -1,0 +1,18 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "ruby": {
+      "name": "ruby",
+      "requestedVersion": "3.4.6",
+      "resolvedVersion": "3.4.6",
+      "source": "railpack default"
+    }
+  },
+  "metadata": {
+    "providers": "ruby"
+  },
+  "detectedProviders": [
+    "ruby"
+  ],
+  "success": true
+}

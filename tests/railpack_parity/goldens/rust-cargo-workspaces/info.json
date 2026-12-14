@@ -1,0 +1,18 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "rust": {
+      "name": "rust",
+      "requestedVersion": "1.89",
+      "resolvedVersion": "1.89.0",
+      "source": "railpack default"
+    }
+  },
+  "metadata": {
+    "providers": "rust"
+  },
+  "detectedProviders": [
+    "rust"
+  ],
+  "success": true
+}

@@ -1,0 +1,27 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "node": {
+      "name": "node",
+      "requestedVersion": "20",
+      "resolvedVersion": "20.20.2",
+      "source": "package.json > engines > node"
+    },
+    "pnpm": {
+      "name": "pnpm",
+      "requestedVersion": "10.4.1",
+      "resolvedVersion": "10.4.1",
+      "source": "package.json > packageManager"
+    }
+  },
+  "metadata": {
+    "nodePackageManager": "pnpm",
+    "nodeRuntime": "node",
+    "nodeUsesCorepack": "true",
+    "providers": "node"
+  },
+  "detectedProviders": [
+    "node"
+  ],
+  "success": true
+}

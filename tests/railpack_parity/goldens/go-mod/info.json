@@ -1,0 +1,20 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "go": {
+      "name": "go",
+      "requestedVersion": "1.25.3",
+      "resolvedVersion": "1.25.3",
+      "source": "mise.toml"
+    }
+  },
+  "metadata": {
+    "goMod": "true",
+    "goRootFile": "true",
+    "providers": "golang"
+  },
+  "detectedProviders": [
+    "golang"
+  ],
+  "success": true
+}

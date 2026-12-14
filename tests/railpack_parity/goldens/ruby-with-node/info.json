@@ -1,0 +1,24 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "node": {
+      "name": "node",
+      "requestedVersion": "22",
+      "resolvedVersion": "22.22.3",
+      "source": "railpack default"
+    },
+    "ruby": {
+      "name": "ruby",
+      "requestedVersion": "3.1.2",
+      "resolvedVersion": "3.1.2",
+      "source": "Gemfile"
+    }
+  },
+  "metadata": {
+    "providers": "ruby"
+  },
+  "detectedProviders": [
+    "ruby"
+  ],
+  "success": true
+}

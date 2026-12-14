@@ -1,0 +1,18 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "ruby": {
+      "name": "ruby",
+      "requestedVersion": "2.6.6",
+      "resolvedVersion": "2.6.6",
+      "source": "idiomatic-version-file"
+    }
+  },
+  "metadata": {
+    "providers": "ruby"
+  },
+  "detectedProviders": [
+    "ruby"
+  ],
+  "success": true
+}

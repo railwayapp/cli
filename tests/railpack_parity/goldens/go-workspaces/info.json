@@ -1,0 +1,19 @@
+{
+  "railpackVersion": "v0.17.2",
+  "resolvedPackages": {
+    "go": {
+      "name": "go",
+      "requestedVersion": "1.25",
+      "resolvedVersion": "1.25.11",
+      "source": "railpack default"
+    }
+  },
+  "metadata": {
+    "goWorkspace": "true",
+    "providers": "golang"
+  },
+  "detectedProviders": [
+    "golang"
+  ],
+  "success": true
+}
