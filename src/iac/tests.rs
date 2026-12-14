@@ -4144,3 +4144,28 @@ fn staged_overlay_removes_null_entries() {
     );
     assert_eq!(merged["services"]["worker-id"]["deploy"]["numReplicas"], 1);
 }
+
+#[test]
+fn replicas_with_a_volume_are_refused() {
+    let volume = json!({ "address": "volume.og", "type": "volume", "name": "og", "config": { "sizeMB": 5000 } });
+    let worker = |replicas: u64| {
+        service(
+            "worker",
+            json!({
+                "deploy": { "multiRegionConfig": { "europe-west4": { "numReplicas": replicas } } },
+                "volumeAttachments": { "og": { "volume": "volume.og", "mountPath": "/data" } }
+            }),
+        )
+    };
+    let current = graph_from(vec![worker(1), volume.clone()]);
+    let refused = diff(&current, &graph_from(vec![worker(2), volume.clone()]));
+    assert!(refused.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "error" && diagnostic.message.contains("2 replicas")
+    }));
+    let one = diff(&current, &graph_from(vec![worker(1), volume]));
+    assert!(
+        !one.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("replicas"))
+    );
+}
