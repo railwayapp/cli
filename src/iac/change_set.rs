@@ -326,7 +326,7 @@ pub fn diff_graphs_following(
                     ),
                 });
             } else {
-                diff_top_level_field(previous, resource, "config", &mut changes);
+                diff_bucket_config(previous, resource, &mut changes);
             }
         } else if resource_type(previous) == "volume" && resource_type(resource) == "volume" {
             diff_volume_config(previous, resource, &mut changes);
@@ -1765,6 +1765,31 @@ fn single_deploy_region(deploy: Option<&Value>) -> Option<String> {
         return None;
     }
     Some(present[0].0.clone())
+}
+
+const BUCKET_RULE_FIELDS: [&str; 2] = ["corsRules", "expiryRules"];
+
+/// A bucket's CORS and expiry rules are whole lists that Railway leaves as
+/// they are when a patch does not state them. So rules the file does not
+/// state are not a difference: to remove them the file states an empty list.
+fn diff_bucket_config(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+    let previous_config = drop_unauthored_platform_fields(
+        previous.get("config").unwrap_or(&Value::Null),
+        resource.get("config").unwrap_or(&Value::Null),
+        &BUCKET_RULE_FIELDS,
+    );
+    let mut previous = previous.clone();
+    previous["config"] = previous_config;
+    // `null` states nothing either, as Railway reads it.
+    let mut resource = resource.clone();
+    if let Some(config) = resource.get_mut("config").and_then(Value::as_object_mut) {
+        for field_name in BUCKET_RULE_FIELDS {
+            if config.get(field_name).is_some_and(Value::is_null) {
+                config.remove(field_name);
+            }
+        }
+    }
+    diff_top_level_field(&previous, &resource, "config", changes);
 }
 
 fn diff_volume_config(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
