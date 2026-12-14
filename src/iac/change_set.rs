@@ -1575,6 +1575,15 @@ fn diff_service_deploy(
     let (before, after) = align_limit_override(&before, &after);
     let mut normalized_before = normalize_for_diff("deploy", &before);
     let mut normalized_after = normalize_for_diff("deploy", &after);
+    // Apply can move requiredMountPath but never clears it, so a clear would be planned forever.
+    if field_str(&normalized_after, "requiredMountPath").is_none() {
+        for deploy in [&mut normalized_before, &mut normalized_after] {
+            if let Some(obj) = deploy.as_object_mut() {
+                obj.remove("requiredMountPath");
+            }
+        }
+        diagnose_required_mount_path(previous, resource, diagnostics);
+    }
     // When both sides set regions, compare them even for a single replica.
     let regions = |deploy: &Value| {
         deploy
@@ -1628,6 +1637,39 @@ fn diff_service_deploy(
         Some(details),
         "safe",
     ));
+}
+
+/// A service Railway pins to a volume path refuses deploys once its volume is gone.
+fn diagnose_required_mount_path(
+    previous: &Value,
+    resource: &Value,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(path) = previous
+        .get("deploy")
+        .and_then(|deploy| field_str(deploy, "requiredMountPath"))
+    else {
+        return;
+    };
+    let mounted = resource
+        .get("volumeAttachments")
+        .and_then(Value::as_object)
+        .is_some_and(|attachments| {
+            attachments
+                .values()
+                .any(|attachment| field_str(attachment, "mountPath") == Some(path))
+        });
+    if mounted {
+        return;
+    }
+    diagnostics.push(Diagnostic {
+        severity: "warning".into(),
+        path: format!("resources.{}.volumeAttachments", resource_addr(resource)),
+        message: format!(
+            "{} requires a volume mounted at {path}, so deploys are refused without one. Config can't remove that requirement; contact Railway support.",
+            resource_name(resource)
+        ),
+    });
 }
 
 /// Longest source diff a plan prints before eliding the rest.

@@ -4144,3 +4144,34 @@ fn staged_overlay_removes_null_entries() {
     );
     assert_eq!(merged["services"]["worker-id"]["deploy"]["numReplicas"], 1);
 }
+
+#[test]
+fn service_mount_requirement_is_not_planned_away() {
+    // Apply never clears requiredMountPath, so planning the clear would repeat forever.
+    let live = env_config(json!({
+        "services": { "api": {
+            "source": { "image": "ghcr.io/acme/api:1" },
+            "deploy": { "requiredMountPath": "/data" }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "api",
+        json!({ "source": image("ghcr.io/acme/api:1") }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+    assert_eq!(
+        change_set.diagnostics.len(),
+        1,
+        "{:?}",
+        change_set.diagnostics
+    );
+    assert_eq!(change_set.diagnostics[0].severity, "warning");
+    assert!(
+        change_set.diagnostics[0]
+            .message
+            .contains("requires a volume mounted at /data"),
+        "{}",
+        change_set.diagnostics[0].message
+    );
+}
