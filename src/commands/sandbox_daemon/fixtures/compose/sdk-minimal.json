@@ -1,0 +1,132 @@
+{
+  "plan": {
+    "project": "minimal-web",
+    "slug": "minimal-web",
+    "root": "/reference/test/fixtures/sdk-examples",
+    "environment": "local",
+    "services": [
+      {
+        "key": "web",
+        "name": "web",
+        "address": "service.web",
+        "kind": "code",
+        "image": "local/minimal-web-web:latest",
+        "build": {
+          "context": "/clones/acme/minimal-web",
+          "builder": "railpack",
+          "buildCommand": "pnpm build",
+          "startCommand": "pnpm start",
+          "tag": "local/minimal-web-web:latest",
+          "clone": {
+            "repo": "acme/minimal-web",
+            "branch": "main",
+            "directory": "/clones/acme/minimal-web"
+          }
+        },
+        "preDeploy": [],
+        "port": 8080,
+        "healthcheck": {
+          "test": "u=\"http://127.0.0.1:${PORT}/health\"\nif command -v curl >/dev/null 2>&1; then curl -fsS -o /dev/null \"$u\"\nelif command -v wget >/dev/null 2>&1; then wget -q -O /dev/null \"$u\"\nelif command -v bun >/dev/null 2>&1; then bun -e 'const r=await fetch(process.argv[1]);process.exit(r.ok?0:1)' \"$u\"\nelif command -v node >/dev/null 2>&1; then node -e 'fetch(process.argv[1]).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' \"$u\"\nelif command -v python3 >/dev/null 2>&1; then python3 -c 'import sys,urllib.request;urllib.request.urlopen(sys.argv[1],timeout=4)' \"$u\"\nelif command -v bash >/dev/null 2>&1; then bash -c 'exec 3<>/dev/tcp/127.0.0.1/'\"$PORT\"' && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && head -n1 <&3 | grep -q \" 2[0-9][0-9]\"'\nelse exit 0; fi",
+          "timeoutSec": 300,
+          "path": "/health"
+        },
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "1a286149-7395-4956-ac88-18ec499e825a",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "minimal-web",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "121e3d71-2768-4fe0-aca2-6a35d47faf93",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "web",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "27580be6-1364-4f48-a07a-b5cbe9910cee",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "c4715e08-10e5-424c-a3b5-0781ca10d55d",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "web.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_PUBLIC_DOMAIN": {
+            "value": "web.minimal-web.localhost",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          },
+          "NODE_ENV": {
+            "value": "production",
+            "origin": "config"
+          }
+        },
+        "privateDomain": "web.railway.internal",
+        "publicDomain": "web.minimal-web.localhost",
+        "publicUrl": "http://web.minimal-web.localhost",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      }
+    ],
+    "buckets": [],
+    "router": {
+      "key": "railway-router",
+      "port": 80,
+      "routes": [
+        {
+          "domain": "web.minimal-web.localhost",
+          "host": "web.minimal-web.localhost",
+          "upstream": "web",
+          "port": 8080,
+          "external": false,
+          "listen": 80
+        }
+      ],
+      "canvasUrl": "http://minimal-web.localhost",
+      "canvasSites": [
+        {
+          "host": "minimal-web.localhost",
+          "listen": 80,
+          "external": false
+        }
+      ]
+    },
+    "volumes": [],
+    "off": [],
+    "offRefs": [],
+    "attached": [],
+    "notEmulated": [],
+    "warnings": []
+  },
+  "env": {
+    "stateDir": "/state",
+    "holdPort": null,
+    "feedToken": null,
+    "cpus": 12
+  },
+  "options": {}
+}

@@ -1,0 +1,340 @@
+{
+  "plan": {
+    "project": "policies",
+    "slug": "policies",
+    "root": "/project",
+    "environment": "local",
+    "services": [
+      {
+        "key": "default",
+        "name": "default",
+        "address": "service.default",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "d72b0c8f-94b0-440e-a6d7-cbb4179d70d9",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "policies",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "323ff94e-2845-49e3-ada9-a5a4cb40a637",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "default",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "98f8fdfe-2a35-45f6-aa34-b1b76863a555",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "34e6b2b7-132d-40cc-ab0f-2ee0ea8501d4",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "default.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "default.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "always",
+        "name": "always",
+        "address": "service.always",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "always",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "d72b0c8f-94b0-440e-a6d7-cbb4179d70d9",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "policies",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "323ff94e-2845-49e3-ada9-a5a4cb40a637",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "always",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "fc43b6e3-75d3-4038-a196-d098d39de728",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "7afab238-56bc-4b12-aef8-67bd866e086e",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "always.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "always.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "capped",
+        "name": "capped",
+        "address": "service.capped",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure:4",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "d72b0c8f-94b0-440e-a6d7-cbb4179d70d9",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "policies",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "323ff94e-2845-49e3-ada9-a5a4cb40a637",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "capped",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "0aebbb26-ba32-4378-a1f1-794110dc3062",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "7ecd97e0-839b-4846-aa6a-93577fe4630a",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "capped.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "capped.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "once",
+        "name": "once",
+        "address": "service.once",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "no",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "d72b0c8f-94b0-440e-a6d7-cbb4179d70d9",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "policies",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "323ff94e-2845-49e3-ada9-a5a4cb40a637",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "once",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "52e93453-a0de-460b-ae4e-9546a4083b04",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "13943970-c7c2-4e43-abd4-d67165ea6d92",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "once.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "once.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "nightly",
+        "name": "nightly",
+        "address": "service.nightly",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [
+          "echo never runs for cron"
+        ],
+        "cron": "0 2 * * *",
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 3,
+        "restart": "no",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "d72b0c8f-94b0-440e-a6d7-cbb4179d70d9",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "policies",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "323ff94e-2845-49e3-ada9-a5a4cb40a637",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "nightly",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "3add8523-c797-4f5d-a5c8-64ad58caba33",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "3bb488a3-a076-48c5-ae30-679ac5164028",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "nightly.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "nightly.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      }
+    ],
+    "buckets": [],
+    "router": {
+      "key": "railway-router",
+      "port": 80,
+      "routes": [],
+      "canvasUrl": "http://policies.localhost",
+      "canvasSites": [
+        {
+          "host": "policies.localhost",
+          "listen": 80,
+          "external": false
+        }
+      ]
+    },
+    "volumes": [],
+    "off": [],
+    "offRefs": [],
+    "attached": [],
+    "notEmulated": [
+      {
+        "subject": "nightly",
+        "message": "3 replicas: running 1 here, behind the same load-balanced route"
+      }
+    ],
+    "warnings": []
+  },
+  "env": {
+    "stateDir": "/state",
+    "holdPort": null,
+    "feedToken": null,
+    "cpus": 12
+  },
+  "options": {}
+}

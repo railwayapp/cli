@@ -1266,6 +1266,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotenvy"
+version = "0.15.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3607,6 +3613,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 name = "railwayapp"
 version = "5.81.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arboard",
  "async-trait",
@@ -3627,6 +3634,8 @@ dependencies = [
  "derive-new",
  "derive_more",
  "dirs",
+ "dotenvy",
+ "fancy-regex",
  "flate2",
  "fs2",
  "futures 0.3.31",
@@ -3640,6 +3649,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ignore",
+ "indexmap",
  "indicatif",
  "indoc",
  "inquire",
@@ -3653,9 +3663,12 @@ dependencies = [
  "pageant",
  "pastey 0.1.1",
  "pathdiff",
+ "percent-encoding",
+ "phf",
  "portable-pty",
  "rand 0.8.8",
  "ratatui",
+ "rayon",
  "regex",
  "reqwest",
  "reqwest-websocket",
@@ -3669,6 +3682,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "serde_yaml",
+ "sha1 0.10.6",
  "sha2 0.10.9",
  "shlex",
  "similar",
@@ -3685,6 +3699,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tracing",
  "unicode-width 0.2.2",
  "url",
  "vte",
@@ -3877,6 +3892,26 @@ dependencies = [
  "time",
  "unicode-segmentation",
  "unicode-width 0.2.2",
+]
+
+[[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
 ]
 
 [[package]]

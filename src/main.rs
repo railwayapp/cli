@@ -26,10 +26,27 @@ mod exec_context;
 mod gql;
 #[cfg(test)]
 mod help_tests;
+// Project discovery for the local engine; see src/magicpack/PORT.md.
+// The module carries its own scoped `#![allow(dead_code, unused_imports)]`.
+// These clippy lints fire on upstream code as moved; allowed here, not
+// fixed there, so the module can be re-synced verbatim.
+#[allow(
+    clippy::never_loop,
+    clippy::collapsible_if,
+    clippy::needless_late_init,
+    clippy::redundant_closure
+)]
+// Used only by the local engine, which is not built on Windows (commands/stack.rs); it reads Unix file modes.
+#[cfg(not(windows))]
+mod magicpack;
 mod oauth;
 mod resources;
 mod subscription;
 mod table;
+// Railpack parity suite for magicpack (a test module: this crate has no lib target).
+#[cfg(all(test, not(windows)))]
+#[path = "../tests/railpack_parity/mod.rs"]
+mod railpack_parity;
 #[cfg(test)]
 mod testkit;
 pub mod tui_theme;
@@ -89,6 +106,7 @@ commands!(
     shell,
     skills,
     ssh,
+    stack,
     starship,
     status,
     telemetry_cmd(telemetry),
@@ -100,6 +118,7 @@ commands!(
     upgrade,
     usage,
     variable(variables, vars, var),
+    version,
     waf,
     whoami,
     volume,
@@ -253,8 +272,33 @@ async fn main() -> Result<()> {
     }
 
     let raw_os_args: Vec<OsString> = std::env::args_os().collect();
+
+    // The engine and its relay (`railway stack serve|relay`) run in a sandbox that cannot reach Railway's API, and `railway version` is read by programs before
+    // they start one: no update check, no token refresh, no telemetry, nothing printed but their own.
+    if is_offline_invocation(&raw_os_args) {
+        let matches = build_args().get_matches_from(raw_os_args);
+        return match matches.subcommand() {
+            Some(("stack", sub)) => {
+                commands::stack::command(clap::FromArgMatches::from_arg_matches(sub)?).await
+            }
+            Some(("version", sub)) => {
+                commands::version::command(clap::FromArgMatches::from_arg_matches(sub)?).await
+            }
+            _ => Ok(()),
+        };
+    }
+
     let normalized_os_args = scale::normalize_legacy_scale_args(raw_os_args.clone());
     let args = build_args().try_get_matches_from(normalized_os_args);
+    // `railway mcp` through a local dev engine: no update check, token refresh or telemetry.
+    #[cfg(not(windows))]
+    if let Some(dir) = args
+        .as_ref()
+        .ok()
+        .and_then(commands::mcp::through_dev_invocation)
+    {
+        return commands::mcp::through_dev::serve(dir).await;
+    }
     let is_tty = std::io::stdout().is_terminal();
     // Help, version, and parse-error paths are read-only: no staged-binary
     // apply, no background update spawn, no extra latency.
@@ -496,6 +540,30 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Whether the arguments ask for the engine or its relay (`railway stack serve|relay`) or for `railway version`
+/// (help and version flags aside).
+fn is_offline_invocation(raw: &[OsString]) -> bool {
+    let words: Vec<String> = raw
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if words
+        .iter()
+        .any(|w| matches!(w.as_str(), "-h" | "--help" | "-V" | "--version"))
+    {
+        return false;
+    }
+    let mut commands = words
+        .iter()
+        .filter(|w| !w.starts_with('-'))
+        .map(String::as_str);
+    matches!(
+        (commands.next(), commands.next()),
+        (Some("stack"), Some("serve" | "relay")) | (Some("version"), _)
+    )
+}
+
 fn is_code_get_config(cli: &clap::ArgMatches) -> bool {
     matches!(cli.subcommand(), Some(("code", args)) if args.subcommand_name() == Some("get-config"))
 }
@@ -505,6 +573,8 @@ fn command_needs_refresh(cli: &clap::ArgMatches) -> bool {
     const NO_AUTH_COMMANDS: &[&str] = &[
         "login",
         "logout",
+        "stack",
+        "version",
         "completion",
         "changelog",
         "docs",
@@ -599,6 +669,26 @@ mod cli_tests {
             assert_subcommand(&["cdn", "status"], "cdn");
             assert_subcommand(&["waf", "under-attack", "status"], "waf");
             assert_subcommand(&["tcp-proxy", "list"], "tcp-proxy");
+        }
+
+        // The engine, its relay and `version` never wait on an update check or a token refresh.
+        #[test]
+        fn engine_and_version_skip_railways_api() {
+            let offline = |words: &[&str]| {
+                let raw: Vec<OsString> = std::iter::once("railway")
+                    .chain(words.iter().copied())
+                    .map(OsString::from)
+                    .collect();
+                is_offline_invocation(&raw)
+            };
+            assert!(offline(&["stack", "serve", "--version-json"]));
+            assert!(!offline(&["dev", "serve"]));
+            assert!(offline(&["stack", "serve", "--dir", "/w/app"]));
+            assert!(offline(&["stack", "relay"]));
+            assert!(offline(&["version", "--json"]));
+            assert!(!offline(&["stack", "up"]));
+            assert!(!offline(&["stack", "exec", "web", "--", "serve"]));
+            assert!(!offline(&["dev", "up"]));
         }
 
         #[test]

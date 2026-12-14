@@ -545,7 +545,7 @@ fn inject_link_context(
 /// several for a JSON-RPC batch (protocol ≤2025-03-26 allows top-level
 /// arrays), none for notifications. Error paths must answer every id or the
 /// harness waits forever.
-fn ids_of(msg: &JsonValue) -> Vec<JsonValue> {
+pub(super) fn ids_of(msg: &JsonValue) -> Vec<JsonValue> {
     match msg {
         JsonValue::Array(items) => items
             .iter()

@@ -1,0 +1,70 @@
+{
+  "project": {
+    "name": "policies",
+    "resources": [
+      {
+        "address": "service.default",
+        "type": "service",
+        "name": "default",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        }
+      },
+      {
+        "address": "service.always",
+        "type": "service",
+        "name": "always",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "deploy": {
+          "restartPolicyType": "ALWAYS"
+        }
+      },
+      {
+        "address": "service.capped",
+        "type": "service",
+        "name": "capped",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "deploy": {
+          "restartPolicyType": "ON_FAILURE",
+          "restartPolicyMaxRetries": 4
+        }
+      },
+      {
+        "address": "service.once",
+        "type": "service",
+        "name": "once",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "deploy": {
+          "restartPolicyType": "NEVER"
+        }
+      },
+      {
+        "address": "service.nightly",
+        "type": "service",
+        "name": "nightly",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "deploy": {
+          "cronSchedule": "0 2 * * *",
+          "preDeployCommand": [
+            "echo never runs for cron"
+          ],
+          "numReplicas": 3
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

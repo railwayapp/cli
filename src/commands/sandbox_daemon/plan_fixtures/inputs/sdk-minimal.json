@@ -1,0 +1,32 @@
+{
+  "project": {
+    "name": "minimal-web",
+    "resources": [
+      {
+        "address": "service.web",
+        "type": "service",
+        "kind": "github",
+        "name": "web",
+        "source": {
+          "type": "github",
+          "repo": "acme/minimal-web",
+          "branch": "main"
+        },
+        "build": {
+          "buildCommand": "pnpm build"
+        },
+        "deploy": {
+          "startCommand": "pnpm start",
+          "healthcheckPath": "/health"
+        },
+        "variables": {
+          "NODE_ENV": {
+            "type": "literal",
+            "value": "production"
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

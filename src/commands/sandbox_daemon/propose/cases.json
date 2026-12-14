@@ -1,0 +1,145 @@
+{
+  "cases": [
+    {
+      "id": "s11z-node",
+      "dirName": "s11z-node",
+      "files": {
+        "package.json": "{\n  \"name\": \"s11z-node\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"start\": \"node server.js\"\n  }\n}\n",
+        "server.js": "const http = require(\"node:http\");\nhttp.createServer((req, res) => {\n  if (req.url === \"/health\") return res.end(\"ok\");\n  res.setHeader(\"content-type\", \"application/json\");\n  res.end(JSON.stringify({ hello: \"s11\" }));\n}).listen(process.env.PORT || 3000);\n"
+      }
+    },
+    {
+      "id": "s11z-notes",
+      "dirName": "s11z-notes",
+      "files": {
+        "package.json": "{\n  \"name\": \"s11z-notes\",\n  \"private\": true,\n  \"workspaces\": [\n    \"apps/*\"\n  ]\n}\n",
+        "apps/api/package.json": "{\n  \"name\": \"@s11z/api\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"start\": \"node server.js\"\n  },\n  \"dependencies\": {\n    \"pg\": \"^8.13.0\"\n  }\n}\n",
+        "apps/api/server.js": "const http = require(\"node:http\");\nconst { Pool } = require(\"pg\");\nconst pool = new Pool({ connectionString: process.env.DATABASE_URL });\nconst ready = pool.query(\"create table if not exists notes (id serial primary key, body text not null)\");\nhttp.createServer(async (req, res) => {\n  if (req.url === \"/health\") return res.end(\"ok\");\n  await ready;\n  if (req.method === \"POST\") {\n    let body = \"\";\n    for await (const chunk of req) body += chunk;\n    await pool.query(\"insert into notes (body) values ($1)\", [body]);\n  }\n  res.setHeader(\"content-type\", \"application/json\");\n  res.end(JSON.stringify((await pool.query(\"select body from notes order by id\")).rows.map(row => row.body)));\n}).listen(process.env.PORT || 3001);\n",
+        "apps/web/package.json": "{\n  \"name\": \"@s11z/web\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"start\": \"node server.js\"\n  }\n}\n",
+        "apps/web/server.js": "const http = require(\"node:http\");\nhttp.createServer(async (req, res) => {\n  if (req.url === \"/health\") return res.end(\"ok\");\n  const notes = await (await fetch(process.env.API_URL + \"/notes\")).json();\n  res.setHeader(\"content-type\", \"text/html\");\n  res.end(\"<h1>Notes</h1><ul>\" + notes.map(note => \"<li>\" + note + \"</li>\").join(\"\") + \"</ul>\");\n}).listen(process.env.PORT || 3000);\n"
+      }
+    },
+    {
+      "id": "s11z-docker",
+      "dirName": "s11z-docker",
+      "files": {
+        "Dockerfile": "FROM python:3.12-slim\nWORKDIR /app\nCOPY app.py .\nEXPOSE 8000\nCMD [\"python\", \"app.py\"]\n",
+        "app.py": "from http.server import BaseHTTPRequestHandler, HTTPServer\n\n\nclass Handler(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b\"hello from s11 docker\")\n\n\nHTTPServer((\"\", 8000), Handler).serve_forever()\n"
+      }
+    },
+    {
+      "id": "s11z-guest-empty",
+      "dirName": "s11z-guest",
+      "files": {}
+    },
+    {
+      "id": "s11z-guest",
+      "dirName": "s11z-guest",
+      "files": {
+        "package.json": "{\n  \"name\": \"s11z-guest\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"start\": \"node server.js\"\n  },\n  \"dependencies\": {\n    \"pg\": \"^8.13.0\"\n  }\n}\n",
+        "server.js": "const http = require(\"node:http\");\nconst { Pool } = require(\"pg\");\nconst pool = new Pool({ connectionString: process.env.DATABASE_URL });\nlet made;\n// Asked when first needed, and again after a failure: the database may come up after this does.\nconst ready = () => (made ??= pool.query(\"create table if not exists entries (id serial primary key, name text not null)\").catch(error => { made = undefined; throw error; }));\nhttp.createServer(async (req, res) => {\n  if (req.url === \"/health\") return res.end(\"ok\");\n  try {\n    await ready();\n    if (req.method === \"POST\") {\n      let body = \"\";\n      for await (const chunk of req) body += chunk;\n      await pool.query(\"insert into entries (name) values ($1)\", [new URLSearchParams(body).get(\"name\") || \"anonymous\"]);\n    }\n    const rows = (await pool.query(\"select name from entries order by id desc\")).rows;\n    res.setHeader(\"content-type\", \"text/html\");\n    res.end(\"<h1>Guestbook</h1><ul>\" + rows.map(row => \"<li>\" + row.name + \"</li>\").join(\"\") + \"</ul>\");\n  } catch (error) {\n    res.statusCode = 500;\n    res.end(\"guestbook: \" + (error.code || \"\") + \" \" + error.message);\n  }\n}).listen(process.env.PORT || 3000);\n"
+      }
+    },
+    {
+      "id": "x-python",
+      "dirName": "x-python",
+      "files": {
+        "requirements.txt": "Flask==3.0.0\npsycopg2-binary>=2.9\n  redis\n# comment\n",
+        "app.py": "import os\nfrom flask import Flask\napp = Flask(__name__)\nDB = os.environ.get(\"DATABASE_URL\")\nSECRET = os.getenv(\"SECRET_KEY\")\nR = os.environ[\"REDIS_URL\"]\n@app.route(\"/healthz\")\ndef h():\n    return \"ok\"\nif __name__ == \"__main__\":\n    app.run(port=5000)\n"
+      }
+    },
+    {
+      "id": "x-go",
+      "dirName": "x-go",
+      "files": {
+        "go.mod": "module example.com/x\n\ngo 1.22\n\nrequire (\n\tgithub.com/jackc/pgx/v5 v5.5.0\n\tgithub.com/redis/go-redis/v9 v9.0.0\n)\n",
+        "main.go": "package main\nimport (\"net/http\"; \"os\")\nfunc main() {\n  _ = os.Getenv(\"REDIS_URL\")\n  _ = os.Getenv(\"STRIPE_KEY\")\n  http.ListenAndServe(\":9090\", nil)\n}\n"
+      }
+    },
+    {
+      "id": "x-compose",
+      "dirName": "x-compose",
+      "files": {
+        "package.json": "{\n  \"name\": \"@acme/Worker Thing\",\n  \"scripts\": {\n    \"start\": \"node index.js && echo done\"\n  }\n}",
+        "index.js": "setInterval(() => console.log(process.env.QUEUE_NAME, process.env['NODE_ENV'], process.env.RAILWAY_X), 1000);\n",
+        "docker-compose.yml": "services:\n  db:\n    image: postgres:16\n  cache:\n    image: \"redis:7-alpine\"\n  m:\n    image: docker.io/library/mongo:7\n  q:\n    image: rabbitmq:3\n",
+        "deploy/compose.prod.yaml": "services:\n  s:\n    image: mysql:8 # pinned\n"
+      }
+    },
+    {
+      "id": "x-bun-mysql",
+      "dirName": "x-bun-mysql",
+      "files": {
+        "package.json": "{\"name\":\"bunny\",\"main\":\"server.ts\",\"dependencies\":{\"mysql2\":\"^3\"}}",
+        "bun.lockb": "",
+        "server.ts": "const url = process.env.DATABASE_URL;\nconst port = 3000;\nBun.serve({ port, fetch() { return new Response('ok'); } });\n"
+      }
+    },
+    {
+      "id": "x-pnpm",
+      "dirName": "x-pnpm",
+      "files": {
+        "package.json": "{\"name\":\"mono\"}",
+        "pnpm-workspace.yaml": "packages:\n  - 'apps/*'\n  - \"packages/*\"\n  - '!**/test/**'\n",
+        "pnpm-lock.yaml": "lockfileVersion: 9\n",
+        "packages/lib/package.json": "{\"name\":\"@mono/lib\",\"main\":\"index.js\"}",
+        "packages/lib/index.js": "module.exports = 1;\n",
+        "packages/util/package.json": "{\"name\":\"@mono/util\"}",
+        "apps/api/package.json": "{\"name\":\"@mono/api\",\"scripts\":{\"start\":\"tsx src/main.ts\"},\"dependencies\":{\"ioredis\":\"5\",\"mongoose\":\"8\"}}",
+        "apps/api/Procfile": "release: echo\nweb: node dist/main.js  \n",
+        "apps/api/src/main.ts": "import express from 'express';\nconst app = express();\napp.get('/api/health', (_q, s) => s.send('ok'));\nconst m = process.env.MONGODB_URI;\napp.listen(process.env.PORT);\n",
+        "apps/web/package.json": "{\"name\":\"@mono/web\",\"scripts\":{\"start\":\"next start\"},\"dependencies\":{\"next\":\"14\"}}",
+        "apps/web/app/page.tsx": "export default function P() { return fetch(process.env.NEXT_PUBLIC_API_URL + process.env.API_HOST + process.env.API_URL + process.env.API_PUBLIC_URL); }\nconst a = [process.env.A1, process.env.B2, process.env.C3, process.env.D4, process.env.E5, process.env.F6, process.env.G7, process.env.H8, process.env.I9, process.env.J10];\n",
+        "apps/db/package.json": "{\"name\":\"db\",\"scripts\":{\"start\":\"node migrate.js\"}}",
+        "apps/db/migrate.js": "require('pg');\n",
+        "apps/new/package.json": "{\"name\":\"new\",\"scripts\":{\"start\":\"node x.js\"}}",
+        "apps/new/x.js": "console.log(import.meta.env.VITE_THING, Deno.env.get('DENO_THING'), Bun.env.BUN_THING)\n"
+      }
+    },
+    {
+      "id": "x-rust-ruby",
+      "dirName": "x-rust-ruby",
+      "files": {
+        "svc/Cargo.toml": "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n\n[dependencies]\naxum = \"0.7\"\ntokio-postgres = \"0.7\"\n",
+        "svc/src/main.rs": "use axum::Router;\nfn main() { let _ = std::env::var(\"DATABASE_URL\"); let _ = std::env::var(\"PORT\"); }\n",
+        "site/Gemfile": "source 'https://rubygems.org'\ngem 'sinatra'\ngem \"redis\", \"~> 5\"\n",
+        "site/app.rb": "require 'sinatra'\nget('/ping') { ENV.fetch('SITE_TOKEN') + ENV['REDIS_URL'] }\n",
+        "py/pyproject.toml": "[project]\nname = \"py\"\ndependencies = [\"fastapi>=0.1\", \"uvicorn[standard]\", 'asyncpg']\n",
+        "py/main.py": "from fastapi import FastAPI\napp = FastAPI()\n"
+      }
+    },
+    {
+      "id": "x-library-only",
+      "dirName": "x-library-only",
+      "files": {
+        "package.json": "{\"name\":\"just-a-lib\",\"version\":\"1.0.0\"}",
+        "README.md": "hello\n",
+        "lib.js": "module.exports = () => process.env.SOME_SETTING;\n"
+      }
+    },
+    {
+      "id": "x-has-file",
+      "dirName": "x-has-file",
+      "files": {
+        "package.json": "{\"name\":\"has-file\",\"scripts\":{\"start\":\"node server.js\"}}",
+        "server.js": "require('http').createServer(() => {}).listen(4000);\n",
+        ".railway/railway.mjs": "export default {};\n"
+      }
+    },
+    {
+      "id": "x-top-collide",
+      "dirName": "x-top-collide",
+      "files": {
+        "Dockerfile": "FROM node:20\nCMD node a.js\n",
+        "a.js": "process.env.WEB_URL; require('http').createServer().listen(8080)\n",
+        "web/package.json": "{\"scripts\":{\"start\":\"node w.js\"}}",
+        "web/w.js": "const port = process.env.PORT; fetch(process.env.APP_2_URL)\n",
+        "Z.js": "x\n",
+        "_u.js": "x\n",
+        ".env.example": "FOO=1\n",
+        "node_modules/x/package.json": "{\"scripts\":{\"start\":\"node x\"}}",
+        ".hidden/package.json": "{\"scripts\":{\"start\":\"node x\"}}"
+      }
+    }
+  ]
+}

@@ -26,7 +26,10 @@ pub use compiler::{
 };
 pub use engine::{NativeRun, enforce_project_pin, run as run_native};
 #[allow(dead_code)]
-pub use eval::{EvalContext, EvaluatedFile, evaluate_file, evaluate_file_with_context};
+pub use eval::{
+    EvalContext, EvaluatedFile, NodeRun, evaluate_file, evaluate_file_with_context,
+    evaluate_file_with_run,
+};
 #[allow(dead_code)]
 pub use graph::{
     RAILWAY_GRAPH_VERSION, RailwayGraph, VariablePolicyReport, format_variable_policy_line,

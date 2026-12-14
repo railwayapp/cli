@@ -1,7 +1,9 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -29,6 +31,10 @@ pub struct EvaluatedFile {
     pub graph: RailwayGraph,
     pub partial: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
+    /// What the evaluation printed, as it printed it (its objects in the order the file wrote them).
+    /// Read by the local engine, which is not built on Windows.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub output: String,
 }
 
 /// Linked project + command, matching the JSON the legacy TS runner sent as `context`.
@@ -97,6 +103,46 @@ pub fn evaluate_file(file: &Path) -> Result<EvaluatedFile> {
 }
 
 pub fn evaluate_file_with_context(file: &Path, ctx: &EvalContext) -> Result<EvaluatedFile> {
+    evaluate_file_with_lend(file, ctx, None)
+}
+
+/// [`evaluate_file_with_context`], with the `railway` package LENT to a JavaScript or TypeScript file whose own
+/// resolution finds none (`lend` is that package's `package.json`): a resolve hook in the evaluating `node` answers
+/// `railway` and `railway/...` from there only after the file's own resolution failed, and a load hook reads
+/// `.railway/railway.{ts,js}` as an ES module whatever the repository's package.json says. Nothing is installed into the
+/// repository.
+///
+/// `railway/iac` asks the CLI that evaluates it for its version (`$_ --version`, 5.42.1 or newer); the evaluating
+/// child is told this CLI (`cli`, else this executable).
+pub fn evaluate_file_with_lend(
+    file: &Path,
+    ctx: &EvalContext,
+    lend: Option<(&Path, Option<&Path>)>,
+) -> Result<EvaluatedFile> {
+    evaluate_file_with_run(file, ctx, lend, None)
+}
+
+/// How a caller has `node` started for a JavaScript or TypeScript file, in place of `node` with this process's whole
+/// environment and no limits. Made by the local engine, which is not built on Windows.
+#[cfg_attr(windows, allow(dead_code))]
+pub struct NodeRun<'a> {
+    /// `node`, as a command whose environment the caller has made; the evaluator adds only its own variables.
+    pub command: &'a dyn Fn() -> Command,
+    /// Flags for node before the evaluator's own (its permission model's, say).
+    pub flags: Vec<String>,
+    /// Node strips TypeScript's types by itself: `--experimental-strip-types` is left out.
+    pub strips_types: bool,
+    /// How long the evaluation may take before it is stopped.
+    pub timeout: Option<Duration>,
+}
+
+/// [`evaluate_file_with_lend`], with node started as `run` says (JavaScript and TypeScript only).
+pub fn evaluate_file_with_run(
+    file: &Path,
+    ctx: &EvalContext,
+    lend: Option<(&Path, Option<&Path>)>,
+    run: Option<&NodeRun>,
+) -> Result<EvaluatedFile> {
     let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let context_json = ctx.to_json().to_string();
     let ext = file
@@ -104,10 +150,12 @@ pub fn evaluate_file_with_context(file: &Path, ctx: &EvalContext) -> Result<Eval
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let payload = match ext.as_str() {
+    let (payload, output) = match ext.as_str() {
         "py" => evaluate_python(&file, &context_json)?,
         "go" => evaluate_go(&file, &context_json)?,
-        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => evaluate_javascript(&file, &context_json)?,
+        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => {
+            evaluate_javascript(&file, &context_json, lend, run)?
+        }
         other => bail!("Unsupported IaC file extension: .{other}"),
     };
     let partial = parse_partial_name(payload.get("partial").and_then(Value::as_str))
@@ -125,6 +173,7 @@ pub fn evaluate_file_with_context(file: &Path, ctx: &EvalContext) -> Result<Eval
         graph,
         partial,
         diagnostics,
+        output,
     })
 }
 
@@ -178,7 +227,7 @@ fn with_eval_context(command: &mut Command, context_json: &str) {
     command.env("RAILWAY_IAC_CONTEXT", context_json);
 }
 
-fn evaluate_python(file: &Path, context_json: &str) -> Result<Value> {
+fn evaluate_python(file: &Path, context_json: &str) -> Result<(Value, String)> {
     let script = r#"
 import importlib.util, inspect, json, os, sys
 path = sys.argv[1]
@@ -236,7 +285,7 @@ print(json.dumps({"partial": partial, "project": project}, default=str))
     decode_eval_output("python3", &output)
 }
 
-fn evaluate_go(file: &Path, context_json: &str) -> Result<Value> {
+fn evaluate_go(file: &Path, context_json: &str) -> Result<(Value, String)> {
     let dir = file
         .parent()
         .context("Go IaC file has no parent directory")?;
@@ -379,7 +428,50 @@ func main() {{
     )
 }
 
-fn evaluate_javascript(file: &Path, context_json: &str) -> Result<Value> {
+/// The lend's hooks, registered by `--import` in the evaluating child.
+const LEND_HOOK: &str = r#"
+const lent = process.env.RAILWAY_IAC_LENT;
+export async function resolve(specifier, context, nextResolve) {
+  try {
+    return await nextResolve(specifier, context);
+  } catch (error) {
+    if (lent && (specifier === "railway" || specifier.startsWith("railway/")) && error && error.code === "ERR_MODULE_NOT_FOUND") return nextResolve(specifier, { ...context, parentURL: lent });
+    throw error;
+  }
+}
+export async function load(url, context, nextLoad) {
+  // The CLI imports the file with a `?t=` query (a fresh import each time): read past it.
+  const own = /\/\.railway\/railway\.(ts|js)(\?[^/]*)?$/.exec(url);
+  return nextLoad(url, own ? { ...context, format: own[1] === "ts" ? "module-typescript" : "module" } : context);
+}
+"#;
+
+fn lend_register() -> String {
+    let encode = |text: &str| -> String {
+        let mut out = String::new();
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    };
+    let hook = format!("data:text/javascript,{}", encode(LEND_HOOK));
+    let register = format!(
+        "import {{ register }} from \"node:module\"; register({});",
+        serde_json::to_string(&hook).unwrap_or_default()
+    );
+    format!("data:text/javascript,{}", encode(&register))
+}
+
+fn evaluate_javascript(
+    file: &Path,
+    context_json: &str,
+    lend: Option<(&Path, Option<&Path>)>,
+    run: Option<&NodeRun>,
+) -> Result<(Value, String)> {
     let script = r#"
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -435,10 +527,32 @@ const project = typeof exported === "function" ? await exported(ctx, projectFact
 const graph = project && typeof project === "object" && "to_graph" in project ? project.to_graph() : project;
 process.stdout.write(JSON.stringify({ partial, project: graph }));
 "#;
-    let mut command = Command::new("node");
+    let mut command = run.map_or_else(|| Command::new("node"), |run| (run.command)());
+    if let Some(run) = run {
+        command.args(&run.flags);
+    }
+    if !run.is_some_and(|run| run.strips_types) {
+        command.arg("--experimental-strip-types");
+    }
+    command.arg("--disable-warning=ExperimentalWarning");
+    if let Some((lend, cli)) = lend {
+        command.args(["--import".to_string(), lend_register()]);
+        // The CLI named, else the one the shell said started this process (`$_`), else this executable.
+        if let Some(cli) = cli.map(Path::to_path_buf).or_else(|| {
+            if std::env::var_os("_").is_some() {
+                None
+            } else {
+                std::env::current_exe().ok()
+            }
+        }) {
+            command.env("_", cli);
+        }
+        let url = url::Url::from_file_path(lend)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("file://{}", lend.display()));
+        command.env("RAILWAY_IAC_LENT", url);
+    }
     command.args([
-        "--experimental-strip-types",
-        "--disable-warning=ExperimentalWarning",
         "--input-type=module",
         "-e",
         script,
@@ -449,10 +563,63 @@ process.stdout.write(JSON.stringify({ partial, project: graph }));
     if let Some(modules) = nearest_node_modules(file) {
         command.env("NODE_PATH", modules);
     }
-    let output = command
-        .output()
-        .context("Failed to run node to evaluate the IaC file")?;
+    let output = match run.and_then(|run| run.timeout) {
+        Some(limit) => output_within(&mut command, limit),
+        None => command.output().map_err(anyhow::Error::from),
+    }
+    .context("Failed to run node to evaluate the IaC file")?;
     decode_eval_output("node", &output)
+}
+
+/// `command`'s output, the program stopped (and an error) when it runs past `limit`.
+fn output_within(command: &mut Command, limit: Duration) -> Result<std::process::Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                // A read error leaves what was read: the output is only shown to say what went wrong.
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            bail!(
+                "it did not finish within {} seconds, and was stopped",
+                limit.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 fn nearest_node_modules(start: &Path) -> Option<PathBuf> {
@@ -465,7 +632,7 @@ fn nearest_node_modules(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn decode_eval_output(runtime: &str, output: &std::process::Output) -> Result<Value> {
+fn decode_eval_output(runtime: &str, output: &std::process::Output) -> Result<(Value, String)> {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !output.status.success() {
@@ -474,9 +641,10 @@ fn decode_eval_output(runtime: &str, output: &std::process::Output) -> Result<Va
         }
         bail!("{runtime} failed to evaluate IaC file.\n{stderr}\n{stdout}");
     }
-    serde_json::from_str(&stdout).with_context(|| {
+    let value = serde_json::from_str(&stdout).with_context(|| {
         format!("{runtime} returned non-JSON output.\nstdout:\n{stdout}\nstderr:\n{stderr}")
-    })
+    })?;
+    Ok((value, stdout))
 }
 
 fn missing_authoring_package_help(runtime: &str, stderr: &str, stdout: &str) -> Option<String> {

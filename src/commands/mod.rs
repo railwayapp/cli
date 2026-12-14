@@ -53,12 +53,16 @@ pub mod redis;
 pub mod restart;
 pub mod run;
 pub mod sandbox;
+// The local engine behind `railway stack`: Unix sockets, macOS and Linux only (see stack.rs).
+#[cfg(not(windows))]
+pub mod sandbox_daemon;
 pub mod scale;
 pub mod service;
 pub mod setup;
 pub mod shell;
 pub mod skills;
 pub mod ssh;
+pub mod stack;
 pub mod starship;
 pub mod status;
 pub mod tcp_proxy;
@@ -70,6 +74,7 @@ pub mod up;
 pub mod upgrade;
 pub mod usage;
 pub mod variable;
+pub mod version;
 pub mod volume;
 pub mod waf;
 pub mod whoami;

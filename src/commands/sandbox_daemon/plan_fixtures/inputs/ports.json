@@ -1,0 +1,81 @@
+{
+  "project": {
+    "name": "ports",
+    "resources": [
+      {
+        "address": "service.explicit",
+        "type": "service",
+        "name": "explicit",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "variables": {
+          "PORT": {
+            "type": "literal",
+            "value": "3000"
+          }
+        },
+        "deploy": {
+          "healthcheckPath": "/"
+        }
+      },
+      {
+        "address": "service.domain",
+        "type": "service",
+        "name": "domain",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "networking": {
+          "customDomains": {
+            "a.example.com": {
+              "port": 9000
+            }
+          }
+        }
+      },
+      {
+        "address": "service.plain",
+        "type": "service",
+        "name": "plain",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "deploy": {
+          "healthcheckPath": "/"
+        }
+      },
+      {
+        "address": "service.fn",
+        "type": "service",
+        "name": "fn",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "kind": "function",
+        "deploy": {
+          "startCommand": "./run.sh abc"
+        }
+      },
+      {
+        "address": "service.tcp",
+        "type": "service",
+        "name": "tcp",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "networking": {
+          "tcpProxies": {
+            "7777": {}
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "kind": "railway.state",
+  "updatedAt": "2026-12-04T21:00:00.000Z",
+  "project": "launchpad",
+  "instance": "sidecar",
+  "slug": "launchpad-sidecar",
+  "environment": "local",
+  "phase": "up",
+  "overall": "ready",
+  "slice": {
+    "running": 3,
+    "total": 7,
+    "off": [
+      "web",
+      "worker",
+      "hello",
+      "heartbeat"
+    ],
+    "only": [
+      "api"
+    ]
+  },
+  "services": [
+    {
+      "name": "api",
+      "key": "api",
+      "kind": "service",
+      "source": "railpack ./apps/api",
+      "state": "healthy",
+      "replicas": {
+        "wanted": 2,
+        "declared": 3,
+        "running": 2,
+        "healthy": 2
+      },
+      "healthcheck": "/health",
+      "publicUrl": "https://api-abc.up.railway-develop.app",
+      "privateDomain": "api.railway.internal",
+      "volumes": [],
+      "dependsOn": [
+        "db",
+        "cache"
+      ],
+      "refs": [
+        {
+          "variable": "DATABASE_URL",
+          "target": "db",
+          "output": "DATABASE_URL"
+        },
+        {
+          "variable": "REDIS_URL",
+          "target": "cache",
+          "output": "REDIS_URL"
+        },
+        {
+          "variable": "BUCKET_NAME",
+          "target": "uploads",
+          "output": "BUCKET"
+        },
+        {
+          "variable": "BUCKET_ENDPOINT",
+          "target": "uploads",
+          "output": "ENDPOINT"
+        },
+        {
+          "variable": "WEB_ORIGIN",
+          "target": "web",
+          "output": "RAILWAY_PUBLIC_DOMAIN"
+        },
+        {
+          "variable": "HELLO_URL",
+          "target": "hello",
+          "output": "RAILWAY_PRIVATE_DOMAIN"
+        }
+      ]
+    },
+    {
+      "name": "db",
+      "key": "db",
+      "kind": "database",
+      "engine": "postgres",
+      "source": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+      "image": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+      "state": "healthy",
+      "replicas": {
+        "wanted": 1,
+        "declared": 1,
+        "running": 1,
+        "healthy": 1
+      },
+      "healthcheck": "ready probe",
+      "privateDomain": "db.railway.internal",
+      "address": "postgresql://postgres:•••@localhost:5432/railway",
+      "volumes": [
+        {
+          "name": "db-data",
+          "mountPath": "/var/lib/postgresql/data",
+          "source": "fork",
+          "hostPath": "/data/postgres"
+        }
+      ],
+      "dependsOn": [],
+      "refs": []
+    },
+    {
+      "name": "cache",
+      "key": "cache",
+      "kind": "database",
+      "engine": "redis",
+      "source": "railwayapp/redis:8.2",
+      "state": "healthy",
+      "replicas": {
+        "wanted": 1,
+        "declared": 1,
+        "running": 1,
+        "healthy": 1
+      },
+      "volumes": [
+        {
+          "name": "cache-data",
+          "mountPath": "/bitnami",
+          "source": "volume"
+        }
+      ],
+      "dependsOn": [],
+      "refs": []
+    },
+    {
+      "name": "web",
+      "key": "web",
+      "kind": "service",
+      "source": "",
+      "state": "off",
+      "replicas": {
+        "wanted": 0,
+        "declared": 1,
+        "running": 0,
+        "healthy": 0
+      },
+      "volumes": [],
+      "dependsOn": [],
+      "refs": []
+    },
+    {
+      "name": "worker",
+      "key": "worker",
+      "kind": "service",
+      "source": "",
+      "state": "off",
+      "replicas": {
+        "wanted": 0,
+        "declared": 1,
+        "running": 0,
+        "healthy": 0
+      },
+      "volumes": [],
+      "dependsOn": [],
+      "refs": []
+    },
+    {
+      "name": "hello",
+      "key": "hello",
+      "kind": "function",
+      "source": "",
+      "state": "off",
+      "replicas": {
+        "wanted": 0,
+        "declared": 1,
+        "running": 0,
+        "healthy": 0
+      },
+      "volumes": [],
+      "dependsOn": [],
+      "refs": []
+    },
+    {
+      "name": "heartbeat",
+      "key": "heartbeat",
+      "kind": "function",
+      "source": "",
+      "cron": "*/5 * * * *",
+      "state": "off",
+      "replicas": {
+        "wanted": 0,
+        "declared": 1,
+        "running": 0,
+        "healthy": 0
+      },
+      "volumes": [],
+      "dependsOn": [],
+      "refs": []
+    }
+  ],
+  "buckets": [
+    {
+      "name": "uploads",
+      "bucket": "uploads-local",
+      "state": "healthy"
+    }
+  ],
+  "canvasUrl": "https://canvas-abc.up.railway-develop.app",
+  "warnings": []
+}

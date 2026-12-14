@@ -1,0 +1,342 @@
+{
+  "plan": {
+    "project": "background-workers",
+    "slug": "background-workers",
+    "root": "/reference/test/fixtures/sdk-examples",
+    "environment": "local",
+    "services": [
+      {
+        "key": "queue",
+        "name": "queue",
+        "address": "database.queue",
+        "kind": "database",
+        "engine": "redis",
+        "image": "railwayapp/redis:8.2",
+        "preDeploy": [],
+        "port": 6379,
+        "healthcheck": {
+          "test": "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG",
+          "timeoutSec": 120
+        },
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "user": "0:0",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "5dcf26e4-eff3-45d0-ae95-220790f5a1a1",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "background-workers",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b7abcdb2-6fc4-4441-af29-534492fd58be",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "queue",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "9bf48772-6f14-429b-a4a6-04d76e82b14a",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "ed634c68-11a5-488a-a69e-56c63f543d52",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "queue.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_DOMAIN": {
+            "value": "localhost",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_PORT": {
+            "value": "6379",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_APPLICATION_PORT": {
+            "value": "6379",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "queue-data",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/bitnami",
+            "origin": "railway"
+          },
+          "REDISHOST": {
+            "value": "queue.railway.internal",
+            "origin": "database"
+          },
+          "REDISPORT": {
+            "value": "6379",
+            "origin": "database"
+          },
+          "REDISUSER": {
+            "value": "default",
+            "origin": "database"
+          },
+          "REDIS_PASSWORD": {
+            "value": "secret-for-queue.REDIS_PASSWORD",
+            "origin": "generated",
+            "masked": "•••"
+          },
+          "REDISPASSWORD": {
+            "value": "secret-for-queue.REDIS_PASSWORD",
+            "origin": "database",
+            "masked": "•••"
+          },
+          "REDIS_URL": {
+            "value": "redis://default:secret-for-queue.REDIS_PASSWORD@queue.railway.internal:6379",
+            "origin": "database",
+            "masked": "redis://default:•••@queue.railway.internal:6379"
+          },
+          "REDIS_PUBLIC_URL": {
+            "value": "redis://default:secret-for-queue.REDIS_PASSWORD@localhost:6379",
+            "origin": "database",
+            "masked": "redis://default:•••@localhost:6379"
+          }
+        },
+        "privateDomain": "queue.railway.internal",
+        "tcp": [
+          {
+            "internal": 6379,
+            "host": 6379
+          }
+        ],
+        "volumes": [
+          {
+            "volume": "queue-data",
+            "mountPath": "/bitnami"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "worker",
+        "name": "worker",
+        "address": "service.worker",
+        "kind": "code",
+        "image": "local/background-workers-worker:latest",
+        "build": {
+          "context": "/clones/acme/background-workers",
+          "builder": "railpack",
+          "buildCommand": "pnpm build",
+          "startCommand": "pnpm worker:start",
+          "tag": "local/background-workers-worker:latest",
+          "clone": {
+            "repo": "acme/background-workers",
+            "branch": "main",
+            "directory": "/clones/acme/background-workers"
+          }
+        },
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 2,
+        "declaredReplicas": 4,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "5dcf26e4-eff3-45d0-ae95-220790f5a1a1",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "background-workers",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b7abcdb2-6fc4-4441-af29-534492fd58be",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "worker",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "184f4000-0850-43ea-a6f0-f735b98cd385",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "254f9bbd-9c5c-4245-a4ac-7dea8b27cb5a",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "worker.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          },
+          "QUEUE_URL": {
+            "value": "redis://default:secret-for-queue.REDIS_PASSWORD@queue.railway.internal:6379",
+            "origin": "config",
+            "detail": "queue.REDIS_URL",
+            "masked": "redis://default:•••@queue.railway.internal:6379"
+          },
+          "WORKER_CONCURRENCY": {
+            "value": "8",
+            "origin": "config"
+          }
+        },
+        "privateDomain": "worker.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [
+          "queue"
+        ],
+        "refs": [
+          {
+            "variable": "QUEUE_URL",
+            "target": "queue",
+            "output": "REDIS_URL"
+          }
+        ]
+      },
+      {
+        "key": "scheduler",
+        "name": "scheduler",
+        "address": "service.scheduler",
+        "kind": "code",
+        "image": "local/background-workers-scheduler:latest",
+        "build": {
+          "context": "/clones/acme/background-workers",
+          "builder": "railpack",
+          "buildCommand": "pnpm build",
+          "startCommand": "pnpm jobs:nightly",
+          "tag": "local/background-workers-scheduler:latest",
+          "clone": {
+            "repo": "acme/background-workers",
+            "branch": "main",
+            "directory": "/clones/acme/background-workers"
+          }
+        },
+        "preDeploy": [],
+        "cron": "0 2 * * *",
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "no",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "5dcf26e4-eff3-45d0-ae95-220790f5a1a1",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "background-workers",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b7abcdb2-6fc4-4441-af29-534492fd58be",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "scheduler",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "67f047ba-de44-49a9-a7e2-c92507f06373",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "647ff326-7f1e-4ad4-ac22-48ae58c649c7",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "scheduler.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          },
+          "QUEUE_URL": {
+            "value": "redis://default:secret-for-queue.REDIS_PASSWORD@queue.railway.internal:6379",
+            "origin": "config",
+            "detail": "queue.REDIS_URL",
+            "masked": "redis://default:•••@queue.railway.internal:6379"
+          }
+        },
+        "privateDomain": "scheduler.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [
+          "queue"
+        ],
+        "refs": [
+          {
+            "variable": "QUEUE_URL",
+            "target": "queue",
+            "output": "REDIS_URL"
+          }
+        ]
+      }
+    ],
+    "buckets": [],
+    "router": {
+      "key": "railway-router",
+      "port": 80,
+      "routes": [],
+      "canvasUrl": "http://background-workers.localhost",
+      "canvasSites": [
+        {
+          "host": "background-workers.localhost",
+          "listen": 80,
+          "external": false
+        }
+      ]
+    },
+    "volumes": [
+      "queue-data"
+    ],
+    "off": [],
+    "offRefs": [],
+    "attached": [],
+    "notEmulated": [
+      {
+        "subject": "worker",
+        "message": "4 replicas: running 2 here, behind the same load-balanced route"
+      }
+    ],
+    "warnings": []
+  },
+  "env": {
+    "stateDir": "/state",
+    "holdPort": null,
+    "feedToken": null,
+    "cpus": 12
+  },
+  "options": {}
+}

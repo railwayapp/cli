@@ -1,0 +1,64 @@
+{
+  "project": {
+    "name": "functions",
+    "resources": [
+      {
+        "address": "database.db",
+        "type": "database",
+        "kind": "database",
+        "engine": "postgres",
+        "name": "db",
+        "image": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+        "output": "DATABASE_URL",
+        "defaultMountPath": "/var/lib/postgresql/data",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp-templates/postgres-ssl:18"
+        }
+      },
+      {
+        "address": "service.hello",
+        "type": "service",
+        "kind": "function",
+        "name": "hello",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp/function-bun:1.4.0"
+        },
+        "deploy": {
+          "startCommand": "./run.sh Ly8gU291cmNlIG9mIHRoZSBgaGVsbG9gIGZ1bmN0aW9uIGluIC4uL2Z1bmN0aW9uLnRzLiBSYWlsd2F5IHJ1bnMgaXQgd2l0aCBCdW4KLy8gb24gdGhlIGZ1bmN0aW9uIGltYWdlOyB0aGUgZmlsZSBpcyBiYXNlNjQtZW5jb2RlZCBpbnRvIHRoZSBzdGFydCBjb21tYW5kLgpleHBvcnQgZGVmYXVsdCB7CiAgZmV0Y2g6ICgpID0+IG5ldyBSZXNwb25zZSgiaGVsbG8gZnJvbSBhIGZ1bmN0aW9uIiksCn07Cg=="
+        },
+        "networking": {
+          "customDomains": {
+            "hello.example.com": {
+              "port": 8080
+            }
+          }
+        }
+      },
+      {
+        "address": "service.nightly-cleanup",
+        "type": "service",
+        "kind": "function",
+        "name": "nightly-cleanup",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp/function-bun:1.4.0"
+        },
+        "deploy": {
+          "cronSchedule": "0 2 * * *",
+          "restartPolicyType": "NEVER",
+          "startCommand": "./run.sh Ly8gU291cmNlIG9mIHRoZSBgbmlnaHRseS1jbGVhbnVwYCBmdW5jdGlvbiBpbiAuLi9mdW5jdGlvbi50cy4gUmFpbHdheSBydW5zIGl0Ci8vIHdpdGggQnVuIG9uIHRoZSBjcm9uIHNjaGVkdWxlIGRlY2xhcmVkIHRoZXJlOyBgcHJvY2Vzcy5lbnYuREFUQUJBU0VfVVJMYAovLyBjb21lcyBmcm9tIHRoZSBgZW52YCBibG9jayBvbiB0aGUgc2VydmljZS4KY29uc3QgZGF0YWJhc2VVcmwgPSBwcm9jZXNzLmVudi5EQVRBQkFTRV9VUkw7CmlmICghZGF0YWJhc2VVcmwpIHRocm93IG5ldyBFcnJvcigiREFUQUJBU0VfVVJMIGlzIG5vdCBzZXQiKTsKCmNvbnNvbGUubG9nKGBjbGVhbmluZyB1cCBzdGFsZSByb3dzIGluICR7bmV3IFVSTChkYXRhYmFzZVVybCkuaG9zdG5hbWV9YCk7Cg=="
+        },
+        "variables": {
+          "DATABASE_URL": {
+            "type": "reference",
+            "resource": "database.db",
+            "output": "DATABASE_URL"
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

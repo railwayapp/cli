@@ -6,3 +6,6 @@ bin/railway
 .env
 .DS_Store
 test
+
+# Python bytecode (the cloud agent's helper scripts)
+__pycache__/

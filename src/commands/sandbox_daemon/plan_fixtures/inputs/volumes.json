@@ -1,0 +1,45 @@
+{
+  "project": {
+    "name": "vols",
+    "resources": [
+      {
+        "address": "volume.uploads",
+        "type": "volume",
+        "name": "uploads"
+      },
+      {
+        "address": "service.attached",
+        "type": "service",
+        "name": "attached",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "volumeAttachments": {
+          "uploads": {
+            "volume": "volume.uploads",
+            "mountPath": "/srv/uploads"
+          }
+        },
+        "deploy": {
+          "numReplicas": 3
+        }
+      },
+      {
+        "address": "service.raw",
+        "type": "service",
+        "name": "raw",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        },
+        "volumeMounts": {
+          "cache": {
+            "mountPath": "/var/cache"
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

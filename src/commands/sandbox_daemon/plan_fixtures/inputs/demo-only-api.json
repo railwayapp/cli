@@ -1,0 +1,212 @@
+{
+  "project": {
+    "name": "launchpad",
+    "resources": [
+      {
+        "address": "service.web",
+        "type": "service",
+        "kind": "empty",
+        "name": "web",
+        "source": {
+          "type": "empty",
+          "rootDirectory": "apps/web"
+        },
+        "deploy": {
+          "startCommand": "node server.js",
+          "healthcheckPath": "/health"
+        },
+        "variables": {
+          "API_URL": {
+            "type": "literal",
+            "value": "https://${{api.RAILWAY_PUBLIC_DOMAIN}}"
+          }
+        }
+      },
+      {
+        "address": "service.api",
+        "type": "service",
+        "kind": "empty",
+        "name": "api",
+        "source": {
+          "type": "empty",
+          "rootDirectory": "apps/api"
+        },
+        "deploy": {
+          "startCommand": "bun run src/index.ts",
+          "preDeployCommand": [
+            "bun run src/migrate.ts"
+          ],
+          "healthcheckPath": "/health",
+          "multiRegionConfig": {
+            "us-west2": {
+              "numReplicas": 2
+            },
+            "europe-west4": {
+              "numReplicas": 1
+            }
+          }
+        },
+        "variables": {
+          "DATABASE_URL": {
+            "type": "reference",
+            "resource": "database.db",
+            "output": "DATABASE_URL"
+          },
+          "REDIS_URL": {
+            "type": "reference",
+            "resource": "database.cache",
+            "output": "REDIS_URL"
+          },
+          "BUCKET_NAME": {
+            "type": "reference",
+            "resource": "bucket.uploads",
+            "output": "BUCKET"
+          },
+          "BUCKET_ENDPOINT": {
+            "type": "reference",
+            "resource": "bucket.uploads",
+            "output": "ENDPOINT"
+          },
+          "BUCKET_ACCESS_KEY_ID": {
+            "type": "reference",
+            "resource": "bucket.uploads",
+            "output": "ACCESS_KEY_ID"
+          },
+          "BUCKET_SECRET_ACCESS_KEY": {
+            "type": "reference",
+            "resource": "bucket.uploads",
+            "output": "SECRET_ACCESS_KEY"
+          },
+          "WEB_ORIGIN": {
+            "type": "literal",
+            "value": "https://${{web.RAILWAY_PUBLIC_DOMAIN}}"
+          },
+          "HELLO_URL": {
+            "type": "literal",
+            "value": "http://${{hello.RAILWAY_PRIVATE_DOMAIN}}:${{hello.PORT}}"
+          },
+          "SESSION_SECRET": {
+            "type": "raw",
+            "value": {
+              "generator": "secret(32)"
+            }
+          },
+          "PAYMENTS_API_KEY": {
+            "type": "preserve"
+          }
+        }
+      },
+      {
+        "address": "service.worker",
+        "type": "service",
+        "kind": "empty",
+        "name": "worker",
+        "source": {
+          "type": "empty",
+          "rootDirectory": "apps/worker"
+        },
+        "deploy": {
+          "startCommand": "python main.py"
+        },
+        "variables": {
+          "DATABASE_URL": {
+            "type": "reference",
+            "resource": "database.db",
+            "output": "DATABASE_URL"
+          },
+          "REDIS_URL": {
+            "type": "reference",
+            "resource": "database.cache",
+            "output": "REDIS_URL"
+          }
+        },
+        "volumeMounts": {},
+        "volumeAttachments": {
+          "worker-journal": {
+            "volume": "volume.worker-journal",
+            "mountPath": "/data",
+            "volumeConfig": {}
+          }
+        }
+      },
+      {
+        "address": "service.hello",
+        "type": "service",
+        "kind": "function",
+        "name": "hello",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp/function-bun:1.4.0"
+        },
+        "deploy": {
+          "startCommand": "./run.sh Ly8gU291cmNlIG9mIHRoZSBgaGVsbG9gIGZ1bmN0aW9uLiBSYWlsd2F5IHJ1bnMgaXQgd2l0aCBCdW4gb24gdGhlIGZ1bmN0aW9uCi8vIGltYWdlOyB0aGUgZmlsZSBpcyBiYXNlNjQtZW5jb2RlZCBpbnRvIHRoZSBzZXJ2aWNlJ3Mgc3RhcnQgY29tbWFuZC4KZXhwb3J0IGRlZmF1bHQgewogIGZldGNoOiAoKSA9PgogICAgUmVzcG9uc2UuanNvbih7CiAgICAgIG1lc3NhZ2U6ICJoZWxsbyBmcm9tIGEgUmFpbHdheSBGdW5jdGlvbiIsCiAgICAgIHNlcnZpY2U6IHByb2Nlc3MuZW52LlJBSUxXQVlfU0VSVklDRV9OQU1FLAogICAgICBwcml2YXRlRG9tYWluOiBwcm9jZXNzLmVudi5SQUlMV0FZX1BSSVZBVEVfRE9NQUlOLAogICAgICBhdDogbmV3IERhdGUoKS50b0lTT1N0cmluZygpLAogICAgfSksCn07Cg=="
+        }
+      },
+      {
+        "address": "service.heartbeat",
+        "type": "service",
+        "kind": "function",
+        "name": "heartbeat",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp/function-bun:1.4.0"
+        },
+        "deploy": {
+          "cronSchedule": "*/5 * * * *",
+          "restartPolicyType": "NEVER",
+          "startCommand": "./run.sh Ly8gU291cmNlIG9mIHRoZSBgaGVhcnRiZWF0YCBjcm9uIGZ1bmN0aW9uOiByZWNvcmRzIHRoYXQgaXQgcmFuLCB0aGVuIGV4aXRzLgppbXBvcnQgeyBTUUwgfSBmcm9tICJidW4iOwoKY29uc3Qgc3FsID0gbmV3IFNRTChwcm9jZXNzLmVudi5EQVRBQkFTRV9VUkwhKTsKY29uc3QgW3Jvd10gPSBhd2FpdCBzcWxgCiAgaW5zZXJ0IGludG8gaGVhcnRiZWF0cyAoc291cmNlKSB2YWx1ZXMgKCR7cHJvY2Vzcy5lbnYuUkFJTFdBWV9TRVJWSUNFX05BTUUgPz8gImhlYXJ0YmVhdCJ9KQogIHJldHVybmluZyBpZCwgYXQKYDsKY29uc29sZS5sb2coYGhlYXJ0YmVhdCAjJHtyb3cuaWR9IGF0ICR7cm93LmF0LnRvSVNPU3RyaW5nKCl9YCk7CmF3YWl0IHNxbC5jbG9zZSgpOwo="
+        },
+        "variables": {
+          "DATABASE_URL": {
+            "type": "reference",
+            "resource": "database.db",
+            "output": "DATABASE_URL"
+          }
+        }
+      },
+      {
+        "address": "database.db",
+        "type": "database",
+        "kind": "database",
+        "engine": "postgres",
+        "name": "db",
+        "image": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+        "output": "DATABASE_URL",
+        "defaultMountPath": "/var/lib/postgresql/data",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp-templates/postgres-ssl:18"
+        }
+      },
+      {
+        "address": "database.cache",
+        "type": "database",
+        "kind": "database",
+        "engine": "redis",
+        "name": "cache",
+        "image": "railwayapp/redis:8.2",
+        "output": "REDIS_URL",
+        "defaultMountPath": "/bitnami",
+        "source": {
+          "type": "image",
+          "image": "railwayapp/redis:8.2"
+        }
+      },
+      {
+        "address": "bucket.uploads",
+        "type": "bucket",
+        "name": "uploads",
+        "config": {
+          "region": "sjc"
+        }
+      }
+    ]
+  },
+  "inputs": {
+    "slice": {
+      "only": [
+        "api"
+      ]
+    }
+  }
+}

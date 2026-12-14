@@ -1,0 +1,101 @@
+{
+  "plan": {
+    "project": "money",
+    "slug": "money",
+    "root": "/project",
+    "environment": "local",
+    "services": [
+      {
+        "key": "shop",
+        "name": "shop",
+        "address": "service.shop",
+        "kind": "image",
+        "image": "busybox",
+        "start": "echo $HOME",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "be4811f8-a150-4c45-a79e-f82ea01394a4",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "money",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "a930a90a-f20f-4fb0-a68e-7d0bfb736de5",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "shop",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "16efc01c-aba6-4a17-a9aa-494b2c4579eb",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "e97bcb75-4a47-4d2c-a5dd-6e409039b4a3",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "shop.railway.internal",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          },
+          "PRICE": {
+            "value": "costs $5",
+            "origin": "config"
+          }
+        },
+        "privateDomain": "shop.railway.internal",
+        "tcp": [],
+        "volumes": [],
+        "dependsOn": [],
+        "refs": []
+      }
+    ],
+    "buckets": [],
+    "router": {
+      "key": "railway-router",
+      "port": 80,
+      "routes": [],
+      "canvasUrl": "http://money.localhost",
+      "canvasSites": [
+        {
+          "host": "money.localhost",
+          "listen": 80,
+          "external": false
+        }
+      ]
+    },
+    "volumes": [],
+    "off": [],
+    "offRefs": [],
+    "attached": [],
+    "notEmulated": [],
+    "warnings": []
+  },
+  "env": {
+    "stateDir": "/state",
+    "holdPort": null,
+    "feedToken": null,
+    "cpus": 12
+  },
+  "options": {}
+}
