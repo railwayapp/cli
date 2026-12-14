@@ -602,7 +602,9 @@ mod tests {
     async fn w2_one_generation_per_change_of_content() {
         let (_base, root, state) = scratch();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let workspace = start(&root, &state, 40, Some(seen.clone()));
+        // A quiet period well above a loaded CI runner's scheduling stalls: a pause that long between two of the
+        // burst's writes below would end the burst there and count it twice.
+        let workspace = start(&root, &state, 300, Some(seen.clone()));
         let w = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
         assert_eq!(
             raised(&workspace, || w("src/f0.ts", "export const v0 = 10;\n")).await,

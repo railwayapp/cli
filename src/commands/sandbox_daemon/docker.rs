@@ -3778,12 +3778,19 @@ pub(crate) mod tests {
     /// A call that does not answer is ended at its bound, its child killed, in the words of [`timed_out`].
     #[tokio::test]
     pub(crate) async fn a_call_that_never_answers_is_ended_at_its_bound() {
-        // A `docker` that never answers: `sleep` under that name, so the seam bounds it as a `docker` call.
+        // A `docker` that never answers: the system's shell under that name, reading a script that sleeps, so the seam
+        // bounds it as a `docker` call. Not a link to `sleep`: a multicall coreutils (uutils, as on Ubuntu 26.04)
+        // runs the tool its argv[0] names. Nothing freshly written is executed ("text file busy").
         let dir = tempfile::tempdir().unwrap();
         let docker = dir.path().join("docker");
-        std::os::unix::fs::symlink("/bin/sleep", &docker).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &docker).unwrap();
+        let script = dir.path().join("hang");
+        std::fs::write(&script, "exec sleep 30\n").unwrap();
         let started = Instant::now();
-        let cmd = exec::Cmd::new(&docker.to_string_lossy(), vec!["30".into()]);
+        let cmd = exec::Cmd::new(
+            &docker.to_string_lossy(),
+            vec![script.to_string_lossy().into_owned()],
+        );
         let out = within(Duration::from_millis(200), exec::RealExec.run(cmd)).await;
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(
