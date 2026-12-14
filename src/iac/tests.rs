@@ -3096,6 +3096,89 @@ fn bucket_existing_unchanged_region_does_not_need_create_validation() {
     assert!(result.changes.is_empty());
 }
 
+fn bucket_with_config(name: &str, config: Value) -> Value {
+    json!({
+        "address": format!("bucket.{name}"),
+        "type": "bucket",
+        "name": name,
+        "config": config,
+    })
+}
+
+#[test]
+fn bucket_rules_the_file_does_not_state_are_left_alone() {
+    let current = env_config(json!({ "buckets": { "assets": {
+        "region": "sjc",
+        "corsRules": [{ "origins": ["https://app.example"], "methods": ["GET"], "maxAgeSeconds": 3600 }],
+        "expiryRules": [{ "prefix": "tmp/", "days": 7 }],
+    } } }));
+    for config in [
+        json!({ "region": "sjc" }),
+        json!({ "region": "sjc", "corsRules": null, "expiryRules": null }),
+    ] {
+        let desired = graph_from(vec![bucket_with_config("assets", config)]);
+        let result = diff(&current, &desired);
+        assert!(result.diagnostics.is_empty());
+        assert!(result.changes.is_empty(), "{:?}", result.changes);
+    }
+}
+
+#[test]
+fn bucket_rules_equal_to_the_current_ones_plan_nothing() {
+    let rules = json!({
+        "region": "sjc",
+        "corsRules": [{ "origins": ["https://app.example"], "methods": ["GET"], "maxAgeSeconds": 3600 }],
+        "expiryRules": [{ "prefix": "tmp/", "days": 7 }],
+    });
+    let current = env_config(json!({ "buckets": { "assets": rules.clone() } }));
+    let desired = graph_from(vec![bucket_with_config("assets", rules)]);
+    assert!(diff(&current, &desired).changes.is_empty());
+}
+
+#[test]
+fn bucket_rules_the_file_changes_or_empties_are_planned() {
+    let current = env_config(json!({ "buckets": { "assets": {
+        "region": "sjc",
+        "corsRules": [{ "origins": ["https://app.example"], "methods": ["GET"], "maxAgeSeconds": 3600 }],
+        "expiryRules": [{ "prefix": "tmp/", "days": 7 }],
+    } } }));
+
+    // One kind stated: the other is not in the change, so it is left alone.
+    let desired = graph_from(vec![bucket_with_config(
+        "assets",
+        json!({ "region": "sjc", "expiryRules": [{ "prefix": "tmp/", "days": 30 }] }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(kinds(&result), ["resource.update"]);
+    assert_eq!(result.changes[0]["field"], "config");
+    assert_eq!(
+        result.changes[0]["after"],
+        json!({ "region": "sjc", "expiryRules": [{ "prefix": "tmp/", "days": 30 }] })
+    );
+    assert_eq!(result.changes[0]["before"].get("corsRules"), None);
+
+    // An empty list is a statement: it removes the rules.
+    let desired = graph_from(vec![bucket_with_config(
+        "assets",
+        json!({ "region": "sjc", "corsRules": [] }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(kinds(&result), ["resource.update"]);
+    assert_eq!(result.changes[0]["after"]["corsRules"], json!([]));
+}
+
+#[test]
+fn bucket_rules_stated_for_a_bucket_with_none_are_planned() {
+    let current = env_config(json!({ "buckets": { "assets": { "region": "sjc" } } }));
+    let desired = graph_from(vec![bucket_with_config(
+        "assets",
+        json!({ "region": "sjc", "expiryRules": [{ "prefix": "tmp/", "days": 7 }] }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(kinds(&result), ["resource.update"]);
+    assert_eq!(result.changes[0]["field"], "config");
+}
+
 #[test]
 fn bucket_region_change_is_an_error() {
     let current = env_config(json!({ "buckets": { "assets": { "region": "sjc" } } }));
