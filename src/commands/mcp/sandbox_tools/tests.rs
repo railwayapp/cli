@@ -1396,6 +1396,12 @@ mod protocol {
                 return;
             }
             out(&mut tx, 0x01, b"/work/app\n").await;
+            // The engine runs as `railway stack serve
+            // --state-in-project --machine-id <sandbox>`): a relay that does
+            // not say the same finds no engine, as `railway stack relay` does.
+            let words: Vec<&str> = command.split_whitespace().collect();
+            let reaches = words.contains(&"--state-in-project")
+                && words.windows(2).any(|w| w == ["--machine-id", "sbx-1"]);
             let mut pending = Vec::new();
             while let Some(Ok(message)) = rx.next().await {
                 match message {
@@ -1405,7 +1411,14 @@ mod protocol {
                             let line: Vec<u8> = pending.drain(..=at).collect();
                             let request: Value = serde_json::from_slice(&line).unwrap();
                             seen.relay_lines.lock().unwrap().push(request.clone());
-                            let mut reply = engine_reply(&request).to_string().into_bytes();
+                            let reply = if reaches {
+                                engine_reply(&request)
+                            } else {
+                                json!({ "id": request["id"], "status": 503, "reply": {
+                                    "error": "no workspace daemon is running on this machine"
+                                } })
+                            };
+                            let mut reply = reply.to_string().into_bytes();
                             reply.push(b'\n');
                             out(&mut tx, 0x01, &reply).await;
                         }
@@ -1826,6 +1839,24 @@ mod protocol {
             content_hash(b"one\ntwo\nthree\n")
         );
         assert_eq!(h.seen.upgrades.lock().unwrap()[0].0, "/ws/exec");
+        // The relay finds the engine where it runs: its state in
+        // the project, the sandbox as its machine.
+        let relay = h
+            .seen
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.contains("railway stack relay"))
+            .cloned()
+            .unwrap();
+        assert!(
+            relay.ends_with(
+                "exec railway stack relay --dir . --state-in-project --machine-id sbx-1"
+            ),
+            "{relay}"
+        );
+        assert_eq!(result["structuredContent"]["engine"], true, "{result}");
 
         // A stale hash is the engine's refusal, with a next step.
         let stale = h
