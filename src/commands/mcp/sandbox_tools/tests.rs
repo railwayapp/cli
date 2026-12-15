@@ -492,8 +492,54 @@ mod wrapper {
                 wait_gone(|| group_alive(wrapper), Duration::from_secs(5)).await,
                 "the time limit's timer outlived the command"
             );
-            assert_eq!(std::fs::read_dir(runs.path()).unwrap().count(), 0);
+            // Only how it ended stays recorded.
+            let left: Vec<_> = std::fs::read_dir(runs.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(left, vec![format!("{SESSION}.exit")]);
+            assert_eq!(
+                std::fs::read_to_string(runs.path().join(format!("{SESSION}.exit"))).unwrap(),
+                "0 0\n"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_ends_children_left_running_in_the_background() {
+        let runs = tempfile::tempdir().unwrap();
+        let pid_file = runs.path().join("bg.pid");
+        let command = format!(
+            "nohup sleep 100 >/dev/null 2>&1 & echo $! > '{}'; echo started",
+            pid_file.display()
+        );
+        let child = spawn(&command, 2, runs.path());
+        let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .expect("the time limit ended it")
+            .unwrap();
+        assert_eq!(out.status.code(), Some(124));
+        let bg: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_gone(|| alive(bg), Duration::from_secs(3)).await,
+            "the background child outlived the time limit"
+        );
+        let state = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(exec::state_command(SESSION, runs.path().to_str().unwrap()))
+            .output()
+            .unwrap();
+        assert_eq!(
+            exec::parse_state(&String::from_utf8_lossy(&state.stdout)),
+            Some(exec::RunState::Exited {
+                code: 124,
+                timed_out: true
+            })
+        );
     }
 
     #[tokio::test]
@@ -602,6 +648,26 @@ fn lines_are_cut_as_asked() {
     let huge = "é".repeat(read::FILE_BYTES);
     let one = read::cut_lines(&huge, None, None);
     assert!(one.truncated && one.content.len() <= read::FILE_BYTES);
+}
+
+#[test]
+fn a_large_file_read_by_range_counts_lines_as_a_whole_read_does() {
+    // The sandbox's answer for lines 2-3 of "l1\nl2\nl3\nl4" (no last newline).
+    let got = read::parse_range_output("#a7bcc066fe4c9a49 3 0 text\nl2\nl3\n", 11, Some(2));
+    let whole = read::cut_lines("l1\nl2\nl3\nl4", Some(2), Some(3));
+    assert_eq!(
+        got,
+        Some(read::Ranged::Text {
+            hash: "a7bcc066fe4c9a49".into(),
+            cut: whole
+        })
+    );
+    let past = read::parse_range_output("#a7bcc066fe4c9a49 3 0 text\n", 11, Some(9));
+    let Some(read::Ranged::Text { cut, .. }) = past else {
+        panic!("{past:?}")
+    };
+    assert_eq!((cut.from, cut.to, cut.total), (9, 8, 4));
+    assert_eq!(read::parse_range_output("#unreadable\n", 11, Some(2)), None);
 }
 
 #[test]
@@ -1123,6 +1189,20 @@ mod protocol {
                 .to_string();
             seen.stops.lock().unwrap().push(session);
             out(&mut tx, 0x01, b"gone\n").await;
+            text(&mut tx, exit(0)).await;
+        } else if command.contains(".exit") && command.contains("echo unknown") {
+            // The run's records: running until a stop ended it.
+            let session = command
+                .split_whitespace()
+                .find(|w| w.starts_with("agent-"))
+                .unwrap_or_else(|| panic!("no session in {command}"))
+                .to_string();
+            let state: &[u8] = if seen.stops.lock().unwrap().contains(&session) {
+                b"exited 143 0\n"
+            } else {
+                b"running\n"
+            };
+            out(&mut tx, 0x01, state).await;
             text(&mut tx, exit(0)).await;
         } else if command.contains("#done") {
             // A search: one match, then (unless "slow") its end.
@@ -1727,6 +1807,7 @@ mod protocol {
                 resume_from_last_read: false,
                 wait: Duration::from_millis(200),
                 kill_at_wait: true,
+                hold_until_durable: false,
                 keep_bytes: 1024,
             },
         )

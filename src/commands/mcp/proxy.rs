@@ -1214,6 +1214,16 @@ struct LocalCall {
 }
 
 impl LocalCall {
+    /// Whether the call is still registered (not cancelled, not finished).
+    fn live(&self) -> bool {
+        self.state
+            .local
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&self.key)
+    }
+
     /// Ends the call's registration. `false` when it was cancelled.
     fn finish(&self) -> bool {
         self.state
@@ -1278,7 +1288,7 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         roots: &state.local.roots,
         heartbeats: &state.local.heartbeats,
     };
-    let result = sandbox_tools::call(
+    let work = sandbox_tools::call(
         &ctx,
         name,
         msg.pointer("/params/arguments"),
@@ -1289,10 +1299,60 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
                 std::future::pending::<()>().await;
             }
         },
+    );
+    let result = with_progress(
+        work,
+        msg.pointer("/params/_meta/progressToken").cloned(),
+        &call,
+        out,
     )
     .await;
     if call.finish() {
         let _ = out.send(json!({ "jsonrpc": "2.0", "id": call.id, "result": result }).to_string());
+    }
+}
+
+/// How often a local call that asked for progress hears it.
+const LOCAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Run a local call, sending `notifications/progress` (the seconds it has
+/// run) every few seconds while it works, when the call gave a
+/// `progressToken`. None goes out once the call was cancelled.
+async fn with_progress<F: std::future::Future<Output = JsonValue>>(
+    work: F,
+    token: Option<JsonValue>,
+    call: &LocalCall,
+    out: &Out,
+) -> JsonValue {
+    let Some(token) = token.filter(|t| t.is_string() || t.is_number()) else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    let started = tokio::time::Instant::now();
+    let mut ticks =
+        tokio::time::interval_at(started + LOCAL_PROGRESS_INTERVAL, LOCAL_PROGRESS_INTERVAL);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = ticks.tick() => {
+                if !call.live() {
+                    continue;
+                }
+                let secs = started.elapsed().as_secs();
+                let _ = out.send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": token,
+                            "progress": secs,
+                            "message": format!("Working ({secs} s)"),
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
     }
 }
 

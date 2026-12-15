@@ -74,6 +74,27 @@ pub(super) fn definition() -> Value {
             "required": ["edits"],
             "additionalProperties": false
         },
+        "outputSchema": super::output_schema(vec![json!({
+            "type": "object",
+            "properties": {
+                "sandbox": super::sandbox_schema(),
+                "engine": { "type": "boolean" },
+                "applied": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "op": { "enum": ["replace", "write", "delete", "rename"] },
+                            "hash": { "type": ["string", "null"] }
+                        },
+                        "required": ["path", "op", "hash"]
+                    }
+                },
+                "generation": { "type": ["integer", "null"] }
+            },
+            "required": ["sandbox", "engine", "applied"]
+        })]),
         "annotations": {
             "title": "Edit files in a sandbox",
             "readOnlyHint": false,

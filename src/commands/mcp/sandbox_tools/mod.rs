@@ -195,6 +195,57 @@ impl ToolError {
     }
 }
 
+/// An `outputSchema`: one of the tool's success shapes, or the error
+/// envelope every tool answers a refusal with.
+pub(crate) fn output_schema(successes: Vec<Value>) -> Value {
+    let next = next_schema();
+    let mut shapes = successes;
+    shapes.push(json!({
+        "type": "object",
+        "properties": {
+            "error": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "source": { "enum": ["local", "platform", "engine"] },
+                    "message": { "type": "string" },
+                    "retryable": { "type": "boolean" },
+                    "detail": { "type": "object" },
+                    "next": next
+                },
+                "required": ["code", "source", "message", "retryable", "detail", "next"]
+            }
+        },
+        "required": ["error"]
+    }));
+    json!({ "type": "object", "anyOf": shapes })
+}
+
+/// `sandbox` in every success.
+pub(crate) fn sandbox_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "id": { "type": "string" }, "environmentId": { "type": "string" } },
+        "required": ["id", "environmentId"]
+    })
+}
+
+/// `next`: suggested follow-up calls.
+pub(crate) fn next_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "tool": { "type": "string" },
+                "args": { "type": "object" },
+                "why": { "type": "string" }
+            },
+            "required": ["tool", "args", "why"]
+        }
+    })
+}
+
 /// A suggested follow-up call.
 pub(crate) fn next_call(tool: &str, args: Value, why: &str) -> Value {
     json!({ "tool": tool, "args": args, "why": why })
@@ -504,15 +555,21 @@ pub(crate) struct Ctx<'a, T: Tokens> {
 }
 
 fn token_error(e: anyhow::Error) -> ToolError {
-    ToolError::new(
+    let why = format!("{e:#}");
+    let error = ToolError::new(
         "token_refused",
         "platform",
         format!(
             "Railway did not grant access to this sandbox: {}",
-            short(&format!("{e:#}"))
+            short(&why)
         ),
-    )
-    .retryable()
+    );
+    // A sandbox that does not exist will not exist on a retry either.
+    if why.to_ascii_lowercase().contains("not found") {
+        error
+    } else {
+        error.retryable()
+    }
 }
 
 fn unreachable_error(e: anyhow::Error) -> ToolError {
@@ -629,6 +686,7 @@ impl<T: Tokens> Ctx<'_, T> {
                 resume_from_last_read: false,
                 wait,
                 kill_at_wait: true,
+                hold_until_durable: false,
                 keep_bytes,
             },
         )

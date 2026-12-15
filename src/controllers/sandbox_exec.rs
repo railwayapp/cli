@@ -201,12 +201,18 @@ pub struct CaptureOptions {
     /// Stopping a long command is not done with signals at all: see the
     /// exec tool's stop.
     pub kill_at_wait: bool,
+    /// A fresh command in a durable session: the wait does not end before the
+    /// server confirms the session (or the command ends), at most
+    /// [`START_WAIT`]. Letting go of the socket before that loses the command.
+    pub hold_until_durable: bool,
     /// Bytes of merged output to keep (the end is kept).
     pub keep_bytes: usize,
 }
 
 /// How long to wait for the exit after a KILL at the wait's end.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+/// How long a held wait waits for the server to confirm a durable session.
+const START_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureEnd {
@@ -215,7 +221,8 @@ pub enum CaptureEnd {
     /// The wait ended first; the command keeps running in its session (or,
     /// with `kill_at_wait`, was killed).
     Running,
-    /// The socket closed before an exit.
+    /// The socket closed (or failed) before an exit. With a durable session
+    /// the command runs on.
     Closed,
 }
 
@@ -260,7 +267,9 @@ pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
         stderr: Tail::new(opts.keep_bytes.min(64 * 1024)),
     };
 
-    let mut deadline = tokio::time::Instant::now() + opts.wait;
+    let began = tokio::time::Instant::now();
+    let wait_ends = began + opts.wait;
+    let mut deadline = wait_ends;
     // Set once the KILL at the wait's end went out.
     let mut killed = false;
 
@@ -291,6 +300,13 @@ pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
                             if let Some(name) = frame.data["durable_session_name"].as_str() {
                                 captured.session_name = Some(name.to_string());
                                 captured.durable = true;
+                                // A held wait that already ran out ends now.
+                                if opts.hold_until_durable
+                                    && tokio::time::Instant::now() >= wait_ends
+                                {
+                                    captured.end = CaptureEnd::Running;
+                                    return Ok(captured);
+                                }
                             }
                         }
                         "exit" => {
@@ -315,10 +331,23 @@ pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
                         captured.end = CaptureEnd::Running;
                         return Ok(captured);
                     }
+                    // The command runs on in its session: say so, so the
+                    // caller can hand out its handle.
+                    if captured.durable {
+                        captured.end = CaptureEnd::Closed;
+                        return Ok(captured);
+                    }
                     return Err(e).context("exec stream failed");
                 }
             },
             _ = tokio::time::sleep_until(deadline) => {
+                if opts.hold_until_durable && !captured.durable && !killed {
+                    let limit = began + START_WAIT;
+                    if tokio::time::Instant::now() < limit {
+                        deadline = limit;
+                        continue;
+                    }
+                }
                 if opts.kill_at_wait && !killed {
                     killed = true;
                     let _ = tx.send(Message::Text(signal_payload("KILL"))).await;

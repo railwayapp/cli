@@ -42,7 +42,7 @@ pub(super) fn definition() -> Value {
     to overwrite it. Find files with `glob` (`src/**/*.ts`), or search their contents with `search` (a regular \
     expression, with lines around each match) under `search.path`, by default the glob's fixed leading directories or \
     else the working directory; in a git repository ignored files are left out. Binary files are listed \
-    with their size, never shown. Relative paths are under the sandbox's working directory. Read-only: use this, not \
+    with their size, never shown. Files over 16 MiB are read by line range only. Relative paths are under the sandbox's working directory. Read-only: use this, not \
     exec-in-sandbox, to look around.",
         "inputSchema": {
             "type": "object",
@@ -77,6 +77,88 @@ pub(super) fn definition() -> Value {
             },
             "additionalProperties": false
         },
+        "outputSchema": super::output_schema(vec![
+            json!({
+                "type": "object",
+                "properties": {
+                    "sandbox": super::sandbox_schema(),
+                    "files": { "type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "hash": { "type": "string" },
+                            "lines": {
+                                "type": "object",
+                                "properties": {
+                                    "from": { "type": "integer" },
+                                    "to": { "type": "integer" },
+                                    "total": { "type": "integer" }
+                                },
+                                "required": ["from", "to", "total"]
+                            },
+                            "content": { "type": "string" },
+                            "truncated": { "type": "boolean" }
+                        },
+                        "required": ["path", "hash", "lines", "content", "truncated"]
+                    } },
+                    "binary": { "type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "bytes": { "type": "integer" },
+                            "hash": { "type": "string" }
+                        },
+                        "required": ["path", "bytes", "hash"]
+                    } },
+                    "missing": { "type": "array", "items": { "type": "string" } },
+                    "skipped": { "type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "bytes": { "type": "integer" },
+                            "why": { "type": "string" }
+                        },
+                        "required": ["path", "why"]
+                    } }
+                },
+                "required": ["sandbox", "files", "binary", "missing"]
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sandbox": super::sandbox_schema(),
+                    "glob": { "type": "string" },
+                    "paths": { "type": "array", "items": {
+                        "type": "object",
+                        "properties": { "path": { "type": "string" }, "bytes": { "type": "integer" } },
+                        "required": ["path", "bytes"]
+                    } },
+                    "more": { "type": "boolean" }
+                },
+                "required": ["sandbox", "glob", "paths", "more"]
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sandbox": super::sandbox_schema(),
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "matches": { "type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "line": { "type": "integer" },
+                            "text": { "type": "string" },
+                            "before": { "type": "array", "items": { "type": "string" } },
+                            "after": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["path", "line", "text", "before", "after"]
+                    } },
+                    "more": { "type": "boolean" }
+                },
+                "required": ["sandbox", "pattern", "matches", "more"]
+            }),
+        ]),
         "annotations": {
             "title": "Read files in a sandbox",
             "readOnlyHint": true,
@@ -283,6 +365,70 @@ pub(super) fn cut_lines(text: &str, from: Option<usize>, to: Option<usize>) -> C
     }
 }
 
+/// Reads a file too large to fetch whole, in the sandbox: prints
+/// `#<hash> <newlines> <ends with a newline 0|1> <text|binary>`, then (for
+/// text) lines `$2` to `$3` (to the end when empty), at most one byte more
+/// than an answer shows. `#unreadable` when it cannot be read.
+const RANGE_SCRIPT: &str = r##"f=$1
+a=$2
+b=$3
+[ -f "$f" ] && [ -r "$f" ] || { echo '#unreadable'; exit 0; }
+h=$(sha256sum < "$f" | cut -c1-16)
+n=$(wc -l < "$f" | tr -d ' ')
+e=$(tail -c 1 < "$f" | wc -l | tr -d ' ')
+s=$(head -c 8192 < "$f" | wc -c | tr -d ' ')
+z=$(head -c 8192 < "$f" | tr -d '\000' | wc -c | tr -d ' ')
+if [ "$z" != "$s" ]; then echo "#$h $n $e binary"; exit 0; fi
+echo "#$h $n $e text"
+if [ -n "$b" ]; then sed -n "${a},${b}p;${b}q" < "$f"; else sed -n "${a},\$p" < "$f"; fi | head -c LIMIT"##;
+
+pub(super) fn range_command(path: &str, from: Option<usize>, to: Option<usize>) -> String {
+    let script = RANGE_SCRIPT.replace("LIMIT", &(FILE_BYTES + 1).to_string());
+    format!(
+        "sh -c {} sh {} {} {}",
+        shell_quote(&script),
+        shell_quote(path),
+        from.unwrap_or(1).max(1),
+        shell_quote(&to.map(|t| t.to_string()).unwrap_or_default())
+    )
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Ranged {
+    Text { hash: String, cut: Cut },
+    Binary { hash: String },
+}
+
+/// The answer from [`RANGE_SCRIPT`]'s output, for a file of `size` bytes
+/// whose lines from `from` were asked for.
+pub(super) fn parse_range_output(stdout: &str, size: u64, from: Option<usize>) -> Option<Ranged> {
+    let (head, body) = stdout.split_once('\n').unwrap_or((stdout, ""));
+    let mut words = head.strip_prefix('#')?.split_whitespace();
+    let hash = words.next()?.to_string();
+    if hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let newlines: usize = words.next()?.parse().ok()?;
+    let ends_with_newline = words.next()? == "1";
+    let kind = words.next()?;
+    if kind == "binary" {
+        return Some(Ranged::Binary { hash });
+    }
+    let total = newlines + usize::from(size > 0 && !ends_with_newline);
+    let from = from.unwrap_or(1).max(1);
+    let shown = cut_lines(body, None, None);
+    Some(Ranged::Text {
+        hash,
+        cut: Cut {
+            content: shown.content,
+            from,
+            to: from - 1 + shown.to,
+            total,
+            truncated: shown.truncated,
+        },
+    })
+}
+
 pub(super) fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_SNIFF)].contains(&0)
 }
@@ -335,9 +481,36 @@ async fn read_paths<T: Tokens>(
             continue;
         }
         if entry.size > READ_LIMIT {
-            skipped.push(
-                json!({ "path": ask.path, "bytes": entry.size, "why": "too large to read whole" }),
-            );
+            if ask.from.is_none() && ask.to.is_none() {
+                skipped.push(json!({
+                    "path": ask.path,
+                    "bytes": entry.size,
+                    "why": "too large to read whole: read it by line range"
+                }));
+                continue;
+            }
+            // Cut in the sandbox: only the lines asked for come back.
+            let captured = ctx
+                .run_short(
+                    target,
+                    range_command(&at, ask.from, ask.to),
+                    FILE_BYTES + 4096,
+                    RUN_WAIT,
+                )
+                .await?;
+            match parse_range_output(&captured.stdout.text(), entry.size, ask.from) {
+                Some(Ranged::Text { hash, cut }) => files.push(json!({
+                    "path": ask.path,
+                    "hash": hash,
+                    "lines": { "from": cut.from, "to": cut.to, "total": cut.total },
+                    "content": cut.content,
+                    "truncated": cut.truncated,
+                })),
+                Some(Ranged::Binary { hash }) => {
+                    binary.push(json!({ "path": ask.path, "bytes": entry.size, "hash": hash }));
+                }
+                None => skipped.push(json!({ "path": ask.path, "why": "could not be read" })),
+            }
             continue;
         }
         let bytes = match conn.read_all(&at, entry.size).await {

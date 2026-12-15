@@ -12,7 +12,7 @@ use super::{
     Args, Ctx, EXEC_TOOL, TargetDefaults, Tokens, ToolError, check_path, exclusive, invalid,
     next_call, resolve_target, short, success, target_args, unreachable_error,
 };
-use crate::controllers::sandbox_exec::{self, CaptureEnd, CaptureOptions, Captured};
+use crate::controllers::sandbox_exec::{self, CaptureEnd, CaptureOptions, Captured, Tail};
 use crate::controllers::shell_token::ShellScope;
 use crate::util::shell::shell_quote;
 
@@ -35,7 +35,8 @@ pub(super) fn definition() -> Value {
         "title": "Run a command in a sandbox",
         "description": "Run a shell command in a sandbox (tests, git, scripts) and return its exit code and output \
     (stdout and stderr together, the last 32 KB). A command that outlasts waitSec keeps running and is read back by \
-    `handle`; `stop: true` with the handle stops it. A non-zero exit is a result, not an error. For long output, \
+    `handle`; `stop: true` with the handle stops it. Background children are part of the command, unless they call \
+    setsid. A non-zero exit is a result, not an error. For long output, \
     redirect it to a file (`cmd > out.log 2>&1`) and read it by range with read-in-sandbox; to look at or search \
     files use read-in-sandbox, and to change them use edit-in-sandbox. Runs on this machine straight to the sandbox.",
         "inputSchema": {
@@ -53,6 +54,22 @@ pub(super) fn definition() -> Value {
             },
             "additionalProperties": false
         },
+        "outputSchema": super::output_schema(vec![json!({
+            "type": "object",
+            "properties": {
+                "sandbox": super::sandbox_schema(),
+                "handle": { "type": ["string", "null"] },
+                "state": { "enum": ["exited", "timed_out", "running", "stopped"] },
+                "exitCode": { "type": ["integer", "null"] },
+                "output": { "type": "string" },
+                "truncated": { "type": "boolean" },
+                "droppedBytes": { "type": "integer" },
+                "durationMs": { "type": ["integer", "null"] },
+                "durable": { "type": "boolean" },
+                "next": super::next_schema()
+            },
+            "required": ["sandbox", "handle", "state", "exitCode", "output", "truncated", "next"]
+        })]),
         "annotations": {
             "title": "Run a command in a sandbox",
             "readOnlyHint": false,
@@ -219,10 +236,17 @@ pub(super) const RUNS_DIR: &str = "/tmp/.railway-runs";
 /// - a TERM, INT or HUP to it (a stop, a cancel) goes to the command's whole
 ///   group, and KILL follows after `grace_secs` if anything is left; the
 ///   wrapper waits for the whole group to be gone before it exits;
+/// - children the command left running in its group (`cmd &`, `nohup`) are
+///   part of it: the wrapper waits for them too, so the time limit and a stop
+///   reach them (a child that calls `setsid` itself leaves the group);
 /// - the time limit stops the group the same way, writes [`TIMED_OUT_LINE`]
 ///   to stderr and exits 124;
 /// - a stop asked before the command started keeps it from starting;
 /// - otherwise it exits with the command's status.
+///
+/// Its exit status (and whether the time limit ran out) stays recorded in
+/// `<session>.exit`, so a read-back long after still finds how it ended, and
+/// a handle that names no run is told apart from one that ran.
 ///
 /// Its timers (the time limit, the KILL after the grace) count in one-second
 /// sleeps and end within a second of it, even when the TERM it sends them at
@@ -265,7 +289,8 @@ stop() {{ a=1; [ -n "$c" ] && [ "$k" = 0 ] || return 0; k=1; down TERM; later {g
 trap stop TERM INT HUP
 timeup() {{ t=1; echo {timed_out} >&2; stop; }}
 trap timeup USR1
-if [ -e "$r/$n.stop" ]; then rm -f "$r/$n.stop"; exit 143; fi
+fin() {{ mkdir -p "$r" 2>/dev/null && echo "$1 $t" > "$r/$n.x$$" 2>/dev/null && mv -f "$r/$n.x$$" "$r/$n.exit" 2>/dev/null; rm -f "$r/$n.pid" "$r/$n.stop"; exit "$1"; }}
+if [ -e "$r/$n.stop" ]; then fin 143; fi
 if command -v setsid >/dev/null 2>&1; then setsid sh -c {quoted} </dev/null & else set -m 2>/dev/null; sh -c {quoted} </dev/null & set +m 2>/dev/null; fi
 c=$!
 mkdir -p "$r" 2>/dev/null && echo "$$ $c" > "$r/$n.$$" 2>/dev/null && mv -f "$r/$n.$$" "$r/$n.pid" 2>/dev/null
@@ -274,11 +299,11 @@ mkdir -p "$r" 2>/dev/null && echo "$$ $c" > "$r/$n.$$" 2>/dev/null && mv -f "$r/
 later {timeout_secs} kill -USR1 $$
 w=$!
 while :; do wait "$c"; s=$?; kill -0 "$c" 2>/dev/null || break; done
+while [ "$k" = 0 ] && kill -0 -"$c" 2>/dev/null; do sleep 1; done
 if [ "$k" = 1 ]; then i=0; while kill -0 -"$c" 2>/dev/null && [ "$i" -lt {settle} ]; do sleep 1; i=$((i+1)); done; kill -KILL -"$c" 2>/dev/null; fi
 kill "$w" $g 2>/dev/null
-rm -f "$r/$n.pid" "$r/$n.stop"
-[ "$t" = 1 ] && exit {TIMED_OUT_EXIT}
-exit "$s""#
+[ "$t" = 1 ] && fin {TIMED_OUT_EXIT}
+fin "$s""#
     ));
     script
 }
@@ -343,6 +368,103 @@ pub(super) fn parse_stop(stdout: &str) -> Option<StopOutcome> {
     }
 }
 
+/// What the wrapper's records in `$2` say of session `$1`: `running` (its
+/// wrapper runs), `exited <status> <timed out 0|1>`, `gone` (its wrapper died
+/// with no exit recorded) or `unknown` (no run of that name). The pid record
+/// is read before the exit record, as the wrapper writes the exit record
+/// before it removes the pid record.
+pub(super) const STATE_SCRIPT: &str = r#"n=$1
+r=$2
+own() { if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline"; else ps -ww -o args= -p "$1" 2>/dev/null; fi | grep -qF -- "n=$n"; }
+p=0
+if read -r w c < "$r/$n.pid" 2>/dev/null; then p=1; case "$w" in ''|*[!0-9]*) ;; *) own "$w" && { echo running; exit 0; };; esac; fi
+if read -r s t < "$r/$n.exit" 2>/dev/null; then echo "exited $s ${t:-0}"; exit 0; fi
+if [ "$p" = 1 ]; then echo gone; else echo unknown; fi"#;
+
+pub(super) fn state_command(session: &str, runs_dir: &str) -> String {
+    format!(
+        "sh -c {} sh {} {}",
+        shell_quote(STATE_SCRIPT),
+        shell_quote(session),
+        shell_quote(runs_dir)
+    )
+}
+
+/// A run as the wrapper's records in the sandbox tell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunState {
+    Running,
+    Exited { code: i32, timed_out: bool },
+    Gone,
+    Unknown,
+}
+
+pub(super) fn parse_state(stdout: &str) -> Option<RunState> {
+    let line = stdout.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    let mut words = line.split_whitespace();
+    match words.next()? {
+        "running" => Some(RunState::Running),
+        "gone" => Some(RunState::Gone),
+        "unknown" => Some(RunState::Unknown),
+        "exited" => {
+            let code = words.next()?.parse().ok()?;
+            let timed_out = words.next() == Some("1");
+            Some(RunState::Exited { code, timed_out })
+        }
+        _ => None,
+    }
+}
+
+/// The run's state from its records. A run that has only just started may
+/// not have written them yet, so `unknown` is asked once more after a moment.
+async fn run_state<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+) -> Result<RunState, ToolError> {
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let captured = ctx
+            .run_short(
+                target,
+                state_command(session, RUNS_DIR),
+                4 * 1024,
+                Duration::from_secs(20),
+            )
+            .await?;
+        let state = parse_state(&captured.stdout.text()).ok_or_else(|| {
+            ToolError::new(
+                "sandbox_unreachable",
+                "platform",
+                format!(
+                    "Could not read the command's state: {}",
+                    short(&captured.output.text())
+                ),
+            )
+            .retryable()
+        })?;
+        if state != RunState::Unknown {
+            return Ok(state);
+        }
+    }
+    Ok(RunState::Unknown)
+}
+
+fn unknown_run(handle: &str) -> ToolError {
+    ToolError::new(
+        "unknown_run",
+        "local",
+        "The sandbox has no command with this handle: it never started there, or the sandbox restarted.",
+    )
+    .detail(json!({ "handle": handle }))
+}
+
+/// How long a read-back of a command that has exited waits for its last
+/// output.
+const DRAIN_WAIT: Duration = Duration::from_secs(3);
+
 fn new_session_name() -> String {
     let bytes: [u8; 8] = rand::thread_rng().r#gen();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -396,11 +518,87 @@ async fn read_back<T: Tokens>(
             resume_from_last_read: true,
             wait,
             kill_at_wait: false,
+            hold_until_durable: false,
             keep_bytes: OUTPUT_BYTES,
         },
     )
     .await
     .map_err(unreachable_error)
+}
+
+/// A read-back by handle. The wrapper's records decide how the run stands:
+/// a handle that names no run is an error, and a run that has exited stays
+/// exited (the bridge's reattach only adds the output not read yet).
+async fn read_back_answer<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+    wait: Duration,
+    started: Instant,
+) -> Result<Value, ToolError> {
+    let handle = handle_of(&target.sandbox_id, session);
+    match run_state(ctx, target, session).await? {
+        RunState::Unknown => Err(unknown_run(&handle)),
+        RunState::Exited { code, timed_out } => {
+            exited_answer(ctx, target, session, wait, code, timed_out, started).await
+        }
+        RunState::Running | RunState::Gone => {
+            let mut captured = read_back(ctx, target, session, wait).await?;
+            let mut timed_out = false;
+            if captured.end != CaptureEnd::Running {
+                // The records have the last word on how it ended.
+                if let RunState::Exited {
+                    code,
+                    timed_out: out,
+                } = run_state(ctx, target, session).await?
+                {
+                    captured.end = CaptureEnd::Exited(code);
+                    timed_out = out;
+                }
+            }
+            answer(
+                target,
+                &captured,
+                false,
+                false,
+                timed_out,
+                started.elapsed(),
+            )
+        }
+    }
+}
+
+/// The answer for a run its records say exited: how it ended, with the
+/// output not read yet (none when the sandbox no longer keeps its session).
+async fn exited_answer<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+    wait: Duration,
+    code: i32,
+    timed_out: bool,
+    started: Instant,
+) -> Result<Value, ToolError> {
+    let mut captured = match read_back(ctx, target, session, wait.min(DRAIN_WAIT)).await {
+        Ok(captured) => captured,
+        Err(_) => Captured {
+            end: CaptureEnd::Closed,
+            session_name: Some(session.to_string()),
+            durable: false,
+            output: Tail::new(OUTPUT_BYTES),
+            stdout: Tail::new(OUTPUT_BYTES),
+            stderr: Tail::new(OUTPUT_BYTES),
+        },
+    };
+    captured.end = CaptureEnd::Exited(code);
+    answer(
+        target,
+        &captured,
+        false,
+        false,
+        timed_out,
+        started.elapsed(),
+    )
 }
 
 fn not_stopped(outcome: StopOutcome, handle: &str) -> ToolError {
@@ -416,18 +614,32 @@ fn not_stopped(outcome: StopOutcome, handle: &str) -> ToolError {
 }
 
 /// Stop a command and answer for it: `stopped` once nothing of it runs.
+/// `by_handle`: a stop the caller asked for by handle, so a handle that names
+/// no run is an error and a run that already exited answers with its exit. A
+/// cancel always stops, whenever it comes (even before the command started).
 async fn stop_and_answer<T: Tokens>(
     ctx: &Ctx<'_, T>,
     target: &super::Target,
     session: &str,
+    by_handle: bool,
     started: Instant,
 ) -> Result<Value, ToolError> {
     let handle = handle_of(&target.sandbox_id, session);
+    if by_handle {
+        match run_state(ctx, target, session).await? {
+            RunState::Unknown => return Err(unknown_run(&handle)),
+            RunState::Exited { code, timed_out } => {
+                return exited_answer(ctx, target, session, DRAIN_WAIT, code, timed_out, started)
+                    .await;
+            }
+            RunState::Running | RunState::Gone => {}
+        }
+    }
     let outcome = stop_session(ctx, target, session).await?;
     if matches!(outcome, StopOutcome::Left | StopOutcome::Lost) {
         return Err(not_stopped(outcome, &handle));
     }
-    let captured = read_back(ctx, target, session, Duration::from_secs(3)).await?;
+    let captured = read_back(ctx, target, session, DRAIN_WAIT).await?;
     let stopped = match (outcome, captured.end) {
         // It had ended before the stop: that exit is the answer.
         (StopOutcome::None, CaptureEnd::Exited(_)) => false,
@@ -437,7 +649,7 @@ async fn stop_and_answer<T: Tokens>(
         }
         _ => true,
     };
-    answer(target, &captured, false, stopped, started.elapsed())
+    answer(target, &captured, false, stopped, false, started.elapsed())
 }
 
 pub(super) async fn call<T: Tokens>(
@@ -451,14 +663,18 @@ pub(super) async fn call<T: Tokens>(
     let started = Instant::now();
     match parsed.mode {
         Mode::Stop { session } => {
-            ctx.alive(&target, stop_and_answer(ctx, &target, &session, started))
-                .await
+            ctx.alive(
+                &target,
+                stop_and_answer(ctx, &target, &session, true, started),
+            )
+            .await
         }
         Mode::ReadBack { session } => {
-            let captured = ctx
-                .alive(&target, read_back(ctx, &target, &session, parsed.wait))
-                .await?;
-            answer(&target, &captured, false, false, started.elapsed())
+            ctx.alive(
+                &target,
+                read_back_answer(ctx, &target, &session, parsed.wait, started),
+            )
+            .await
         }
         Mode::Run {
             command,
@@ -487,6 +703,7 @@ pub(super) async fn call<T: Tokens>(
                         resume_from_last_read: false,
                         wait: parsed.wait,
                         kill_at_wait: false,
+                        hold_until_durable: true,
                         keep_bytes: OUTPUT_BYTES,
                     },
                 )
@@ -500,19 +717,21 @@ pub(super) async fn call<T: Tokens>(
                 () = cancel => Ok(()),
             };
             match cancelled {
-                Err(captured) => answer(&target, &captured?, true, false, started.elapsed()),
-                Ok(()) => stop_and_answer(ctx, &target, &session, started).await,
+                Err(captured) => answer(&target, &captured?, true, false, false, started.elapsed()),
+                Ok(()) => stop_and_answer(ctx, &target, &session, false, started).await,
             }
         }
     }
 }
 
 /// The answer for a capture that ended. `stopped`: a stop ended it.
+/// `timed_out`: the run's records say its time limit ended it.
 pub(super) fn answer(
     target: &super::Target,
     captured: &Captured,
     fresh: bool,
     stopped: bool,
+    timed_out: bool,
     elapsed: Duration,
 ) -> Result<Value, ToolError> {
     let handle = captured
@@ -523,7 +742,8 @@ pub(super) fn answer(
         CaptureEnd::Exited(code) if stopped => ("stopped", Some(code)),
         _ if stopped => ("stopped", None),
         CaptureEnd::Exited(code)
-            if code == TIMED_OUT_EXIT && captured.stderr.text().contains(TIMED_OUT_LINE) =>
+            if code == TIMED_OUT_EXIT
+                && (timed_out || captured.stderr.text().contains(TIMED_OUT_LINE)) =>
         {
             ("timed_out", Some(code))
         }
@@ -571,6 +791,9 @@ pub(super) fn answer(
             )
         }
     };
+    if captured.end == CaptureEnd::Closed && state == "running" {
+        text.push_str(" The connection closed; the command runs on.");
+    }
     if state == "running" && fresh && !captured.durable {
         out["durable"] = json!(false);
         text.push_str(
