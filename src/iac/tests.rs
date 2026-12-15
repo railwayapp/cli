@@ -1153,6 +1153,38 @@ fn redis_image_with_template_provenance_imports_as_database() {
 }
 
 #[test]
+fn a_database_read_from_railway_keeps_its_image_as_its_source() {
+    let current = managed_db_config(json!({
+        "services": { "db": { "source": { "image": "railwayapp/redis:7.4" } } }
+    }));
+    assert_eq!(
+        current.resources[0]["source"],
+        image("railwayapp/redis:7.4")
+    );
+
+    // Another major is planned from the image that runs, not from `null`.
+    let result = diff(&current, &graph_from(vec![redis("db")]));
+    assert_eq!(kinds(&result), vec!["resource.update"]);
+    let change = &result.changes[0];
+    assert_eq!(change["field"], "source");
+    assert_eq!(change["before"], image("railwayapp/redis:7.4"));
+    assert_eq!(change["after"], image("railwayapp/redis:8.2"));
+    assert_eq!(
+        change["details"],
+        json!(["source.image (\"redis:7\" → \"redis:8\")"])
+    );
+
+    // A database node that states no source plans none.
+    let mut unstated = redis("db");
+    unstated.as_object_mut().unwrap().remove("source");
+    assert!(
+        diff(&current, &graph_from(vec![unstated]))
+            .changes
+            .is_empty()
+    );
+}
+
+#[test]
 fn service_declared_over_managed_database_is_not_replaced() {
     let current = managed_db_config(json!({
         "services": { "cache": { "source": { "image": "railwayapp/redis:8.2" } } }

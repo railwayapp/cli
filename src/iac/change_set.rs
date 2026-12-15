@@ -1504,8 +1504,9 @@ pub fn preserve_resolved_create_branches(local: &[Value], previewed: &mut [Value
 
 /// "Omit `source` when `.railway/railway.ts` should manage service settings but
 /// not declare a GitHub repository or Docker image." The live source stays.
+/// The same holds for a database node that states none.
 fn leaves_source_unmanaged(resource: &Value) -> bool {
-    resource_type(resource) == "service"
+    matches!(resource_type(resource), "service" | "database")
         && resource.get("source").is_none()
         && !is_function_resource(resource)
 }

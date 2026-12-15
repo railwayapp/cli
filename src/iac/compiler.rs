@@ -948,6 +948,9 @@ pub fn environment_config_to_graph(
                     "engine": engine,
                     "name": name,
                     "image": image,
+                    // As the SDKs write a database: the image is its source too.
+                    // Without it the plan read the running image as `null`.
+                    "source": { "type": "image", "image": image },
                     "output": output,
                     "defaultMountPath": if service.get("volumeMounts").and_then(Value::as_object).is_some_and(|m| !m.is_empty()) {
                         service.get("deploy").and_then(|d| d.get("requiredMountPath")).cloned().unwrap_or(Value::Null)
