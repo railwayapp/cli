@@ -39,6 +39,7 @@ pub(crate) struct ResourceRef {
     pub name: String,
 }
 
+pub mod credentials;
 pub mod ha;
 pub mod ops_log;
 pub mod pitr;
@@ -72,6 +73,7 @@ pub enum Action {
     Ha(ha::Args),
     Pitr(pitr::Args),
     Pooling(pool::Args),
+    Credentials(credentials::Args),
     History(HistoryArgs),
 }
 
@@ -140,6 +142,17 @@ pub async fn dispatch(
             )
             .await
         }
+        Action::Credentials(sub) => {
+            credentials::command(
+                engine,
+                sub,
+                project.clone(),
+                service.clone(),
+                environment.clone(),
+                json,
+            )
+            .await
+        }
         Action::History(_) => unreachable!("handled above"),
     };
     let result = result.map_err(add_api_mismatch_guidance);
@@ -154,7 +167,7 @@ pub async fn dispatch(
         &ops_log::OpsLogEntry {
             timestamp: chrono::Utc::now(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
-            args: std::env::args().skip(1).collect(),
+            args: loggable_args(std::env::args().skip(1)),
             project,
             environment,
             service,
@@ -172,6 +185,27 @@ pub async fn dispatch(
     );
 
     result
+}
+
+/// The argument vector as the audit trail keeps it. A 2FA code is the one
+/// value these commands take that has no place in a file.
+fn loggable_args(args: impl Iterator<Item = String>) -> Vec<String> {
+    const FLAG: &str = "--2fa-code";
+    const REDACTED: &str = "<redacted>";
+
+    let mut follows_flag = false;
+    args.map(|arg| {
+        if std::mem::take(&mut follows_flag) {
+            return REDACTED.to_string();
+        }
+        if arg == FLAG {
+            follows_flag = true;
+        } else if arg.starts_with(&format!("{FLAG}=")) {
+            return format!("{FLAG}={REDACTED}");
+        }
+        arg
+    })
+    .collect()
 }
 
 /// The selectors that actually applied: explicit flags win; otherwise the
@@ -433,6 +467,38 @@ mod tests {
         assert!(rendered.contains("railway upgrade"));
         // The server's own message stays visible in the chain.
         assert!(rendered.contains("This operation has moved"));
+    }
+
+    #[test]
+    fn the_audit_trail_never_keeps_a_2fa_code() {
+        let logged = |argv: &[&str]| loggable_args(argv.iter().map(|arg| arg.to_string()));
+
+        assert_eq!(
+            logged(&[
+                "postgres",
+                "credentials",
+                "--reset",
+                "--2fa-code",
+                "123456",
+                "--yes"
+            ]),
+            [
+                "postgres",
+                "credentials",
+                "--reset",
+                "--2fa-code",
+                "<redacted>",
+                "--yes"
+            ]
+        );
+        assert_eq!(
+            logged(&["postgres", "credentials", "--2fa-code=123456"]),
+            ["postgres", "credentials", "--2fa-code=<redacted>"]
+        );
+        assert_eq!(
+            logged(&["postgres", "pitr", "status", "--service", "db"]),
+            ["postgres", "pitr", "status", "--service", "db"]
+        );
     }
 
     #[test]
