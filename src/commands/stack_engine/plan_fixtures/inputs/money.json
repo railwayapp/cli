@@ -1,0 +1,26 @@
+{
+  "project": {
+    "name": "money",
+    "resources": [
+      {
+        "address": "service.shop",
+        "type": "service",
+        "name": "shop",
+        "source": {
+          "type": "image",
+          "image": "busybox"
+        },
+        "deploy": {
+          "startCommand": "echo $HOME"
+        },
+        "variables": {
+          "PRICE": {
+            "type": "literal",
+            "value": "costs $5"
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

@@ -1,0 +1,563 @@
+{
+  "plan": {
+    "project": "data",
+    "slug": "data",
+    "root": "/project",
+    "environment": "local",
+    "services": [
+      {
+        "key": "postgres",
+        "name": "postgres",
+        "address": "database.postgres",
+        "kind": "database",
+        "engine": "postgres",
+        "image": "postgres:latest",
+        "preDeploy": [],
+        "port": 5432,
+        "healthcheck": {
+          "test": "pg_isready -q -h 127.0.0.1 -p 5432 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"",
+          "timeoutSec": 120
+        },
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "ea6177e1-9d70-46d2-af39-bc0e18e3ee49",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "data",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b0b48a6b-13bd-4c33-a6d2-3fb99d336c54",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "postgres",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "c05ea015-07d4-42ae-a945-a2300392437b",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "3e190a8f-c85c-4357-a304-d043d84ade09",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "postgres.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_DOMAIN": {
+            "value": "localhost",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_PORT": {
+            "value": "5432",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_APPLICATION_PORT": {
+            "value": "5432",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "postgres-data",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/data",
+            "origin": "railway"
+          },
+          "PGDATA": {
+            "value": "/var/lib/postgresql/data/pgdata",
+            "origin": "database"
+          },
+          "PGHOST": {
+            "value": "postgres.railway.internal",
+            "origin": "database"
+          },
+          "PGPORT": {
+            "value": "5432",
+            "origin": "database"
+          },
+          "PGUSER": {
+            "value": "postgres",
+            "origin": "database"
+          },
+          "PGDATABASE": {
+            "value": "railway",
+            "origin": "database"
+          },
+          "PGPASSWORD": {
+            "value": "secret-for-postgres.POSTGRES_PASSWORD",
+            "origin": "database",
+            "masked": "•••"
+          },
+          "POSTGRES_DB": {
+            "value": "railway",
+            "origin": "database"
+          },
+          "DATABASE_URL": {
+            "value": "postgresql://postgres:secret-for-postgres.POSTGRES_PASSWORD@postgres.railway.internal:5432/railway",
+            "origin": "database",
+            "masked": "postgresql://postgres:•••@postgres.railway.internal:5432/railway"
+          },
+          "POSTGRES_USER": {
+            "value": "postgres",
+            "origin": "database"
+          },
+          "SSL_CERT_DAYS": {
+            "value": "820",
+            "origin": "database"
+          },
+          "POSTGRES_PASSWORD": {
+            "value": "secret-for-postgres.POSTGRES_PASSWORD",
+            "origin": "generated",
+            "masked": "•••"
+          },
+          "DATABASE_PUBLIC_URL": {
+            "value": "postgresql://postgres:secret-for-postgres.POSTGRES_PASSWORD@localhost:5432/railway",
+            "origin": "database",
+            "masked": "postgresql://postgres:•••@localhost:5432/railway"
+          }
+        },
+        "privateDomain": "postgres.railway.internal",
+        "tcp": [
+          {
+            "internal": 5432,
+            "host": 5432
+          }
+        ],
+        "volumes": [
+          {
+            "volume": "postgres-data",
+            "mountPath": "/data"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "redis",
+        "name": "redis",
+        "address": "database.redis",
+        "kind": "database",
+        "engine": "redis",
+        "image": "redis:latest",
+        "preDeploy": [],
+        "port": 6379,
+        "healthcheck": {
+          "test": "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG",
+          "timeoutSec": 120
+        },
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "user": "0:0",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "ea6177e1-9d70-46d2-af39-bc0e18e3ee49",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "data",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b0b48a6b-13bd-4c33-a6d2-3fb99d336c54",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "redis",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "3fc0ca3a-a4f4-44e8-ada9-f9c5a8e74224",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "06c48900-491b-48a7-aace-1ceedac408d0",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "redis.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_DOMAIN": {
+            "value": "localhost",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_PORT": {
+            "value": "6379",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_APPLICATION_PORT": {
+            "value": "6379",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "redis-data",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/data",
+            "origin": "railway"
+          },
+          "REDISHOST": {
+            "value": "redis.railway.internal",
+            "origin": "database"
+          },
+          "REDISPORT": {
+            "value": "6379",
+            "origin": "database"
+          },
+          "REDISUSER": {
+            "value": "default",
+            "origin": "database"
+          },
+          "REDIS_PASSWORD": {
+            "value": "secret-for-redis.REDIS_PASSWORD",
+            "origin": "generated",
+            "masked": "•••"
+          },
+          "REDISPASSWORD": {
+            "value": "secret-for-redis.REDIS_PASSWORD",
+            "origin": "database",
+            "masked": "•••"
+          },
+          "REDIS_URL": {
+            "value": "redis://default:secret-for-redis.REDIS_PASSWORD@redis.railway.internal:6379",
+            "origin": "database",
+            "masked": "redis://default:•••@redis.railway.internal:6379"
+          },
+          "REDIS_PUBLIC_URL": {
+            "value": "redis://default:secret-for-redis.REDIS_PASSWORD@localhost:6379",
+            "origin": "database",
+            "masked": "redis://default:•••@localhost:6379"
+          }
+        },
+        "privateDomain": "redis.railway.internal",
+        "tcp": [
+          {
+            "internal": 6379,
+            "host": 6379
+          }
+        ],
+        "volumes": [
+          {
+            "volume": "redis-data",
+            "mountPath": "/data"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "mysql",
+        "name": "mysql",
+        "address": "database.mysql",
+        "kind": "database",
+        "engine": "mysql",
+        "image": "mysql:latest",
+        "preDeploy": [],
+        "port": 3306,
+        "healthcheck": {
+          "test": "mysqladmin ping -h 127.0.0.1 -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent",
+          "timeoutSec": 120
+        },
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "ea6177e1-9d70-46d2-af39-bc0e18e3ee49",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "data",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b0b48a6b-13bd-4c33-a6d2-3fb99d336c54",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "mysql",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "d17df422-7f52-4473-ab8c-cfab5c08b78d",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "a9d43137-6c10-4ba4-a895-0ea96caedebe",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "mysql.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_DOMAIN": {
+            "value": "localhost",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_PORT": {
+            "value": "3306",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_APPLICATION_PORT": {
+            "value": "3306",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "mysql-data",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/data",
+            "origin": "railway"
+          },
+          "MYSQLHOST": {
+            "value": "mysql.railway.internal",
+            "origin": "database"
+          },
+          "MYSQLPORT": {
+            "value": "3306",
+            "origin": "database"
+          },
+          "MYSQLUSER": {
+            "value": "root",
+            "origin": "database"
+          },
+          "MYSQL_ROOT_PASSWORD": {
+            "value": "secret-for-mysql.MYSQL_ROOT_PASSWORD",
+            "origin": "generated",
+            "masked": "•••"
+          },
+          "MYSQLPASSWORD": {
+            "value": "secret-for-mysql.MYSQL_ROOT_PASSWORD",
+            "origin": "database",
+            "masked": "•••"
+          },
+          "MYSQL_DATABASE": {
+            "value": "railway",
+            "origin": "database"
+          },
+          "MYSQLDATABASE": {
+            "value": "railway",
+            "origin": "database"
+          },
+          "MYSQL_URL": {
+            "value": "mysql://root:secret-for-mysql.MYSQL_ROOT_PASSWORD@mysql.railway.internal:3306/railway",
+            "origin": "database",
+            "masked": "mysql://root:•••@mysql.railway.internal:3306/railway"
+          },
+          "MYSQL_PUBLIC_URL": {
+            "value": "mysql://root:secret-for-mysql.MYSQL_ROOT_PASSWORD@localhost:3306/railway",
+            "origin": "database",
+            "masked": "mysql://root:•••@localhost:3306/railway"
+          }
+        },
+        "privateDomain": "mysql.railway.internal",
+        "tcp": [
+          {
+            "internal": 3306,
+            "host": 3306
+          }
+        ],
+        "volumes": [
+          {
+            "volume": "mysql-data",
+            "mountPath": "/data"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "mongo",
+        "name": "mongo",
+        "address": "database.mongo",
+        "kind": "database",
+        "engine": "mongo",
+        "image": "mongo:latest",
+        "preDeploy": [],
+        "port": 27017,
+        "healthcheck": {
+          "test": "mongosh --quiet --eval \"db.adminCommand('ping').ok\" | grep -q 1",
+          "timeoutSec": 120
+        },
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "ea6177e1-9d70-46d2-af39-bc0e18e3ee49",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "data",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "b0b48a6b-13bd-4c33-a6d2-3fb99d336c54",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "mongo",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "d601da99-4716-463d-a445-64b75df6bc51",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "8a4b83a9-9fa1-4bf3-a8b2-8dd678ee54d1",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "mongo.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_DOMAIN": {
+            "value": "localhost",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_PROXY_PORT": {
+            "value": "27017",
+            "origin": "railway"
+          },
+          "RAILWAY_TCP_APPLICATION_PORT": {
+            "value": "27017",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "mongo-data",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/data",
+            "origin": "railway"
+          },
+          "MONGOHOST": {
+            "value": "mongo.railway.internal",
+            "origin": "database"
+          },
+          "MONGOPORT": {
+            "value": "27017",
+            "origin": "database"
+          },
+          "MONGO_INITDB_ROOT_USERNAME": {
+            "value": "mongo",
+            "origin": "database"
+          },
+          "MONGO_INITDB_ROOT_PASSWORD": {
+            "value": "secret-for-mongo.MONGO_INITDB_ROOT_PASSWORD",
+            "origin": "generated",
+            "masked": "•••"
+          },
+          "MONGOUSER": {
+            "value": "mongo",
+            "origin": "database"
+          },
+          "MONGOPASSWORD": {
+            "value": "secret-for-mongo.MONGO_INITDB_ROOT_PASSWORD",
+            "origin": "database",
+            "masked": "•••"
+          },
+          "MONGO_URL": {
+            "value": "mongodb://mongo:secret-for-mongo.MONGO_INITDB_ROOT_PASSWORD@mongo.railway.internal:27017",
+            "origin": "database",
+            "masked": "mongodb://mongo:•••@mongo.railway.internal:27017"
+          },
+          "MONGO_PUBLIC_URL": {
+            "value": "mongodb://mongo:secret-for-mongo.MONGO_INITDB_ROOT_PASSWORD@localhost:27017",
+            "origin": "database",
+            "masked": "mongodb://mongo:•••@localhost:27017"
+          }
+        },
+        "privateDomain": "mongo.railway.internal",
+        "tcp": [
+          {
+            "internal": 27017,
+            "host": 27017
+          }
+        ],
+        "volumes": [
+          {
+            "volume": "mongo-data",
+            "mountPath": "/data"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      }
+    ],
+    "buckets": [],
+    "router": {
+      "key": "railway-router",
+      "port": 80,
+      "routes": [],
+      "canvasUrl": "http://data.localhost",
+      "canvasSites": [
+        {
+          "host": "data.localhost",
+          "listen": 80,
+          "external": false
+        }
+      ]
+    },
+    "volumes": [
+      "mongo-data",
+      "mysql-data",
+      "postgres-data",
+      "redis-data"
+    ],
+    "off": [],
+    "offRefs": [],
+    "attached": [],
+    "notEmulated": [],
+    "warnings": []
+  },
+  "env": {
+    "stateDir": "/state",
+    "holdPort": null,
+    "feedToken": null,
+    "cpus": 12
+  },
+  "options": {}
+}

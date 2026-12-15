@@ -1,0 +1,22 @@
+{
+  "project": {
+    "name": "__CONFORMANCE_PROJECT__",
+    "resources": [
+      {
+        "address": "service.api",
+        "type": "service",
+        "kind": "empty",
+        "name": "api",
+        "source": {
+          "type": "empty",
+          "rootDirectory": "apps/api"
+        },
+        "deploy": {
+          "startCommand": "node server.js",
+          "healthcheckPath": "/health"
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

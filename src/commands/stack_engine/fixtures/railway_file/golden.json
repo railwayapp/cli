@@ -1,0 +1,427 @@
+{
+  "cases": [
+    {
+      "name": "api-postgres-bucket",
+      "files": [
+        {
+          "path": ".railway/functions/cleanup.ts",
+          "text": "// Source of the `nightly-cleanup` function in ../function.ts. Railway runs it\n// with Bun on the cron schedule declared there; `process.env.DATABASE_URL`\n// comes from the `env` block on the service.\nconst databaseUrl = process.env.DATABASE_URL;\nif (!databaseUrl) throw new Error(\"DATABASE_URL is not set\");\n\nconsole.log(`cleaning up stale rows in ${new URL(databaseUrl).hostname}`);\n"
+        },
+        {
+          "path": ".railway/functions/hello.ts",
+          "text": "// Source of the `hello` function in ../function.ts. Railway runs it with Bun\n// on the function image; the file is base64-encoded into the start command.\nexport default {\n  fetch: () => new Response(\"hello from a function\"),\n};\n"
+        },
+        {
+          "path": ".railway/railway.ts",
+          "text": "import {\n  bucket,\n  defineRailway,\n  github,\n  postgres,\n  project,\n  service,\n} from \"railway/iac\";\n\nexport default defineRailway(() => {\n  const db = postgres(\"Postgres\");\n  const uploads = bucket(\"uploads\");\n\n  return project(\"api-with-data\", {\n    resources: [\n      db,\n      uploads,\n\n      service(\"api\", {\n        source: github(\"acme/api\", { rootDirectory: \"apps/api\" }),\n        build: \"pnpm --filter api build\",\n        start: \"pnpm --filter api start\",\n        healthcheck: \"/health\",\n        replicas: {\n          \"us-west1\": 2,\n        },\n        domains: [{ domain: \"api.example.com\", port: 3000 }],\n        env: {\n          NODE_ENV: \"production\",\n          DATABASE_URL: db.env.DATABASE_URL,\n          S3_BUCKET: \"uploads\",\n          SESSION_SECRET: { generator: \"secret(32)\", isSealed: true },\n        },\n      }),\n    ],\n  });\n});\n"
+        }
+      ],
+      "project": {
+        "name": "api-with-data",
+        "resources": [
+          {
+            "address": "database.Postgres",
+            "type": "database",
+            "kind": "database",
+            "engine": "postgres",
+            "name": "Postgres",
+            "image": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+            "output": "DATABASE_URL",
+            "defaultMountPath": "/var/lib/postgresql/data",
+            "source": {
+              "type": "image",
+              "image": "ghcr.io/railwayapp-templates/postgres-ssl:18"
+            }
+          },
+          {
+            "address": "bucket.uploads",
+            "type": "bucket",
+            "name": "uploads",
+            "config": {}
+          },
+          {
+            "address": "service.api",
+            "type": "service",
+            "kind": "github",
+            "name": "api",
+            "source": {
+              "type": "github",
+              "repo": "acme/api",
+              "branch": "main",
+              "rootDirectory": "apps/api"
+            },
+            "build": {
+              "buildCommand": "pnpm --filter api build"
+            },
+            "deploy": {
+              "startCommand": "pnpm --filter api start",
+              "healthcheckPath": "/health",
+              "multiRegionConfig": {
+                "us-west1": {
+                  "numReplicas": 2
+                }
+              }
+            },
+            "networking": {
+              "customDomains": {
+                "api.example.com": {
+                  "port": 3000
+                }
+              }
+            },
+            "variables": {
+              "NODE_ENV": {
+                "type": "literal",
+                "value": "production"
+              },
+              "DATABASE_URL": {
+                "type": "reference",
+                "resource": "database.Postgres",
+                "output": "DATABASE_URL"
+              },
+              "S3_BUCKET": {
+                "type": "literal",
+                "value": "uploads"
+              },
+              "SESSION_SECRET": {
+                "type": "raw",
+                "value": {
+                  "generator": "secret(32)",
+                  "isSealed": true
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "function",
+      "files": [
+        {
+          "path": ".railway/functions/cleanup.ts",
+          "text": "// Source of the `nightly-cleanup` function in ../function.ts. Railway runs it\n// with Bun on the cron schedule declared there; `process.env.DATABASE_URL`\n// comes from the `env` block on the service.\nconst databaseUrl = process.env.DATABASE_URL;\nif (!databaseUrl) throw new Error(\"DATABASE_URL is not set\");\n\nconsole.log(`cleaning up stale rows in ${new URL(databaseUrl).hostname}`);\n"
+        },
+        {
+          "path": ".railway/functions/hello.ts",
+          "text": "// Source of the `hello` function in ../function.ts. Railway runs it with Bun\n// on the function image; the file is base64-encoded into the start command.\nexport default {\n  fetch: () => new Response(\"hello from a function\"),\n};\n"
+        },
+        {
+          "path": ".railway/railway.ts",
+          "text": "import { defineRailway, fn, postgres, project } from \"railway/iac\";\n\nexport default defineRailway(() => {\n  const db = postgres(\"db\");\n\n  return project(\"functions\", {\n    resources: [\n      db,\n\n      // A Railway Function is a single file. `codeFile` is read when the\n      // config is evaluated and base64-encoded into the start command of a\n      // service running the function image, so there is no repository to\n      // point at. Relative paths are relative to this file. The dashboard\n      // shows and edits the deployed source.\n      fn(\"hello\", {\n        codeFile: \"./functions/hello.ts\",\n        domains: [\"hello.example.com\"],\n      }),\n\n      // The source limit (just under 96 KB) applies to the file's bytes.\n      fn(\"nightly-cleanup\", {\n        codeFile: \"./functions/cleanup.ts\",\n        deploy: { cronSchedule: \"0 2 * * *\", restartPolicyType: \"NEVER\" },\n        env: { DATABASE_URL: db.env.DATABASE_URL },\n      }),\n    ],\n  });\n});\n"
+        }
+      ],
+      "project": {
+        "name": "functions",
+        "resources": [
+          {
+            "address": "database.db",
+            "type": "database",
+            "kind": "database",
+            "engine": "postgres",
+            "name": "db",
+            "image": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+            "output": "DATABASE_URL",
+            "defaultMountPath": "/var/lib/postgresql/data",
+            "source": {
+              "type": "image",
+              "image": "ghcr.io/railwayapp-templates/postgres-ssl:18"
+            }
+          },
+          {
+            "address": "service.hello",
+            "type": "service",
+            "kind": "function",
+            "name": "hello",
+            "source": {
+              "type": "image",
+              "image": "ghcr.io/railwayapp/function-bun:1.4.0"
+            },
+            "deploy": {
+              "startCommand": "./run.sh Ly8gU291cmNlIG9mIHRoZSBgaGVsbG9gIGZ1bmN0aW9uIGluIC4uL2Z1bmN0aW9uLnRzLiBSYWlsd2F5IHJ1bnMgaXQgd2l0aCBCdW4KLy8gb24gdGhlIGZ1bmN0aW9uIGltYWdlOyB0aGUgZmlsZSBpcyBiYXNlNjQtZW5jb2RlZCBpbnRvIHRoZSBzdGFydCBjb21tYW5kLgpleHBvcnQgZGVmYXVsdCB7CiAgZmV0Y2g6ICgpID0+IG5ldyBSZXNwb25zZSgiaGVsbG8gZnJvbSBhIGZ1bmN0aW9uIiksCn07Cg=="
+            },
+            "networking": {
+              "customDomains": {
+                "hello.example.com": {
+                  "port": 8080
+                }
+              }
+            }
+          },
+          {
+            "address": "service.nightly-cleanup",
+            "type": "service",
+            "kind": "function",
+            "name": "nightly-cleanup",
+            "source": {
+              "type": "image",
+              "image": "ghcr.io/railwayapp/function-bun:1.4.0"
+            },
+            "deploy": {
+              "cronSchedule": "0 2 * * *",
+              "restartPolicyType": "NEVER",
+              "startCommand": "./run.sh Ly8gU291cmNlIG9mIHRoZSBgbmlnaHRseS1jbGVhbnVwYCBmdW5jdGlvbiBpbiAuLi9mdW5jdGlvbi50cy4gUmFpbHdheSBydW5zIGl0Ci8vIHdpdGggQnVuIG9uIHRoZSBjcm9uIHNjaGVkdWxlIGRlY2xhcmVkIHRoZXJlOyBgcHJvY2Vzcy5lbnYuREFUQUJBU0VfVVJMYAovLyBjb21lcyBmcm9tIHRoZSBgZW52YCBibG9jayBvbiB0aGUgc2VydmljZS4KY29uc3QgZGF0YWJhc2VVcmwgPSBwcm9jZXNzLmVudi5EQVRBQkFTRV9VUkw7CmlmICghZGF0YWJhc2VVcmwpIHRocm93IG5ldyBFcnJvcigiREFUQUJBU0VfVVJMIGlzIG5vdCBzZXQiKTsKCmNvbnNvbGUubG9nKGBjbGVhbmluZyB1cCBzdGFsZSByb3dzIGluICR7bmV3IFVSTChkYXRhYmFzZVVybCkuaG9zdG5hbWV9YCk7Cg=="
+            },
+            "variables": {
+              "DATABASE_URL": {
+                "type": "reference",
+                "resource": "database.db",
+                "output": "DATABASE_URL"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "minimal",
+      "files": [
+        {
+          "path": ".railway/functions/cleanup.ts",
+          "text": "// Source of the `nightly-cleanup` function in ../function.ts. Railway runs it\n// with Bun on the cron schedule declared there; `process.env.DATABASE_URL`\n// comes from the `env` block on the service.\nconst databaseUrl = process.env.DATABASE_URL;\nif (!databaseUrl) throw new Error(\"DATABASE_URL is not set\");\n\nconsole.log(`cleaning up stale rows in ${new URL(databaseUrl).hostname}`);\n"
+        },
+        {
+          "path": ".railway/functions/hello.ts",
+          "text": "// Source of the `hello` function in ../function.ts. Railway runs it with Bun\n// on the function image; the file is base64-encoded into the start command.\nexport default {\n  fetch: () => new Response(\"hello from a function\"),\n};\n"
+        },
+        {
+          "path": ".railway/railway.ts",
+          "text": "import { defineRailway, github, project, service } from \"railway/iac\";\n\nexport default defineRailway(() =>\n  project(\"minimal-web\", {\n    resources: [\n      service(\"web\", {\n        source: github(\"acme/minimal-web\"),\n        build: \"pnpm build\",\n        start: \"pnpm start\",\n        healthcheck: \"/health\",\n        env: {\n          NODE_ENV: \"production\",\n        },\n      }),\n    ],\n  }),\n);\n"
+        },
+        {
+          "path": "package.json",
+          "text": "{\"name\":\"app\",\"type\":\"commonjs\"}\n"
+        }
+      ],
+      "project": {
+        "name": "minimal-web",
+        "resources": [
+          {
+            "address": "service.web",
+            "type": "service",
+            "kind": "github",
+            "name": "web",
+            "source": {
+              "type": "github",
+              "repo": "acme/minimal-web",
+              "branch": "main"
+            },
+            "build": {
+              "buildCommand": "pnpm build"
+            },
+            "deploy": {
+              "startCommand": "pnpm start",
+              "healthcheckPath": "/health"
+            },
+            "variables": {
+              "NODE_ENV": {
+                "type": "literal",
+                "value": "production"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "todo-list",
+      "files": [
+        {
+          "path": ".railway/functions/cleanup.ts",
+          "text": "// Source of the `nightly-cleanup` function in ../function.ts. Railway runs it\n// with Bun on the cron schedule declared there; `process.env.DATABASE_URL`\n// comes from the `env` block on the service.\nconst databaseUrl = process.env.DATABASE_URL;\nif (!databaseUrl) throw new Error(\"DATABASE_URL is not set\");\n\nconsole.log(`cleaning up stale rows in ${new URL(databaseUrl).hostname}`);\n"
+        },
+        {
+          "path": ".railway/functions/hello.ts",
+          "text": "// Source of the `hello` function in ../function.ts. Railway runs it with Bun\n// on the function image; the file is base64-encoded into the start command.\nexport default {\n  fetch: () => new Response(\"hello from a function\"),\n};\n"
+        },
+        {
+          "path": ".railway/railway.ts",
+          "text": "import { defineRailway, github, project, redis, service } from \"railway/iac\";\n\nexport default defineRailway(() => {\n  const cache = redis(\"api-cache\");\n  const repo = \"futurepastori/todo-iac-example\";\n\n  return project(\"todo-list\", {\n    resources: [\n      cache,\n\n      service(\"backend\", {\n        source: github(repo, { rootDirectory: \"apps/backend\" }),\n        build: \"pnpm install --frozen-lockfile && pnpm --filter backend build\",\n        start: \"pnpm --filter backend start\",\n        healthcheck: \"/health\",\n        env: {\n          PORT: \"3000\",\n          REDIS_URL: cache.env.REDIS_URL,\n          CORS_ORIGIN: \"${{frontend.RAILWAY_PUBLIC_DOMAIN}}\",\n        },\n      }),\n\n      service(\"frontend\", {\n        source: github(repo, { rootDirectory: \"apps/frontend\" }),\n        build: \"pnpm install --frozen-lockfile && pnpm --filter frontend build\",\n        start: \"pnpm --filter frontend preview -- --port ${PORT:-4173}\",\n        preDeploy: \"pnpm --filter frontend generate-sitemap\",\n        replicas: {\n          \"us-west1\": 3,\n          \"europe-west4\": 2,\n        },\n        env: {\n          VITE_API_URL: \"https://${{backend.RAILWAY_PUBLIC_DOMAIN}}\",\n        },\n      }),\n    ],\n  });\n});\n"
+        }
+      ],
+      "project": {
+        "name": "todo-list",
+        "resources": [
+          {
+            "address": "database.api-cache",
+            "type": "database",
+            "kind": "database",
+            "engine": "redis",
+            "name": "api-cache",
+            "image": "railwayapp/redis:8.2",
+            "output": "REDIS_URL",
+            "defaultMountPath": "/bitnami",
+            "source": {
+              "type": "image",
+              "image": "railwayapp/redis:8.2"
+            }
+          },
+          {
+            "address": "service.backend",
+            "type": "service",
+            "kind": "github",
+            "name": "backend",
+            "source": {
+              "type": "github",
+              "repo": "futurepastori/todo-iac-example",
+              "branch": "main",
+              "rootDirectory": "apps/backend"
+            },
+            "build": {
+              "buildCommand": "pnpm install --frozen-lockfile && pnpm --filter backend build"
+            },
+            "deploy": {
+              "startCommand": "pnpm --filter backend start",
+              "healthcheckPath": "/health"
+            },
+            "variables": {
+              "PORT": {
+                "type": "literal",
+                "value": "3000"
+              },
+              "REDIS_URL": {
+                "type": "reference",
+                "resource": "database.api-cache",
+                "output": "REDIS_URL"
+              },
+              "CORS_ORIGIN": {
+                "type": "literal",
+                "value": "${{frontend.RAILWAY_PUBLIC_DOMAIN}}"
+              }
+            }
+          },
+          {
+            "address": "service.frontend",
+            "type": "service",
+            "kind": "github",
+            "name": "frontend",
+            "source": {
+              "type": "github",
+              "repo": "futurepastori/todo-iac-example",
+              "branch": "main",
+              "rootDirectory": "apps/frontend"
+            },
+            "build": {
+              "buildCommand": "pnpm install --frozen-lockfile && pnpm --filter frontend build"
+            },
+            "deploy": {
+              "startCommand": "pnpm --filter frontend preview -- --port ${PORT:-4173}",
+              "preDeployCommand": [
+                "pnpm --filter frontend generate-sitemap"
+              ],
+              "multiRegionConfig": {
+                "us-west1": {
+                  "numReplicas": 3
+                },
+                "europe-west4": {
+                  "numReplicas": 2
+                }
+              }
+            },
+            "variables": {
+              "VITE_API_URL": {
+                "type": "literal",
+                "value": "https://${{backend.RAILWAY_PUBLIC_DOMAIN}}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "workers",
+      "files": [
+        {
+          "path": ".railway/functions/cleanup.ts",
+          "text": "// Source of the `nightly-cleanup` function in ../function.ts. Railway runs it\n// with Bun on the cron schedule declared there; `process.env.DATABASE_URL`\n// comes from the `env` block on the service.\nconst databaseUrl = process.env.DATABASE_URL;\nif (!databaseUrl) throw new Error(\"DATABASE_URL is not set\");\n\nconsole.log(`cleaning up stale rows in ${new URL(databaseUrl).hostname}`);\n"
+        },
+        {
+          "path": ".railway/functions/hello.ts",
+          "text": "// Source of the `hello` function in ../function.ts. Railway runs it with Bun\n// on the function image; the file is base64-encoded into the start command.\nexport default {\n  fetch: () => new Response(\"hello from a function\"),\n};\n"
+        },
+        {
+          "path": ".railway/railway.ts",
+          "text": "import { defineRailway, github, project, redis, service } from \"railway/iac\";\n\nexport default defineRailway(() => {\n  const queue = redis(\"queue\");\n\n  return project(\"background-workers\", {\n    resources: [\n      queue,\n\n      service(\"worker\", {\n        source: github(\"acme/background-workers\"),\n        build: \"pnpm build\",\n        start: \"pnpm worker:start\",\n        replicas: {\n          \"us-west1\": 4,\n        },\n        env: {\n          QUEUE_URL: queue.env.REDIS_URL,\n          WORKER_CONCURRENCY: \"8\",\n        },\n      }),\n\n      service(\"scheduler\", {\n        source: github(\"acme/background-workers\"),\n        build: \"pnpm build\",\n        start: \"pnpm jobs:nightly\",\n        deploy: {\n          cronSchedule: \"0 2 * * *\",\n          restartPolicyType: \"NEVER\",\n        },\n        env: {\n          QUEUE_URL: queue.env.REDIS_URL,\n        },\n      }),\n    ],\n  });\n});\n"
+        }
+      ],
+      "project": {
+        "name": "background-workers",
+        "resources": [
+          {
+            "address": "database.queue",
+            "type": "database",
+            "kind": "database",
+            "engine": "redis",
+            "name": "queue",
+            "image": "railwayapp/redis:8.2",
+            "output": "REDIS_URL",
+            "defaultMountPath": "/bitnami",
+            "source": {
+              "type": "image",
+              "image": "railwayapp/redis:8.2"
+            }
+          },
+          {
+            "address": "service.worker",
+            "type": "service",
+            "kind": "github",
+            "name": "worker",
+            "source": {
+              "type": "github",
+              "repo": "acme/background-workers",
+              "branch": "main"
+            },
+            "build": {
+              "buildCommand": "pnpm build"
+            },
+            "deploy": {
+              "startCommand": "pnpm worker:start",
+              "multiRegionConfig": {
+                "us-west1": {
+                  "numReplicas": 4
+                }
+              }
+            },
+            "variables": {
+              "QUEUE_URL": {
+                "type": "reference",
+                "resource": "database.queue",
+                "output": "REDIS_URL"
+              },
+              "WORKER_CONCURRENCY": {
+                "type": "literal",
+                "value": "8"
+              }
+            }
+          },
+          {
+            "address": "service.scheduler",
+            "type": "service",
+            "kind": "github",
+            "name": "scheduler",
+            "source": {
+              "type": "github",
+              "repo": "acme/background-workers",
+              "branch": "main"
+            },
+            "build": {
+              "buildCommand": "pnpm build"
+            },
+            "deploy": {
+              "cronSchedule": "0 2 * * *",
+              "restartPolicyType": "NEVER",
+              "startCommand": "pnpm jobs:nightly"
+            },
+            "variables": {
+              "QUEUE_URL": {
+                "type": "reference",
+                "resource": "database.queue",
+                "output": "REDIS_URL"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

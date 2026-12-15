@@ -1,0 +1,20 @@
+{
+  "project": {
+    "name": "sources",
+    "resources": [
+      {
+        "address": "service.web",
+        "type": "service",
+        "name": "web",
+        "kind": "github",
+        "source": {
+          "type": "github",
+          "repo": "acme/web",
+          "branch": "main",
+          "rootDirectory": "apps/web"
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

@@ -59,6 +59,10 @@ pub mod setup;
 pub mod shell;
 pub mod skills;
 pub mod ssh;
+pub mod stack;
+// The local engine behind `railway stack`: Unix sockets, macOS and Linux only (see stack.rs).
+#[cfg(not(windows))]
+pub mod stack_engine;
 pub mod starship;
 pub mod status;
 pub mod tcp_proxy;
@@ -70,6 +74,7 @@ pub mod up;
 pub mod upgrade;
 pub mod usage;
 pub mod variable;
+pub mod version;
 pub mod volume;
 pub mod waf;
 pub mod whoami;

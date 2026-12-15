@@ -1,0 +1,81 @@
+{
+  "project": {
+    "name": "api-with-data",
+    "resources": [
+      {
+        "address": "database.Postgres",
+        "type": "database",
+        "kind": "database",
+        "engine": "postgres",
+        "name": "Postgres",
+        "image": "ghcr.io/railwayapp-templates/postgres-ssl:18",
+        "output": "DATABASE_URL",
+        "defaultMountPath": "/var/lib/postgresql/data",
+        "source": {
+          "type": "image",
+          "image": "ghcr.io/railwayapp-templates/postgres-ssl:18"
+        }
+      },
+      {
+        "address": "bucket.uploads",
+        "type": "bucket",
+        "name": "uploads",
+        "config": {}
+      },
+      {
+        "address": "service.api",
+        "type": "service",
+        "kind": "github",
+        "name": "api",
+        "source": {
+          "type": "github",
+          "repo": "acme/api",
+          "branch": "main",
+          "rootDirectory": "apps/api"
+        },
+        "build": {
+          "buildCommand": "pnpm --filter api build"
+        },
+        "deploy": {
+          "startCommand": "pnpm --filter api start",
+          "healthcheckPath": "/health",
+          "multiRegionConfig": {
+            "us-west1": {
+              "numReplicas": 2
+            }
+          }
+        },
+        "networking": {
+          "customDomains": {
+            "api.example.com": {
+              "port": 3000
+            }
+          }
+        },
+        "variables": {
+          "NODE_ENV": {
+            "type": "literal",
+            "value": "production"
+          },
+          "DATABASE_URL": {
+            "type": "reference",
+            "resource": "database.Postgres",
+            "output": "DATABASE_URL"
+          },
+          "S3_BUCKET": {
+            "type": "literal",
+            "value": "uploads"
+          },
+          "SESSION_SECRET": {
+            "type": "raw",
+            "value": {
+              "generator": "secret(32)",
+              "isSealed": true
+            }
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

@@ -1,0 +1,81 @@
+{
+  "project": {
+    "name": "background-workers",
+    "resources": [
+      {
+        "address": "database.queue",
+        "type": "database",
+        "kind": "database",
+        "engine": "redis",
+        "name": "queue",
+        "image": "railwayapp/redis:8.2",
+        "output": "REDIS_URL",
+        "defaultMountPath": "/bitnami",
+        "source": {
+          "type": "image",
+          "image": "railwayapp/redis:8.2"
+        }
+      },
+      {
+        "address": "service.worker",
+        "type": "service",
+        "kind": "github",
+        "name": "worker",
+        "source": {
+          "type": "github",
+          "repo": "acme/background-workers",
+          "branch": "main"
+        },
+        "build": {
+          "buildCommand": "pnpm build"
+        },
+        "deploy": {
+          "startCommand": "pnpm worker:start",
+          "multiRegionConfig": {
+            "us-west1": {
+              "numReplicas": 4
+            }
+          }
+        },
+        "variables": {
+          "QUEUE_URL": {
+            "type": "reference",
+            "resource": "database.queue",
+            "output": "REDIS_URL"
+          },
+          "WORKER_CONCURRENCY": {
+            "type": "literal",
+            "value": "8"
+          }
+        }
+      },
+      {
+        "address": "service.scheduler",
+        "type": "service",
+        "kind": "github",
+        "name": "scheduler",
+        "source": {
+          "type": "github",
+          "repo": "acme/background-workers",
+          "branch": "main"
+        },
+        "build": {
+          "buildCommand": "pnpm build"
+        },
+        "deploy": {
+          "cronSchedule": "0 2 * * *",
+          "restartPolicyType": "NEVER",
+          "startCommand": "pnpm jobs:nightly"
+        },
+        "variables": {
+          "QUEUE_URL": {
+            "type": "reference",
+            "resource": "database.queue",
+            "output": "REDIS_URL"
+          }
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

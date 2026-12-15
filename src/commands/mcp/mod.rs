@@ -10,6 +10,8 @@ mod lifecycle;
 pub(crate) mod params;
 mod proxy;
 mod sandbox_tools;
+#[cfg(not(windows))]
+pub(crate) mod through_dev;
 mod tools;
 use handler::RailwayMcp;
 
@@ -20,6 +22,13 @@ use handler::RailwayMcp;
 pub struct Args {
     #[clap(subcommand)]
     command: Option<Commands>,
+
+    /// Carry every message through the local engine of this project directory (`railway stack serve`) instead of
+    /// Railway's MCP server; reads no login. Read from the parsed command by main.rs, before anything else runs
+    #[cfg(not(windows))]
+    #[clap(long, value_name = "DIR", hide = true)]
+    #[allow(dead_code)]
+    engine_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Parser)]

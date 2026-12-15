@@ -1,0 +1,228 @@
+{
+  "files": [
+    {
+      "path": "package.json",
+      "text": "{\"name\":\"api\",\"scripts\":{\"build\":\"tsc\",\"start\":\"bun run src/index.ts\"}}\n",
+      "mode": 420
+    },
+    {
+      "path": "bun.lock",
+      "text": "lock v1\n",
+      "mode": 420
+    },
+    {
+      "path": "src/index.ts",
+      "text": "console.log(process.env.VITE_API_URL, process.env.DATABASE_URL);\n",
+      "mode": 420
+    },
+    {
+      "path": "src/run.sh",
+      "text": "#!/bin/sh\nexec bun src/index.ts\n",
+      "mode": 493
+    },
+    {
+      "path": "README.md",
+      "text": "# api\n",
+      "mode": 420
+    },
+    {
+      "path": "docs/notes.txt",
+      "text": "notes\n",
+      "mode": 420
+    },
+    {
+      "path": ".dockerignore",
+      "text": "*.md\ndocs/\n",
+      "mode": 420
+    },
+    {
+      "path": ".gitignore",
+      "text": "src/\n",
+      "mode": 420
+    },
+    {
+      "path": "node_modules/x/index.js",
+      "text": "x\n",
+      "mode": 420
+    }
+  ],
+  "link": {
+    "path": "main.ts",
+    "target": "src/index.ts"
+  },
+  "buildVariables": [
+    {
+      "input": [
+        {
+          "builder": "dockerfile"
+        },
+        [
+          "DATABASE_URL",
+          "API_KEY",
+          "GIT_SHA"
+        ],
+        {
+          "Dockerfile": "FROM node\nARG GIT_SHA\n  arg API_KEY=default\nRUN echo $DATABASE_URL\n"
+        }
+      ],
+      "out": [
+        "API_KEY",
+        "GIT_SHA"
+      ]
+    },
+    {
+      "input": [
+        {
+          "builder": "railpack"
+        },
+        [
+          "DATABASE_URL",
+          "NODE_ENV",
+          "VITE_X",
+          "GO",
+          "GOPATH",
+          "GOOGLE_KEY",
+          "CI",
+          "CIRCLE"
+        ],
+        {
+          "package.json": "{\"scripts\":{\"build\":\"vite build\"}}",
+          "src/a.ts": "import.meta.env.VITE_X"
+        }
+      ],
+      "out": [
+        "CI",
+        "GO",
+        "GOPATH",
+        "NODE_ENV",
+        "VITE_X"
+      ]
+    },
+    {
+      "input": [
+        {
+          "builder": "railpack",
+          "buildCommand": "echo $GIT_SHA"
+        },
+        [
+          "GIT_SHA",
+          "GIT_SHA_2",
+          "A.B"
+        ],
+        {
+          "railpack.json": "A.B"
+        }
+      ],
+      "out": [
+        "A.B",
+        "GIT_SHA"
+      ]
+    }
+  ],
+  "contextExcludes": [
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "migrations/pending/x.sql",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "README.md",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "apps/README.md",
+      "out": false
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "docs/a/b/n.txt",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "docs/n.txt",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "tmp/a",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "tmpfile",
+      "out": false
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "src/a.test.ts",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "src/d/a.test.ts",
+      "out": false
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": ".dockerignore",
+      "out": false
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "Dockerfile",
+      "out": false
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "build/x",
+      "out": true
+    },
+    {
+      "ignore": "# c\nmigrations/pending\n*.md\ndocs/**/*.txt\n/tmp/\nsrc/*.test.ts\n./build/\n",
+      "always": [
+        "Dockerfile"
+      ],
+      "path": "a?b",
+      "out": false
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "project": {
+    "name": "data",
+    "resources": [
+      {
+        "address": "database.postgres",
+        "type": "database",
+        "kind": "database",
+        "name": "postgres",
+        "engine": "postgres",
+        "image": "postgres:latest",
+        "source": {
+          "type": "image",
+          "image": "postgres:latest"
+        },
+        "defaultMountPath": "/data"
+      },
+      {
+        "address": "database.redis",
+        "type": "database",
+        "kind": "database",
+        "name": "redis",
+        "engine": "redis",
+        "image": "redis:latest",
+        "source": {
+          "type": "image",
+          "image": "redis:latest"
+        },
+        "defaultMountPath": "/data"
+      },
+      {
+        "address": "database.mysql",
+        "type": "database",
+        "kind": "database",
+        "name": "mysql",
+        "engine": "mysql",
+        "image": "mysql:latest",
+        "source": {
+          "type": "image",
+          "image": "mysql:latest"
+        },
+        "defaultMountPath": "/data"
+      },
+      {
+        "address": "database.mongo",
+        "type": "database",
+        "kind": "database",
+        "name": "mongo",
+        "engine": "mongo",
+        "image": "mongo:latest",
+        "source": {
+          "type": "image",
+          "image": "mongo:latest"
+        },
+        "defaultMountPath": "/data"
+      }
+    ]
+  },
+  "inputs": {}
+}

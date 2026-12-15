@@ -1,0 +1,189 @@
+{
+  "plan": {
+    "project": "vols",
+    "slug": "vols",
+    "root": "/project",
+    "environment": "local",
+    "services": [
+      {
+        "key": "attached",
+        "name": "attached",
+        "address": "service.attached",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 3,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "852bd468-a762-4c64-a86e-8682905d1542",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "vols",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "189dc0d8-8e99-4f04-af7d-63d2e398a911",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "attached",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "9700c31c-fa7c-452f-ad2f-d33f08961b75",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "c67184b1-b2dd-447b-a207-e57793a8f7b7",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "attached.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "uploads",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/srv/uploads",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "attached.railway.internal",
+        "tcp": [],
+        "volumes": [
+          {
+            "volume": "uploads",
+            "mountPath": "/srv/uploads"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      },
+      {
+        "key": "raw",
+        "name": "raw",
+        "address": "service.raw",
+        "kind": "image",
+        "image": "busybox:1.36",
+        "preDeploy": [],
+        "port": 8080,
+        "replicas": 1,
+        "declaredReplicas": 1,
+        "restart": "on-failure",
+        "env": {
+          "RAILWAY_ENVIRONMENT": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_NAME": {
+            "value": "local",
+            "origin": "railway"
+          },
+          "RAILWAY_ENVIRONMENT_ID": {
+            "value": "852bd468-a762-4c64-a86e-8682905d1542",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_NAME": {
+            "value": "vols",
+            "origin": "railway"
+          },
+          "RAILWAY_PROJECT_ID": {
+            "value": "189dc0d8-8e99-4f04-af7d-63d2e398a911",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_NAME": {
+            "value": "raw",
+            "origin": "railway"
+          },
+          "RAILWAY_SERVICE_ID": {
+            "value": "eb543749-1866-416b-add2-3037c05db81d",
+            "origin": "railway"
+          },
+          "RAILWAY_DEPLOYMENT_ID": {
+            "value": "134ee2bd-4adc-48a5-ae95-ef4ffaae3f10",
+            "origin": "railway"
+          },
+          "RAILWAY_PRIVATE_DOMAIN": {
+            "value": "raw.railway.internal",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_NAME": {
+            "value": "cache",
+            "origin": "railway"
+          },
+          "RAILWAY_VOLUME_MOUNT_PATH": {
+            "value": "/var/cache",
+            "origin": "railway"
+          },
+          "PORT": {
+            "value": "8080",
+            "origin": "railway"
+          }
+        },
+        "privateDomain": "raw.railway.internal",
+        "tcp": [],
+        "volumes": [
+          {
+            "volume": "cache",
+            "mountPath": "/var/cache"
+          }
+        ],
+        "dependsOn": [],
+        "refs": []
+      }
+    ],
+    "buckets": [],
+    "router": {
+      "key": "railway-router",
+      "port": 80,
+      "routes": [],
+      "canvasUrl": "http://vols.localhost",
+      "canvasSites": [
+        {
+          "host": "vols.localhost",
+          "listen": 80,
+          "external": false
+        }
+      ]
+    },
+    "volumes": [
+      "cache",
+      "uploads"
+    ],
+    "off": [],
+    "offRefs": [],
+    "attached": [],
+    "notEmulated": [
+      {
+        "subject": "attached",
+        "message": "3 replicas: running 1 here, behind the same load-balanced route"
+      }
+    ],
+    "warnings": []
+  },
+  "env": {
+    "stateDir": "/state",
+    "holdPort": null,
+    "feedToken": null,
+    "cpus": 12
+  },
+  "options": {}
+}

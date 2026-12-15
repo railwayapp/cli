@@ -1,0 +1,35 @@
+{
+  "project": {
+    "name": "Names",
+    "resources": [
+      {
+        "address": "service.My API",
+        "type": "service",
+        "name": "My API",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        }
+      },
+      {
+        "address": "service.my-api",
+        "type": "service",
+        "name": "my-api",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        }
+      },
+      {
+        "address": "service.railway-router",
+        "type": "service",
+        "name": "railway-router",
+        "source": {
+          "type": "image",
+          "image": "busybox:1.36"
+        }
+      }
+    ]
+  },
+  "inputs": {}
+}

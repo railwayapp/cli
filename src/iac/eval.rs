@@ -98,6 +98,27 @@ pub fn evaluate_file(file: &Path) -> Result<EvaluatedFile> {
 }
 
 pub fn evaluate_file_with_context(file: &Path, ctx: &EvalContext) -> Result<EvaluatedFile> {
+    evaluate_file_with_node(file, ctx, None)
+}
+
+/// How a caller has `node` started for a JavaScript or TypeScript file, in place of `node` with this process's
+/// environment, run to its end. Made by the local engine, which is not built on Windows.
+#[cfg_attr(windows, allow(dead_code))]
+pub struct NodeRun<'a> {
+    /// `node`, with the caller's environment and flags; the evaluator adds its own arguments and variables.
+    pub command: &'a dyn Fn() -> Command,
+    /// Node strips TypeScript's types by itself: `--experimental-strip-types` is left out.
+    pub strips_types: bool,
+    /// Runs the prepared command to its end.
+    pub run: &'a dyn Fn(&mut Command) -> std::io::Result<std::process::Output>,
+}
+
+/// [`evaluate_file_with_context`], with node started as `node` says (JavaScript and TypeScript only).
+pub fn evaluate_file_with_node(
+    file: &Path,
+    ctx: &EvalContext,
+    node: Option<&NodeRun>,
+) -> Result<EvaluatedFile> {
     let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let context_json = ctx.to_json().to_string();
     let ext = file
@@ -108,7 +129,9 @@ pub fn evaluate_file_with_context(file: &Path, ctx: &EvalContext) -> Result<Eval
     let payload = match ext.as_str() {
         "py" => evaluate_python(&file, &context_json)?,
         "go" => evaluate_go(&file, &context_json)?,
-        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => evaluate_javascript(&file, &context_json)?,
+        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => {
+            evaluate_javascript(&file, &context_json, node)?
+        }
         other => bail!("Unsupported IaC file extension: .{other}"),
     };
     let partial = parse_partial_name(payload.get("partial").and_then(Value::as_str))
@@ -381,7 +404,7 @@ func main() {{
     )
 }
 
-fn evaluate_javascript(file: &Path, context_json: &str) -> Result<Value> {
+fn evaluate_javascript(file: &Path, context_json: &str, node: Option<&NodeRun>) -> Result<Value> {
     let script = r#"
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -437,9 +460,11 @@ const project = typeof exported === "function" ? await exported(ctx, projectFact
 const graph = project && typeof project === "object" && "to_graph" in project ? project.to_graph() : project;
 process.stdout.write(JSON.stringify({ partial, project: graph }));
 "#;
-    let mut command = Command::new("node");
+    let mut command = node.map_or_else(|| Command::new("node"), |node| (node.command)());
+    if !node.is_some_and(|node| node.strips_types) {
+        command.arg("--experimental-strip-types");
+    }
     command.args([
-        "--experimental-strip-types",
         "--disable-warning=ExperimentalWarning",
         "--input-type=module",
         "-e",
@@ -451,9 +476,11 @@ process.stdout.write(JSON.stringify({ partial, project: graph }));
     if let Some(modules) = nearest_node_modules(file) {
         command.env("NODE_PATH", modules);
     }
-    let output = command
-        .output()
-        .context("Failed to run node to evaluate the IaC file")?;
+    let output = match node {
+        Some(node) => (node.run)(&mut command),
+        None => command.output(),
+    }
+    .context("Failed to run node to evaluate the IaC file")?;
     decode_eval_output("node", &output)
 }
 
