@@ -709,7 +709,8 @@ async fn list_glob<T: Tokens>(
 ///
 /// The search runs in a process group of its own (its output capped by a
 /// `head` outside it, so what it found survives), and a watchdog KILLs that
-/// whole group when the time is up: nothing of it outlives the call. Not
+/// whole group when the time is up, or as soon as this script is gone (a
+/// cancelled call): nothing of it outlives the call. Not
 /// `timeout`, which some sandboxes have in a version that signals only its
 /// child (uutils coreutils), leaving `rg` running. From `/`, `rg` stays on that one
 /// filesystem, so it never blocks on files like `/sys/kernel/tracing/trace_pipe`
@@ -722,7 +723,7 @@ s='echo $$ > "$5"; if command -v rg >/dev/null 2>&1; then echo "#rg"; rg ${4:+"$
 o=$(mktemp) || exit 1
 if command -v setsid >/dev/null 2>&1; then ( setsid sh -c "$s" sh "$1" "$2" "$3" "$x" "$o.g" </dev/null | head -c 8000000 > "$o" ) & else ( set -m 2>/dev/null; sh -c "$s" sh "$1" "$2" "$3" "$x" "$o.g" </dev/null | head -c 8000000 > "$o" ) & fi
 p=$!
-( i=0; while kill -0 "$p" 2>/dev/null; do if [ "$i" -ge "$4" ]; then read -r g < "$o.g" && kill -KILL -"$g"; exit 0; fi; sleep 1; i=$((i+1)); done ) >/dev/null 2>&1 &
+( i=0; while kill -0 "$p" 2>/dev/null; do if [ "$i" -ge "$4" ] || ! kill -0 $$ 2>/dev/null; then read -r g < "$o.g" && kill -KILL -"$g"; kill -0 $$ 2>/dev/null || rm -f "$o" "$o.g"; exit 0; fi; sleep 1; i=$((i+1)); done ) >/dev/null 2>&1 &
 wait "$p"
 read -r g < "$o.g" 2>/dev/null && kill -KILL -"$g" 2>/dev/null
 cat "$o"
