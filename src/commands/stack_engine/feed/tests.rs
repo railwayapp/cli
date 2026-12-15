@@ -713,7 +713,15 @@ fn nothing_but_status_is_public() {
 fn related_machines_are_listed_as_the_clone_jobs_handed_them() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("sampleapp");
-    let file = tmp.path().join(RELATED_FILE);
+    // Beside the project is never read: only the state directory's record.
+    std::fs::write(
+        tmp.path().join(RELATED_FILE),
+        r#"{"kind":"railway.related","rows":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(related_of(&root), None);
+    let file = crate::commands::stack_engine::base::paths::state_dir(&root).join(RELATED_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let at = "2026-12-07T18:20:00.000Z";
     let rows = format!(
         r#"[{{"label":"a","id":"id-a","state":"ready","parentLabel":"base","at":"{at}"}},{{"label":"a2","id":"id-a2","state":"refused","error":"the base was written to while its disk was copied; this clone was destroyed, not handed over","parentLabel":"a","at":"{at}"}},{{"label":"d","state":"cloning","at":"{at}"}},{{"label":"bad","state":"exploded","parentLabel":"base","at":"{at}"}},{{"label":"","state":"ready","parentLabel":"base","at":"{at}"}},{{"label":"undated","state":"ready","parentLabel":"base","at":"soon"}}]"#

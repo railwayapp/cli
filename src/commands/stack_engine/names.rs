@@ -1,22 +1,45 @@
-//! The names the engine keeps beside a workspace and on the machine.
+//! The names the engine keeps in a project's state and on the machine.
 //!
-//! Every record beside a workspace is in Railway's spelling, and its kind is `railway.<what>`.
+//! Every record is in Railway's spelling, and its kind is `railway.<what>`. The engine reads and writes nothing
+//! outside the project and its state directory unless a flag names the place.
 
 use std::path::{Path, PathBuf};
 
-/// The directory beside the workspace (`/work/.railway-dev`).
-pub const DIR: &str = ".railway-dev";
 /// A record's kind prefix.
 pub const KIND_PREFIX: &str = "railway.";
 
-/// `<parent>/.railway-dev/<name>`.
-pub fn own_in(parent: &Path, name: &str) -> PathBuf {
-    parent.join(DIR).join(name)
+/// Where the machine operations (a pause's take, the prepare-to-stop) keep their files: inside the project's state,
+/// `<project>/.railway/local/machine`, which a copy of the project's disk carries.
+pub fn machine_dir(project: &Path) -> PathBuf {
+    super::base::paths::in_checkout(project).join("machine")
 }
 
-/// `<dirname(root)>/.railway-dev/<name>`, for the workspace at `root`.
-pub fn beside(root: &Path, name: &str) -> PathBuf {
-    own_in(root.parent().unwrap_or(Path::new("/")), name)
+/// `<machine_dir>/<name>`.
+pub fn machine_file(project: &Path, name: &str) -> PathBuf {
+    machine_dir(project).join(name)
+}
+
+/// A record the engine's caller keeps for it, in the directory `--records-dir` names. `None` without the flag:
+/// nothing outside the project is read.
+pub fn record(name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_RECORDS.with(|dir| dir.borrow().clone()) {
+        return Some(dir.join(name));
+    }
+    super::base::settings::get()
+        .records_dir
+        .map(|dir| dir.join(name))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RECORDS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// In a test, on this thread: the records directory, as `--records-dir` would name it.
+#[cfg(test)]
+pub fn test_records(dir: Option<&Path>) {
+    TEST_RECORDS.with(|kept| *kept.borrow_mut() = dir.map(Path::to_path_buf));
 }
 
 /// `railway.<what>`.
@@ -30,8 +53,12 @@ pub fn kind(what: &str) -> String {
 pub const FEED_TOKEN_FILE: &str = "feed-token";
 /// Beside the token: the machine that made it (port-only; see compose.rs `feed_token_for`).
 pub const FEED_TOKEN_OWNER_FILE: &str = "feed-token.owner";
-/// The clones' record beside the workspace.
-pub const RELATED_FILE: &str = ".railway-dev-related.json";
+/// The related machines' record, in the state directory (`S/related.json`), as `PUT /v1/machine/related` keeps it.
+pub const RELATED_FILE: &str = "related.json";
+/// The caller's records in `--records-dir`: the seed (`head`, `idleTimeoutMinutes`), the origin, the clone.
+pub const SEED_RECORD: &str = "seed.json";
+pub const ORIGIN_RECORD: &str = "origin.json";
+pub const CLONE_RECORD: &str = "clone.json";
 /// The router's file, beside the state (`S/router/Caddyfile`, compose.rs).
 pub const CADDYFILE: &str = "router/Caddyfile";
 /// `S/unhealthy.json`: each service of the live stack whose containers went bad after it was live

@@ -20,7 +20,7 @@ mod tests {
     fn a_file_beside_the_workspace_names_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("app");
-        let record = crate::commands::stack_engine::names::own_in(dir.path(), "seed.json");
+        let record = dir.path().join(".railway-stack").join("seed.json");
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(&record, r#"{"machineId":"m-1"}"#).unwrap();
@@ -99,18 +99,6 @@ mod tests {
     #[test]
     fn engine_sources_hold_no_platform_paths_and_read_only_listed_variables() {
         let paths = ["\"/work", "\"/root", "/etc/sandbox", "/var/lib/docker"];
-        // (file, a fragment of the line): the paths a pause and a clone's check still vouch for, which are yet to come
-        // from flags. Each one here is a known gap, not a permission.
-        let paths_pending: &[(&str, &str)] = &[
-            (
-                "src/commands/stack_engine/git.rs",
-                "pub const WHOLE_FILE: &str =",
-            ),
-            (
-                "src/commands/stack_engine/git.rs",
-                "pub const DOCKER_VOLUMES: &str =",
-            ),
-        ];
         let reads = ["env::var(", "env::var_os(", "env::vars(", "env::vars_os("];
         // (file, a fragment of the line): where the engine may read its environment, and why.
         let reads_allowed: &[(&str, &str)] = &[
@@ -174,11 +162,7 @@ mod tests {
                 if line.trim_start().starts_with("//") {
                     continue;
                 }
-                if paths.iter().any(|p| line.contains(p))
-                    && !paths_pending
-                        .iter()
-                        .any(|(f, fragment)| file == *f && line.contains(fragment))
-                {
+                if paths.iter().any(|p| line.contains(p)) {
                     found.push(format!("{file}:{n}: a platform path: {}", line.trim()));
                 }
                 if reads.iter().any(|r| line.contains(r))

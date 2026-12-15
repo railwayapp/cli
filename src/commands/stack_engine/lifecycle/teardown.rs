@@ -3,7 +3,8 @@
 //!
 //! The host runs the script the engine wrote where `--prepare-stop-file` named, if it exists, for at most 30 s before
 //! it captures the disk; how it ends decides nothing there. So nothing here refuses or hangs: four steps, each with its own limit, each tried
-//! whatever became of the one before, and what was done is written beside the workspace (`.railway-dev/teardown.json`):
+//! whatever became of the one before, and what was done is written in the project's state
+//! (`.railway/local/machine/teardown.json`):
 //!
 //!   1. the work in progress is committed to `refs/railway/wip/<branch>` (10 s), in an index of its own;
 //!   2. the workload containers are force-removed without waiting (10 s);
@@ -11,7 +12,8 @@
 //!   4. the capture's manifest, by the shell the daemon left beside the record (what is left of 26 s, 15 s at most,
 //!      not begun with less than 2 s), and only when steps 2 and 3 ended well. The capture's own earlier manifest,
 //!      and the old single file, are removed FIRST, so a prepare cut anywhere leaves none.
-//!   5. Behind a switch (`.railway-dev/teardown-stop-engine`): Docker's engine stopped.
+//!   5. With `--stop-docker` on the prepare's own line (and `--may-stop-docker` on a dedicated machine): Docker's
+//!      engine stopped.
 //!
 //! It never asks the daemon and never takes the lock. The file runs this same binary: `railway stack serve --dir
 //! <root> --prepare-stop --machine-id <id>`, the machine's id riding in the file because the host runs it with no
@@ -61,9 +63,9 @@ impl Default for Limits {
     }
 }
 
-/// `<workspace's parent>/.railway-dev/<name>`, where the engine writes (names.rs).
+/// `<project>/.railway/local/machine/<name>`, where the prepare writes (names.rs): inside the project's state.
 fn own_file(root: &Path, name: &str) -> PathBuf {
-    names::beside(root, name)
+    names::machine_file(root, name)
 }
 
 /// The shell step 4 runs, written by the daemon.
@@ -103,22 +105,14 @@ pub fn teardown_file(root: &Path) -> PathBuf {
     own_file(root, "teardown.json")
 }
 
-/// The switch for step 5.
-pub fn stop_engine_file(root: &Path) -> PathBuf {
-    own_file(root, "teardown-stop-engine")
+/// Step 5 is asked for on the prepare's own line (`--stop-docker`); no file switches it.
+fn stop_engine_asked() -> bool {
+    super::super::base::settings::get().stop_docker
 }
 
-/// The switch for quieting the engine's own writers before the sync.
-pub fn seal_quiet_file(root: &Path) -> PathBuf {
-    own_file(root, "seal-quiet")
-}
-
-fn stop_engine_asked(root: &Path) -> bool {
-    stop_engine_file(root).exists()
-}
-
-fn seal_quiet_asked(root: &Path) -> bool {
-    seal_quiet_file(root).exists()
+/// The quiet step is asked for on the prepare's own line (`--quiet-writers`); no file switches it.
+fn seal_quiet_asked() -> bool {
+    super::super::base::settings::get().quiet_writers
 }
 
 /// One step of the record (`TeardownStep`).
@@ -153,7 +147,7 @@ pub struct TeardownRecord {
     pub steps: Vec<TeardownStep>,
 }
 
-/// The record, when it is one: `.railway-dev/teardown.json` of kind `railway.teardown`.
+/// The record, when it is one: `.railway/local/machine/teardown.json` of kind `railway.teardown`.
 pub fn read_teardown(root: &Path) -> Option<TeardownRecord> {
     let record: TeardownRecord = super::super::base::file::read_json(&teardown_file(root))?;
     names::is_kind(Some(&record.kind), "teardown").then_some(record)
@@ -351,6 +345,10 @@ pub struct Deps {
     /// Whether the machine may be stopped (`None`: `--may-stop-docker` on a dedicated machine). The quiet step and the
     /// engine's stop run only in one.
     pub has_machine_id: Option<bool>,
+    /// Whether the quiet step is asked for (`None`: `--quiet-writers`).
+    pub quiet_writers: Option<bool>,
+    /// Whether step 5 is asked for (`None`: `--stop-docker`).
+    pub stop_docker: Option<bool>,
 }
 
 fn real_snapshot(
@@ -643,10 +641,9 @@ impl<'a> Prepare<'a> {
         self.push("containers", ok, began, &detail);
     }
 
-    /// Behind the seal-quiet switch: the engine's own writers of the root are stopped before the sync.
-    /// Only in a machine: on a person's machine a file in the project does not stop processes.
+    /// With `--quiet-writers`: the engine's own writers of the root are stopped before the sync. Only in a machine.
     fn quiet_own_writers(&mut self) {
-        if !seal_quiet_asked(self.root) || !self.has_machine_id() {
+        if !(self.deps.quiet_writers.unwrap_or_else(seal_quiet_asked)) || !self.has_machine_id() {
             return;
         }
         let quieted = match &self.deps.quiet_own_writers {
@@ -774,10 +771,10 @@ impl<'a> Prepare<'a> {
         }
     }
 
-    /// Step 5, behind its switch: the engine stopped, last, and the disk synced once more.
+    /// Step 5, with `--stop-docker`: the engine stopped, last, and the disk synced once more.
     /// Only in a machine: Docker's engine on a person's machine is never stopped from here.
     async fn stop_engine(&mut self) {
-        if !stop_engine_asked(self.root) || !self.has_machine_id() {
+        if !(self.deps.stop_docker.unwrap_or_else(stop_engine_asked)) || !self.has_machine_id() {
             return;
         }
         let left = self.left_ms(ENGINE_MOST_MS, 1000);
@@ -911,7 +908,7 @@ pub fn pre_teardown_script(root: &Path, machine_id: &str, exe: &Path) -> String 
         "#!/bin/sh".to_string(),
         "# Written by the Railway CLI (railway stack serve), to be run before this machine stops: the work in progress".into(),
         "# is committed, workload containers are removed, the disk is synced. Best effort; what was done is in".into(),
-        "# the workspace's parent, .railway-dev/teardown.json.".into(),
+        "# the project's state, .railway/local/machine/teardown.json.".into(),
         format!("exec {} stack serve --dir {} --prepare-stop{}", quote(&exe.to_string_lossy()), quote(&root.to_string_lossy()), settings_flags(machine_id)),
         String::new(),
     ]
@@ -953,7 +950,7 @@ pub fn capture_whole_shell(root: &Path, slug: &str, machine_id: &str, mounts: &[
             stores.push(mount.clone());
         }
     }
-    stores.push(super::super::git::DOCKER_VOLUMES.to_string());
+    stores.extend(super::super::git::docker_volumes());
     let _ = slug;
     let vouched = super::super::git::vouched_for(root, "capture", &stores);
     let own = capture_manifest_file(root, machine_id);
@@ -1227,7 +1224,7 @@ mod tests {
         );
         assert_eq!(
             teardown_file(&s.root),
-            s.dir.join(".railway-dev/teardown.json")
+            s.root.join(".railway/local/machine/teardown.json")
         );
         assert_eq!(read.kind, "railway.teardown");
         // Installed, executable; installing again changes nothing.
@@ -1458,23 +1455,31 @@ mod tests {
             budget_ms: None,
         };
         let called = Arc::new(Mutex::new(0u32));
+        // `asked`: `--stop-docker` on the prepare's line. A file named as the old switch is not one.
+        std::fs::create_dir_all(names::machine_dir(&s.root)).unwrap();
+        std::fs::write(names::machine_file(&s.root, "teardown-stop-engine"), "").unwrap();
         let with_stop =
-            |stop: Arc<dyn Fn(Duration) -> Result<Said, LifecycleError> + Send + Sync>| Deps {
+            |stop: Arc<dyn Fn(Duration) -> Result<Said, LifecycleError> + Send + Sync>,
+             asked: bool| Deps {
                 machine_id: Some("sbx-e".into()),
                 stop_engine: Some(stop),
+                stop_docker: Some(asked),
                 ..base(&s)
             };
         let c = called.clone();
         let off = teardown_prepare(
             &s.root,
             limits,
-            with_stop(Arc::new(move |_| {
-                *c.lock().unwrap() += 1;
-                Ok(Said {
-                    ok: true,
-                    detail: String::new(),
-                })
-            })),
+            with_stop(
+                Arc::new(move |_| {
+                    *c.lock().unwrap() += 1;
+                    Ok(Said {
+                        ok: true,
+                        detail: String::new(),
+                    })
+                }),
+                false,
+            ),
         )
         .await;
         assert_eq!(
@@ -1484,22 +1489,23 @@ mod tests {
             ),
             (false, 0)
         );
-        std::fs::create_dir_all(stop_engine_file(&s.root).parent().unwrap()).unwrap();
-        std::fs::write(stop_engine_file(&s.root), "").unwrap();
         let c = called.clone();
         let on = teardown_prepare(
             &s.root,
             limits,
-            with_stop(Arc::new(move |left| {
-                *c.lock().unwrap() += 1;
-                Ok(Said {
-                    ok: true,
-                    detail: format!(
-                        "the engine (pid 7) stopped at a TERM in 12 ms; {} ms were its",
-                        left.as_millis()
-                    ),
-                })
-            })),
+            with_stop(
+                Arc::new(move |left| {
+                    *c.lock().unwrap() += 1;
+                    Ok(Said {
+                        ok: true,
+                        detail: format!(
+                            "the engine (pid 7) stopped at a TERM in 12 ms; {} ms were its",
+                            left.as_millis()
+                        ),
+                    })
+                }),
+                true,
+            ),
         )
         .await;
         let last = on.steps.last().unwrap();
@@ -1520,12 +1526,15 @@ mod tests {
         let stuck = teardown_prepare(
             &s.root,
             limits,
-            with_stop(Arc::new(|_| {
-                Ok(Said {
-                    ok: false,
-                    detail: "the engine (pid 7) was still running after 8 s".into(),
-                })
-            })),
+            with_stop(
+                Arc::new(|_| {
+                    Ok(Said {
+                        ok: false,
+                        detail: "the engine (pid 7) was still running after 8 s".into(),
+                    })
+                }),
+                true,
+            ),
         )
         .await;
         assert_eq!(
@@ -1538,7 +1547,7 @@ mod tests {
         let threw = teardown_prepare(
             &s.root,
             limits,
-            with_stop(Arc::new(|_| Err("no such process".into()))),
+            with_stop(Arc::new(|_| Err("no such process".into())), true),
         )
         .await;
         assert_eq!(
@@ -1555,13 +1564,16 @@ mod tests {
                 budget_ms: Some(1500),
                 ..limits
             },
-            with_stop(Arc::new(move |_| {
-                *c.lock().unwrap() += 100;
-                Ok(Said {
-                    ok: true,
-                    detail: String::new(),
-                })
-            })),
+            with_stop(
+                Arc::new(move |_| {
+                    *c.lock().unwrap() += 100;
+                    Ok(Said {
+                        ok: true,
+                        detail: String::new(),
+                    })
+                }),
+                true,
+            ),
         )
         .await;
         assert!(late.steps.last().unwrap().detail.starts_with("not begun: "));
@@ -1729,9 +1741,6 @@ mod tests {
     #[tokio::test]
     async fn without_a_machine_id_nothing_is_stopped() {
         let s = scratch();
-        std::fs::create_dir_all(stop_engine_file(&s.root).parent().unwrap()).unwrap();
-        std::fs::write(stop_engine_file(&s.root), "").unwrap();
-        std::fs::write(seal_quiet_file(&s.root), "").unwrap();
         let called = Arc::new(Mutex::new(0u32));
         let (stop, quiet) = (called.clone(), called.clone());
         let record = teardown_prepare(
@@ -1749,6 +1758,8 @@ mod tests {
                     *quiet.lock().unwrap() += 1;
                     vec!["the daemon (pid 1)".into()]
                 })),
+                stop_docker: Some(true),
+                quiet_writers: Some(true),
                 ..base(&s)
             },
         )

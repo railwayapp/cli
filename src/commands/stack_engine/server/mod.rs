@@ -150,6 +150,29 @@ pub struct ServeArgs {
     #[clap(long, hide = true, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(3..))]
     pub deadline_secs: Option<u64>,
 
+    /// A directory outside the project where the program that started the engine keeps records for it: `seed.json`
+    /// (`head`, the commit the workspace was seeded from; `idleTimeoutMinutes`), `origin.json` and `clone.json`.
+    /// Without it nothing outside the project is read
+    #[clap(long, value_name = "DIR")]
+    pub records_dir: Option<PathBuf>,
+
+    /// A file outside the project that every snapshot's take also vouches for (repeatable)
+    #[clap(long, value_name = "FILE")]
+    pub snapshot_file: Vec<PathBuf>,
+
+    /// Where a `--rebind` start writes its record (its state and the rebind's answer) for the caller; without it no
+    /// record is written
+    #[clap(long, value_name = "FILE")]
+    pub rebind_record: Option<PathBuf>,
+
+    /// With `--prepare-stop`: stop the engine's own writers of the project before the disk is synced
+    #[clap(long, hide = true)]
+    pub quiet_writers: bool,
+
+    /// With `--prepare-stop`: stop the machine's Docker last (with `--may-stop-docker` on a dedicated machine)
+    #[clap(long, hide = true)]
+    pub stop_docker: bool,
+
     /// Run once as the project's prepare-to-stop (the machine is about to stop), not as an engine
     #[clap(long, hide = true)]
     pub prepare_stop: bool,
@@ -411,6 +434,11 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         detached: args.detached,
         deadline_secs: args.deadline_secs,
         prepare_stop_deadline_secs: args.prepare_stop_deadline_secs,
+        records_dir: args.records_dir.clone(),
+        snapshot_files: args.snapshot_file.clone(),
+        rebind_record: args.rebind_record.clone(),
+        quiet_writers: args.quiet_writers,
+        stop_docker: args.stop_docker,
     });
     let paths = Paths::for_project(&dir)?;
     // Where clients find this engine's state: a note in this user's own state home, or none.
@@ -620,7 +648,7 @@ async fn hand_rebind_over_or_fail(
         &live_socket(&ctx.paths),
         &ctx.paths.project,
         body,
-        Path::new(lifecycle::rebind::REBIND_RECORD),
+        base::settings::get().rebind_record.as_deref(),
     )
     .await;
     Ok(())
@@ -735,7 +763,7 @@ async fn serve_until_stopped(ctx: Arc<Ctx>, listeners: Listeners, rebind: Option
         tasks.spawn(start::rebind_start(
             ctx.clone(),
             body,
-            PathBuf::from(lifecycle::rebind::REBIND_RECORD),
+            base::settings::get().rebind_record,
         ));
     }
 
@@ -826,8 +854,8 @@ pub const ENGINE_FEATURES: &[&str] = &[
     "mcpEngineDir", // `railway mcp --engine-dir <dir>` sends every message up through this engine
     "spareDomains", // `spareDomains` taken by POST /plan/up (start document) and POST /rebind (the clone's own)
     "stateRestarts", // GET /state carries `restarts`: by service, its restart count, limit, and any give-up
-    "railwayNames", // shared names in Railway's spelling (names.rs): /tmp/railway-dev-rebind.json, and beside the
-    // project .railway-dev-related.json, .railway-dev-clone.json and .railway-dev/
+    "railwayNames",  // shared names in Railway's spelling (names.rs): S/related.json, the project's
+    // .railway/local/machine/, and the records read from --records-dir
     "v1", // the /v1 door: routes by method and path beside the POST spellings (server/v1.rs)
     "machineApi", // /v1/machine/* and /v1/upward/*, and serve's --machine-id, --rebind and the other machine flags
 ];

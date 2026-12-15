@@ -28,10 +28,9 @@ pub fn linger_ms(idle_timeout_minutes: Option<u64>) -> u64 {
     }
 }
 
-/// The idle timeout the machine was created with, from the seed's record beside the workspace.
-pub fn seed_idle_minutes(root: &Path) -> Option<u64> {
-    let read: Value =
-        super::super::base::file::read_json(&names::own_in(root.parent()?, "seed.json"))?;
+/// The idle timeout the machine was created with, from the caller's seed record (`--records-dir`).
+pub fn seed_idle_minutes(_root: &Path) -> Option<u64> {
+    let read: Value = super::super::base::file::read_json(&names::record(names::SEED_RECORD)?)?;
     let value = read.get("idleTimeoutMinutes")?.as_f64()?;
     (value > 0.0).then_some(value as u64)
 }
@@ -895,20 +894,17 @@ pub(crate) mod tests {
     #[test]
     pub(crate) fn the_seed_says_the_idle_timeout() {
         let s = scratch();
+        let records = s.dir.join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("seed.json"), r#"{"idleTimeoutMinutes":30}"#).unwrap();
+        // Read only from the directory --records-dir names.
+        names::test_records(None);
         assert_eq!(seed_idle_minutes(&s.root), None);
-        std::fs::create_dir_all(s.dir.join(".railway-dev")).unwrap();
-        std::fs::write(
-            s.dir.join(".railway-dev/seed.json"),
-            r#"{"idleTimeoutMinutes":30}"#,
-        )
-        .unwrap();
+        names::test_records(Some(&records));
         assert_eq!(seed_idle_minutes(&s.root), Some(30));
-        std::fs::write(
-            s.dir.join(".railway-dev/seed.json"),
-            r#"{"idleTimeoutMinutes":"30"}"#,
-        )
-        .unwrap();
+        std::fs::write(records.join("seed.json"), r#"{"idleTimeoutMinutes":"30"}"#).unwrap();
         assert_eq!(seed_idle_minutes(&s.root), None);
+        names::test_records(None);
     }
 
     #[test]

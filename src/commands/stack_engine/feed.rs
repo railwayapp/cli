@@ -1732,7 +1732,7 @@ static RELATED_URL: LazyLock<Regex> = LazyLock::new(|| compile(r"(?i)^https://[a
 /// The clones of this workspace as last handed to this machine. `root` is the project's directory; the record is beside
 /// it.
 pub fn related_of(root: &Path) -> Option<Vec<RelatedRow>> {
-    /// The related machines' record beside the workspace (`.railway-dev-related.json`), as its writer keeps it.
+    /// The related machines' record in the state directory (`S/related.json`), as its writer keeps it.
     #[derive(Deserialize)]
     struct Kept {
         #[serde(default)]
@@ -1757,7 +1757,7 @@ pub fn related_of(root: &Path) -> Option<Vec<RelatedRow>> {
         at: String,
     }
     const STATES: [&str; 6] = ["cloning", "starting", "ready", "failed", "refused", "gone"];
-    let file = root.parent().unwrap_or(Path::new("/")).join(RELATED_FILE);
+    let file = super::base::paths::state_dir(root).join(RELATED_FILE);
     let kept: Kept = read_json(&file)?;
     if !super::names::is_kind(kept.kind.as_deref(), "related") {
         return None;

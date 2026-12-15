@@ -17,7 +17,7 @@ pub struct Paths {
     pub work: PathBuf,
     /// `<the user's socket dir>/<sha256(S)[..16]>.sock` ([`socket_path`]).
     pub socket: PathBuf,
-    /// `/dev/shm/railway-dev-<uid>-<sha256(S)[..16]>` when a tmpfs exists: the quiet directory under a seal.
+    /// `/dev/shm/railway-stack-<uid>-<sha256(S)[..16]>` when a tmpfs exists: the quiet directory under a seal.
     pub quiet: Option<PathBuf>,
 }
 
@@ -32,7 +32,7 @@ impl Paths {
         let shm = Path::new("/dev/shm");
         let quiet = shm.is_dir().then(|| {
             shm.join(format!(
-                "railway-dev-{}-{}",
+                "railway-stack-{}-{}",
                 uid(),
                 short_sha256(state.to_string_lossy().as_bytes())
             ))
@@ -130,7 +130,7 @@ pub fn in_checkout(project: &Path) -> PathBuf {
 pub fn state_home() -> PathBuf {
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("railway-dev-test-state-{}", std::process::id()))
+        std::env::temp_dir().join(format!("railway-stack-test-state-{}", std::process::id()))
     }
     #[cfg(not(test))]
     {
@@ -232,13 +232,13 @@ pub fn socket_path(state_dir: &Path, uid: u32) -> PathBuf {
     ))
 }
 
-/// The directory the engine's sockets live in, one per user: `$XDG_RUNTIME_DIR/railway-dev` where the session has a
-/// runtime directory, else `<temp dir>/railway-dev-<uid>`. It is made private by [`private_dir`] before a socket is
+/// The directory the engine's sockets live in, one per user: `$XDG_RUNTIME_DIR/railway-stack` where the session has a
+/// runtime directory, else `<temp dir>/railway-stack-<uid>`. It is made private by [`private_dir`] before a socket is
 /// bound in it.
 pub fn socket_dir(uid: u32) -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        Some(runtime) if runtime.is_absolute() && runtime.is_dir() => runtime.join("railway-dev"),
-        _ => std::env::temp_dir().join(format!("railway-dev-{uid}")),
+        Some(runtime) if runtime.is_absolute() && runtime.is_dir() => runtime.join("railway-stack"),
+        _ => std::env::temp_dir().join(format!("railway-stack-{uid}")),
     }
 }
 

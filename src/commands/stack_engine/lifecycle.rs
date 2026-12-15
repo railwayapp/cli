@@ -390,9 +390,9 @@ pub struct Options {
     pub state_dir: PathBuf,
     pub machine: Option<MachineRef>,
     pub clone_label: Option<String>,
-    /// The quiet directory under a seal (`/dev/shm/railway-dev-<slug>`).
+    /// The quiet directory under a seal (`/dev/shm/railway-stack-<slug>`).
     pub quiet_dir: Option<PathBuf>,
-    /// Where `/related` writes (`<parent of the project>/.railway-dev-related.json`).
+    /// Where `/related` writes (`S/related.json`).
     pub related_file: PathBuf,
     /// How long `/edit` and `/run` wait for a seal to lift.
     pub sealed_wait_ms: u64,
@@ -401,11 +401,9 @@ pub struct Options {
 impl Options {
     /// The defaults for a workspace: `W/` under it, the clones file beside it, the env's seal kind.
     pub fn for_root(root: PathBuf, machine: Option<MachineRef>) -> Self {
-        let state_dir = super::base::paths::state_dir(&root).join("workspace");
-        let related_file = root
-            .parent()
-            .map(|p| p.join(super::names::RELATED_FILE))
-            .unwrap_or_else(|| PathBuf::from(super::names::RELATED_FILE));
+        let state = super::base::paths::state_dir(&root);
+        let state_dir = state.join("workspace");
+        let related_file = state.join(super::names::RELATED_FILE);
         Self {
             root,
             state_dir,
@@ -1418,7 +1416,8 @@ pub(crate) mod testkit {
             }),
             clone_label: None,
             quiet_dir: None,
-            related_file: s.dir.join(super::super::names::RELATED_FILE),
+            related_file: super::super::base::paths::state_dir(&s.root)
+                .join(super::super::names::RELATED_FILE),
             sealed_wait_ms: SEALED_WAIT_MS,
         }
     }

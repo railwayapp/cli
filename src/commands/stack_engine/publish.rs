@@ -29,8 +29,8 @@ use super::plan::ContainerRow;
 use super::types::{LocalPlan, LocalService, ServiceKind, Slice};
 
 /// Beside the project's directory: how the machine was started, and what it is a clone of.
-pub const ORIGIN_FILE: &str = ".railway-dev-origin.json";
-pub const CLONE_FILE: &str = ".railway-dev-clone.json";
+pub const ORIGIN_FILE: &str = super::names::ORIGIN_RECORD;
+pub const CLONE_FILE: &str = super::names::CLONE_RECORD;
 
 /// What one `publish` is asked to say.
 #[derive(Debug, Default, Clone)]
@@ -796,9 +796,10 @@ fn read_beside(root: &Path, name: &str) -> Option<Value> {
     read_beside_as(root, name)
 }
 
-/// The file `name` beside the project, read as a `T`.
-fn read_beside_as<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> Option<T> {
-    read_json(&root.parent().unwrap_or(Path::new("/")).join(name))
+/// The caller's record `name` (in `--records-dir`), read as a `T`; `None` without the flag. Nothing beside the project
+/// is read.
+fn read_beside_as<T: serde::de::DeserializeOwned>(_root: &Path, name: &str) -> Option<T> {
+    read_json(&super::names::record(name)?)
 }
 
 /// The origin file's template volumes, by service, in the file's order (the array `template_of` makes keeps it).
@@ -996,17 +997,20 @@ mod tests {
         let root = dir.path().join("sampleapp");
         let origin = r#"{ "kind": "railway.origin", "template": { "name": "unique-handles-fixed", "savedAt": "2026-12-05T04:31:10.000Z", "from": "3d434f00-aaaa-4bbb-8ccc-000000000001", "volumes": { "db": { "mountPath": "/data/db", "source": "vol-inst-production-db", "service": "db", "credentials": ["POSTGRES_PASSWORD"] }, "cache": { "mountPath": "/data/cache" } } } }"#;
         std::fs::write(dir.path().join(ORIGIN_FILE), origin).unwrap();
+        // Without --records-dir nothing is read, even a record in place.
+        super::super::names::test_records(None);
+        assert_eq!(template_of(&root), None);
+        super::super::names::test_records(Some(dir.path()));
         let expected = json!({ "name": "unique-handles-fixed", "savedAt": "2026-12-05T04:31:10.000Z", "from": "3d434f00-aaaa-4bbb-8ccc-000000000001", "volumes": [{ "service": "db", "mountPath": "/data/db", "sourceVolumeInstanceId": "vol-inst-production-db" }, { "service": "cache", "mountPath": "/data/cache" }] });
         let said = template_of(&root).unwrap();
         assert_eq!(
             serde_json::to_string(&said).unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
-        assert_eq!(
-            template_of(&dir.path().join("nested").join("sampleapp")),
-            None,
-            "no file, no template"
-        );
+        let empty = tempfile::tempdir().unwrap();
+        super::super::names::test_records(Some(empty.path()));
+        assert_eq!(template_of(&root), None, "no file, no template");
+        super::super::names::test_records(Some(dir.path()));
         for (text, want) in [
             (
                 json!({ "kind": "something.else", "template": { "name": "x" } }).to_string(),
@@ -1025,8 +1029,9 @@ mod tests {
 
     #[test]
     fn a_clones_feed_says_where_it_stands() {
-        assert_eq!(CLONE_FILE, ".railway-dev-clone.json");
+        assert_eq!(CLONE_FILE, "clone.json");
         let dir = tempfile::tempdir().unwrap();
+        super::super::names::test_records(Some(dir.path()));
         let root = dir.path().join("sampleapp");
         // `own`: the machine's identity, as the engine was started with it.
         let at = |record: Option<Value>, own: Option<&str>| {

@@ -878,7 +878,8 @@ impl Hooks for CtxHooks {
             Ok(take) => take,
             Err(error) => return Some(Err(error)),
         };
-        let checked = super::super::git::check_copy(&take).await;
+        let project = self.ctx.upgrade()?.paths.project.clone();
+        let checked = super::super::git::check_copy(&project, &take).await;
         let reply = match serde_json::to_value(&checked) {
             Ok(Value::Object(reply)) => reply,
             _ => Obj::new(),

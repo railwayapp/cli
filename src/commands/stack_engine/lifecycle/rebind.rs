@@ -292,12 +292,6 @@ where
 
 // ---- the `--rebind <file>` start ------------------------------------------------------------------------------
 
-/// The clone start's record: OUTSIDE the project, so nothing is written to the copied disk before its check; the server
-/// reads it here from its own shell. A fixed name in the shared /tmp is sound because it is written only on a machine
-/// its caller states is dedicated (`--dedicated-machine`, [`super::super::base::settings::dedicated`]): single-tenant, the engine
-/// root, so no other user can make the name first.
-pub const REBIND_RECORD: &str = "/tmp/railway-dev-rebind.json";
-
 /// `/rebind`'s `spareDomains`: the clone's own spare addresses replace the ones its source's
 /// state names, and each spare the source had bound is the clone's spare in the same place (the source's n-th spare
 /// is the clone's n-th); a binding past the clone's list is dropped (its service takes a free one at the next plan).
@@ -396,7 +390,7 @@ pub fn check_rebind(given: &Value) -> Result<Obj> {
 
 /// `serve --rebind <file>`, before anything is started: the document checked, and the project a copy of a workspace
 /// that was brought up, in a machine. Clones exist only in machines; refused elsewhere, so a laptop's engine never
-/// writes the clone record at its fixed place in the shared /tmp ([`REBIND_RECORD`]).
+/// writes a clone's record.
 pub fn read_rebind(file: &Path, state_dir: &Path, project: &Path) -> Result<Obj> {
     let machine_id = super::super::base::machine_id::machine_id_for(project);
     let dedicated = super::super::base::settings::get().dedicated;
@@ -448,14 +442,11 @@ pub fn ready_failed_reason(body: &Value) -> Option<String> {
 
 /// The record at `file`, in Railway's spelling only (the server reads it first, then the older name;
 /// nothing writes the older name any more).
-fn write_record(file: &Path, record: &Obj) {
-    // The shared place is written only on a machine by its layout (see REBIND_RECORD).
-    if file == Path::new(REBIND_RECORD) && !super::super::base::settings::get().dedicated {
-        eprintln!(
-            "the rebind record is not written to {REBIND_RECORD}: this machine is not dedicated to the engine (--dedicated-machine)"
-        );
+fn write_record(file: Option<&Path>, record: &Obj) {
+    // Only where the caller named it (`--rebind-record`): nothing is written outside the project otherwise.
+    let Some(file) = file else {
         return;
-    }
+    };
     let text = plan::pretty(record);
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
         return;
@@ -478,7 +469,7 @@ pub struct RebindAnswer {
 /// copy): the document is not dropped. It is handed to that engine on its socket, as the same `/rebind` this
 /// process would have run itself (which does nothing twice), and the same record is kept, as an
 /// `up` that finds the workspace `preparing` asks for the ready procedure itself.
-pub async fn rebind_hand_over(socket: &Path, project: &Path, body: Obj, record: &Path) {
+pub async fn rebind_hand_over(socket: &Path, project: &Path, body: Obj, record: Option<&Path>) {
     let socket = socket.to_string_lossy().into_owned();
     rebind_asking(project, body, record, |asked| async move {
         let text = asked.to_string();
@@ -522,12 +513,12 @@ pub const HAND_OVER_WAIT: Duration = Duration::from_secs(120);
 #[cfg(test)]
 pub const HAND_OVER_WAIT: Duration = Duration::from_millis(1500);
 
-pub(crate) async fn rebind_asking<F, Fut>(project: &Path, body: Obj, record: &Path, ask: F)
+pub(crate) async fn rebind_asking<F, Fut>(project: &Path, body: Obj, record: Option<&Path>, ask: F)
 where
     F: FnOnce(Value) -> Fut,
     Fut: std::future::Future<Output = Option<RebindAnswer>>,
 {
-    let record = record.to_path_buf();
+    let record = record.map(Path::to_path_buf);
     let began = super::super::base::clock::now_ms();
     let mut said = Obj::new();
     said.insert("state".into(), json!("starting"));
@@ -536,7 +527,7 @@ where
     said.insert("projectDir".into(), json!(project.to_string_lossy()));
     said.insert("body".into(), Value::Object(body.clone()));
     said.insert("daemonAnsweredMs".into(), json!(0));
-    write_record(&record, &said);
+    write_record(record.as_deref(), &said);
     let mut asked = body.clone();
     asked.insert("wait".into(), json!(true));
     let answer = ask(Value::Object(asked)).await;
@@ -600,7 +591,7 @@ where
             super::super::base::clock::now_ms()
         )),
     );
-    write_record(&record, &said);
+    write_record(record.as_deref(), &said);
 }
 
 #[cfg(test)]

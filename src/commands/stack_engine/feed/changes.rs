@@ -987,9 +987,11 @@ pub fn changes_inputs(plan: &LocalPlan, secrets: Vec<String>) -> Inputs {
     }
 }
 
-/// The commit a machine's workspace was seeded from (`<root>/../.railway-dev/seed.json`).
-pub fn seed_head(root: &str) -> Option<String> {
-    let file = crate::commands::stack_engine::names::own_in(Path::new(root).parent()?, "seed.json");
+/// The commit a machine's workspace was seeded from (`<--records-dir>/seed.json`); `None` without the flag.
+pub fn seed_head(_root: &str) -> Option<String> {
+    let file = crate::commands::stack_engine::names::record(
+        crate::commands::stack_engine::names::SEED_RECORD,
+    )?;
     #[derive(Deserialize)]
     struct Seed {
         #[serde(default)]
@@ -1626,7 +1628,8 @@ mod tests {
 
     #[test]
     fn the_changes_document_after_an_edit_in_a_machines_workspace() {
-        // As in a machine: the workspace is <work>/sampleapp, its seed record beside it in <work>/.railway-dev/seed.json.
+        // As in a machine: the workspace is <work>/sampleapp, its seed record in the records directory
+        // (`--records-dir <work>/.railway-stack`).
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path();
         let root = work.join("sampleapp");
@@ -1655,9 +1658,10 @@ mod tests {
             .to_string();
         write(
             work,
-            ".railway-dev/seed.json",
+            ".railway-stack/seed.json",
             format!("{{\"head\":\"{seed}\"}}"),
         );
+        crate::commands::stack_engine::names::test_records(Some(&work.join(".railway-stack")));
         let mut plan: LocalPlan =
             serde_json::from_str(include_str!("../fixtures/plan.json")).unwrap();
         plan.root = root.to_string_lossy().to_string();
@@ -1877,7 +1881,7 @@ mod tests {
         assert_eq!(full().num("totalFiles"), Some(2.0));
 
         // With no seed record (a project on this machine) the base is HEAD.
-        std::fs::remove_dir_all(work.join(".railway-dev")).unwrap();
+        std::fs::remove_dir_all(work.join(".railway-stack")).unwrap();
         assert!(refresh_changes(&dir, None).is_some());
         assert_eq!(full().obj("base").unwrap().str("ref"), Some("HEAD"));
         assert_eq!(full().num("totalFiles"), Some(0.0));

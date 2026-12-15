@@ -23,8 +23,8 @@ input and output and the engine's socket (a program on another machine reaches t
 
 ## Transport
 
-HTTP/1.1 on a Unix socket readable only by its user, in a private directory (`$XDG_RUNTIME_DIR/railway-dev`, else
-`<temp>/railway-dev-<uid>`). Its path is in `engine.json` in the state directory (see Files). Bodies are JSON. A
+HTTP/1.1 on a Unix socket readable only by its user, in a private directory (`$XDG_RUNTIME_DIR/railway-stack`, else
+`<temp>/railway-stack-<uid>`). Its path is in `engine.json` in the state directory (see Files). Bodies are JSON. A
 request's body may be at most 32 MiB.
 
 - A GET takes its arguments in the query string, with the names listed below (`true`/`false`, numbers, a list as
@@ -98,6 +98,10 @@ for these operations. They answer 409 when the engine was started without `--mac
 | `--pass-environment` | children keep the engine's whole environment |
 | `--may-stop-docker` | the prepare-to-stop may stop the machine's Docker |
 | `--block-network <cidr>` | block new connections from the machine and its containers to this network (repeatable) |
+| `--records-dir <dir>` | where the host keeps records for the engine (`seed.json`, `origin.json`, `clone.json`); without it nothing outside the project is read |
+| `--snapshot-file <file>` | a file outside the project every snapshot also vouches for (repeatable) |
+| `--rebind-record <file>` | where a `--rebind` start writes its record; without it none is written |
+| `--prepare-stop-deadline-secs <n>` | the prepare-to-stop script ends its run within `n` seconds |
 
 The last four change the machine itself, so each also needs `--dedicated-machine`; without it they do nothing, and
 `--block-network` refuses to start. The project's parent directory must also be a real directory owned by root:

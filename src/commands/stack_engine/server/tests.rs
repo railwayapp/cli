@@ -3401,7 +3401,7 @@ mod from_rebind {
             listener,
         ));
         let record = dir.path().join("rebind.json");
-        rebind_hand_over(&socket, &ctx.paths.project, Obj::new(), &record).await;
+        rebind_hand_over(&socket, &ctx.paths.project, Obj::new(), Some(&record)).await;
         let said: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!(said["status"], json!(200), "{said}");
         assert_eq!(said["reply"]["already"], json!(true), "{said}");
@@ -3412,7 +3412,7 @@ mod from_rebind {
             &dir.path().join("none.sock"),
             &ctx.paths.project,
             Obj::new(),
-            &gone,
+            Some(&gone),
         )
         .await;
         let said: Value = serde_json::from_str(&std::fs::read_to_string(&gone).unwrap()).unwrap();
@@ -4080,7 +4080,8 @@ mod from_lifetime {
     async fn the_related_record() {
         let s = scratch();
         let core = make(options(&s, Some(BASE)), &Arc::new(Fake::default()));
-        let file = s.dir.join(".railway-dev-related.json");
+        let file = crate::commands::stack_engine::base::paths::state_dir(&s.root)
+            .join(crate::commands::stack_engine::names::RELATED_FILE);
         let on_disk = || -> Option<Value> {
             serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()
         };
@@ -4099,7 +4100,7 @@ mod from_lifetime {
         );
         assert_eq!(on_disk().unwrap()["kind"], json!("railway.related"));
         assert_eq!(states(on_disk()), vec!["cloning"]);
-        assert!(!s.dir.join(".railway-dev-related.json.tmp").exists());
+        assert!(!file.with_extension("json.tmp").exists());
         // The feed reads it.
         let labels = || -> Vec<String> {
             crate::commands::stack_engine::feed::related_of(&s.root)

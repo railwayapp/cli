@@ -1087,7 +1087,8 @@ fn host_last_alive(checks: &Checks) -> u64 {
 /// The project's git facts, against the head it was seeded from.
 pub fn git_facts_of(checks: &Checks) -> GitFacts {
     let root = checks.paths.project.clone();
-    let base = super::super::git::seed_head(&super::super::git::seed_file_of(&root));
+    let base =
+        super::super::git::seed_file_of(&root).and_then(|f| super::super::git::seed_head(&f));
     super::super::git::git_facts(&root, base.as_deref(), &Default::default())
 }
 

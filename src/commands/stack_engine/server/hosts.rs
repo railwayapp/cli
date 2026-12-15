@@ -617,7 +617,7 @@ pub async fn git(ctx: &Arc<Ctx>, body: Value, _id: Option<String>) -> Result<Rep
     }
     devmode::flush(&ctx.dev).await;
     let root = ctx.paths.project.clone();
-    let base = git::seed_head(&git::seed_file_of(&root));
+    let base = git::seed_file_of(&root).and_then(|f| git::seed_head(&f));
     let verified = ctx.checks.verified.verified_state();
     let mut fields = match git::git_route(root, base, body, verified).await {
         Ok(fields) => fields,

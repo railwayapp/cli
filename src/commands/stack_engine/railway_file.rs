@@ -52,11 +52,11 @@ pub fn lend_dir() -> PathBuf {
         Some(home) => PathBuf::from(home)
             .join(".cache")
             .join("railway")
-            .join("dev")
+            .join("stack")
             .join("lend")
             .join(named),
         None => std::env::temp_dir()
-            .join(format!("railway-dev-lend-{}", nix::unistd::getuid()))
+            .join(format!("railway-stack-lend-{}", nix::unistd::getuid()))
             .join(named),
     }
 }

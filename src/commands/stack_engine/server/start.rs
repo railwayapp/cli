@@ -23,9 +23,9 @@ use crate::commands::stack_engine::lifecycle::rebind::{REBIND_WAIT, RebindAnswer
 /// The `--rebind` start, in the daemon itself once it serves: `POST /rebind` with the document (`wait: true`), and the
 /// record (`state`: starting | ready | failed, with the daemon's reply) kept at `record`. Asked again by a daemon
 /// that replaces this one (the session starts it with the same arguments), `/rebind` does nothing twice.
-pub async fn rebind_start(ctx: Arc<Ctx>, body: Obj, record: PathBuf) {
+pub async fn rebind_start(ctx: Arc<Ctx>, body: Obj, record: Option<PathBuf>) {
     let project = ctx.paths.project.clone();
-    rebind_asking(&project, body, &record, |asked| async move {
+    rebind_asking(&project, body, record.as_deref(), |asked| async move {
         tokio::time::timeout(
             REBIND_WAIT,
             super::http::handle(&ctx, "/rebind".into(), asked, None),

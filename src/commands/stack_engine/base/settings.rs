@@ -53,6 +53,18 @@ pub struct Settings {
     pub deadline_secs: Option<u64>,
     /// The deadline written into the prepare-to-stop script (`--prepare-stop-deadline-secs`). `None`: none.
     pub prepare_stop_deadline_secs: Option<u64>,
+    /// The directory where the engine's caller keeps records for it (`--records-dir`): `seed.json`, `origin.json`,
+    /// `clone.json`. `None`: none is read.
+    pub records_dir: Option<PathBuf>,
+    /// Files outside the project every take also vouches for (`--snapshot-file`).
+    pub snapshot_files: Vec<PathBuf>,
+    /// Where a `--rebind` start writes its record for the caller (`--rebind-record`). `None`: it is not written.
+    pub rebind_record: Option<PathBuf>,
+    /// As the prepare-to-stop: stop the engine's own writers before the sync (`--quiet-writers`).
+    pub quiet_writers: bool,
+    /// As the prepare-to-stop: stop the machine's Docker last (`--stop-docker`; also needs `--may-stop-docker` on a
+    /// dedicated machine).
+    pub stop_docker: bool,
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();

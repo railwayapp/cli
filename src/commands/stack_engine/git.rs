@@ -697,7 +697,7 @@ fn cut_diff(diff: String, limit: usize) -> (Option<String>, Option<bool>) {
     }
 }
 
-/// The diff base: the seed record's `head` (`/work/.railway-dev/seed.json`), when it has one.
+/// The diff base: the seed record's `head` (`<--records-dir>/seed.json`), when it has one.
 pub fn seed_head(seed_file: &Path) -> Option<String> {
     // No seed record, or one that does not parse: no base.
     let value: Value = super::base::file::read_json(seed_file)?;
@@ -706,10 +706,44 @@ pub fn seed_head(seed_file: &Path) -> Option<String> {
 
 // ---- a take's manifest and its after-check ---------------------------------------------------------------------
 
-/// Every take's manifest is beside this name, in Railway's spelling (names.rs).
-pub const WHOLE_FILE: &str = "/work/.railway-dev/template-whole";
-/// Where Docker keeps the volumes of stores on the disk itself.
-pub const DOCKER_VOLUMES: &str = "/var/lib/docker/volumes";
+/// Every take's manifest is beside this name, in the project's state (`<project>/.railway/local/machine`, names.rs).
+pub fn whole_file(project: &Path) -> String {
+    super::names::machine_file(project, "template-whole")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The name every manifest of `file`'s family begins with: `file` without its `.<kind>.<token>`.
+fn whole_of(file: &str) -> String {
+    for kind in [".save.", ".clone.", ".capture."] {
+        if let Some(at) = file.rfind(kind) {
+            return file[..at].to_string();
+        }
+    }
+    file.to_string()
+}
+
+/// Where Docker keeps its volumes on this machine, as Docker says (`docker info`, its root directory's `volumes`):
+/// asked once, 5 s at most. `None`: Docker did not say.
+pub fn docker_volumes() -> Option<String> {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let mut docker = super::base::launch::std_command("docker", &[], &[]);
+            docker.args(["info", "--format", "{{.DockerRootDir}}"]);
+            match super::base::launch::run_within(docker, Some(Duration::from_secs(5))) {
+                super::base::launch::Ended::Exited {
+                    status: 0, stdout, ..
+                } => {
+                    let root = stdout.trim();
+                    (root.starts_with('/') && !root.contains('\n'))
+                        .then(|| format!("{}/volumes", root.trim_end_matches('/')))
+                }
+                _ => None,
+            }
+        })
+        .clone()
+}
 /// The length of one look for a still disk under a seal, in seconds.
 pub const TAKE_STILL_S: f64 = 0.2;
 
@@ -718,9 +752,9 @@ fn home() -> Option<PathBuf> {
     dirs::home_dir().filter(|h| h.is_absolute())
 }
 
-/// The login files of the user's home vouched as files, and the note kept beside the project
-/// (`<parent>/.railway-dev/handover.md`).
-pub fn home_files(project: &Path) -> Vec<String> {
+/// The login files of the user's home vouched as files, and each file the engine was started to vouch for too
+/// (`--snapshot-file`).
+pub fn home_files(_project: &Path) -> Vec<String> {
     let mut files: Vec<String> = home()
         .map(|home| {
             [".profile", ".bash_profile", ".bash_login"]
@@ -729,13 +763,12 @@ pub fn home_files(project: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if let Some(parent) = project.parent() {
-        files.push(
-            super::names::own_in(parent, "handover.md")
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
+    files.extend(
+        super::base::settings::get()
+            .snapshot_files
+            .iter()
+            .map(|f| f.to_string_lossy().into_owned()),
+    );
     files
 }
 
@@ -762,20 +795,21 @@ pub enum TakeKind {
     Named,
 }
 
-/// A take's own manifest file: `<WHOLE_FILE>.<save|clone|capture>.<token, letters and digits only>`.
-pub fn manifest_file(kind: &str, token: &str) -> String {
+/// A take's own manifest file: `<whole_file>.<save|clone|capture>.<token, letters and digits only>`.
+pub fn manifest_file(project: &Path, kind: &str, token: &str) -> String {
     let clean: String = token.chars().filter(char::is_ascii_alphanumeric).collect();
-    format!("{WHOLE_FILE}.{kind}.{clean}")
+    format!("{}.{kind}.{clean}", whole_file(project))
 }
 
 /// The clone take's manifest a clone is checked against.
-pub fn copy_manifest_file(token: &str) -> String {
-    manifest_file("clone", token)
+pub fn copy_manifest_file(project: &Path, token: &str) -> String {
+    manifest_file(project, "clone", token)
 }
 
 /// The manifest file of a take: `clone` for a clone, `save` for a named save.
-pub fn take_manifest_file(take: &Take) -> String {
+pub fn take_manifest_file(project: &Path, take: &Take) -> String {
     manifest_file(
+        project,
         if take.kind == TakeKind::Clone {
             "clone"
         } else {
@@ -845,11 +879,15 @@ fn whole_lib(file: &str) -> String {
     [
         // A value, never shell: the path of a project may hold a space or `$`.
         format!("M={}", sh_word(file)),
+        // Portable: GNU's sha256sum or the BSDs' shasum, and GNU find's -printf or stat -f.
+        r#"if command -v sha256sum >/dev/null 2>&1; then WSUM=sha256sum; else WSUM="shasum -a 256"; fi"#.to_string(),
+        r#"if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then WGNU=1; else WGNU=; fi"#.to_string(),
         r#"wf() { t=$1; shift; find "$t" -xdev -type f ! -path '*/.railway/local/*' "$@" 2>/dev/null; }"#.to_string(),
         r#"wnew() { wf "$1" \( -newer "$2" -o -cnewer "$2" \) -print -quit; }"#.to_string(),
         r#"wimg() { docker images -q --no-trunc 2>/dev/null | sort -u; }"#.to_string(),
-        r#"wimgline() { i=$(docker images -q --no-trunc 2>/dev/null) || return 1; if [ -z "$i" ]; then echo "images 0 $(printf '' | sha256sum | cut -d' ' -f1)"; else i=$(printf '%s\n' "$i" | sort -u); echo "images $(printf '%s\n' "$i" | wc -l | tr -d ' ') $(printf '%s\n' "$i" | sha256sum | cut -d' ' -f1)"; fi; }"#.to_string(),
-        r#"whash() { tr '\n' '\0' | xargs -0 -r sha256sum 2>/dev/null | sed -e '/^\\/{s/^\\//;s/\\\\/\\/g;}' -e 's/^\([0-9a-f]*\)  /hash \1 /'; }"#.to_string(),
+        r#"wls() { if [ -n "$WGNU" ]; then wf "$1" -printf '%s %T@ %p\n'; else wf "$1" -exec stat -f '%z %m %N' {} +; fi; }"#.to_string(),
+        r#"wimgline() { i=$(docker images -q --no-trunc 2>/dev/null) || return 1; if [ -z "$i" ]; then echo "images 0 $(printf '' | $WSUM | cut -d' ' -f1)"; else i=$(printf '%s\n' "$i" | sort -u); echo "images $(printf '%s\n' "$i" | wc -l | tr -d ' ') $(printf '%s\n' "$i" | $WSUM | cut -d' ' -f1)"; fi; }"#.to_string(),
+        r#"whash() { tr '\n' '\0' | xargs -0 -r $WSUM 2>/dev/null | sed -e '/^\\/{s/^\\//;s/\\\\/\\/g;}' -e 's/^\([0-9a-f]*\)  /hash \1 /'; }"#.to_string(),
         r#"wdiff() { grep '^hash ' "$M" | cut -d' ' -f3- | whash | awk -v m="$M" 'BEGIN { while ((getline l) > 0) now[substr(l, 71)] = substr(l, 6, 64); while ((getline l < m) > 0) if (l ~ /^hash /) { p = substr(l, 71); if (now[p] != substr(l, 6, 64)) print p } }'; }"#.to_string(),
         r#"wt() { date +%s%N | tr -d N; }"#.to_string(),
         r#"wms() { n=$(wt); if [ "${#n}" -gt 12 ]; then echo $(( (n - $1) / 1000000 )); else echo $(( (n - $1) * 1000 )); fi; }"#.to_string(),
@@ -897,7 +935,7 @@ pub fn whole_write_shell(
             format!(r#"{{ echo "save "{}" {kind}""#, sh_quote(machine_id))
         },
         format!(
-            r#"  : > "$M.walk"; for t in {}; do wf "$t" -printf '%s %T@ %p\n' > "$M.w"; echo "tree $(wc -l < "$M.w" | tr -d ' ') $t"; cat "$M.w" >> "$M.walk"; done; rm -f "$M.w""#,
+            r#"  : > "$M.walk"; for t in {}; do wls "$t" > "$M.w"; echo "tree $(wc -l < "$M.w" | tr -d ' ') $t"; cat "$M.w" >> "$M.walk"; done; rm -f "$M.w""#,
             quoted(&vouched.trees)
         ),
         r#"  echo "walk_ms=$(wms $T)" >&3; T=$(wt)"#.to_string(),
@@ -917,7 +955,7 @@ pub fn whole_write_shell(
         r#"  awk '$1 <= 2096128 { sub(/^[0-9]+ /, ""); print }' "$M.walk" | sort -rn | head -200 | cut -d' ' -f2- | whash; rm -f "$M.walk""#.to_string(),
         r#"  echo "hash_ms=$(wms $T)" >&3; T=$(wt)"#.to_string(),
         r#"} > "$M.tmp""#.to_string(),
-        r#"echo "end $(sha256sum < "$M.tmp" | cut -d' ' -f1)" >> "$M.tmp" && mv "$M.tmp" "$M" || exit 1"#.to_string(),
+        r#"echo "end $($WSUM < "$M.tmp" | cut -d' ' -f1)" >> "$M.tmp" && mv "$M.tmp" "$M" || exit 1"#.to_string(),
         "sync".to_string(),
         r#"echo "sync2_ms=$(wms $T)""#.to_string(),
         r#"echo "whole_ms=$(wms $T0)""#.to_string(),
@@ -927,13 +965,13 @@ pub fn whole_write_shell(
 
 /// The check both sides share.
 fn whole_test(file: &str) -> String {
-    let w = WHOLE_FILE;
+    let w = sh_word(&whole_of(file));
     [
         whole_lib(file),
         format!(r#"wothers() {{ o=$(ls {w} {w}.save.* {w}.clone.* {w}.capture.* 2>/dev/null | grep -vxF -- "$M" | grep -v '\.at$' | sed 's|.*/||' | head -3 | tr '\n' ' '); [ -z "$o" ] || printf '; another take is on it (%s), which vouches for nothing here' "${{o% }}"; }}"#),
         "whole_closed() {".to_string(),
         format!(r#"  [ -s "$M" ] && [ -e "$M.at" ] || {{ if [ "$M" = {w} ]; then echo "it holds no manifest of a save"; else echo "the manifest of this take is not on the disk ($(basename "$M"))$(wothers)"; fi; return 1; }}"#),
-        r#"  [ "$(tail -n 1 "$M")" = "end $(head -n -1 "$M" | sha256sum | cut -d' ' -f1)" ] || { echo "the save's manifest is itself cut short"; return 1; }"#.to_string(),
+        r#"  [ "$(tail -n 1 "$M")" = "end $(sed '$d' "$M" | $WSUM | cut -d' ' -f1)" ] || { echo "the save's manifest is itself cut short"; return 1; }"#.to_string(),
         "}".to_string(),
         "whole_trees() {".to_string(),
         r#"  grep '^tree ' "$M" | while read -r _ n t; do now=$(wf "$t" | wc -l | tr -d ' '); [ "$now" = "$n" ] || { echo "$t held $n files at the save and holds $now"; exit 1; }; new=$(wnew "$t" "$M.at"); [ -z "$new" ] || { echo "$new was written after the disk was synced for the save"; exit 1; }; done || return 1"#.to_string(),
@@ -974,8 +1012,8 @@ pub fn whole_after_shell(slug: &str, vouched: &Vouched, file: &str) -> String {
 
 /// Every take's manifest on the disk but this one's: a clone that is vouched for keeps none of
 /// its source's other takes, which vouch for nothing here.
-fn others_removed() -> String {
-    let w = WHOLE_FILE;
+fn others_removed(file: &str) -> String {
+    let w = sh_word(&whole_of(file));
     format!(
         r#"for o in {w} {w}.at {w}.save.* {w}.clone.* {w}.capture.*; do case "$o" in "$M"|"$M.at") ;; *) rm -f "$o" ;; esac; done"#
     )
@@ -987,13 +1025,13 @@ pub fn whole_copy_shell(file: &str) -> String {
     format!(
         "{}\nif why=$(whole_copy); then {}; echo \"whole=ok\"; else echo \"whole=$why\"; exit 48; fi",
         whole_test(file),
-        others_removed()
+        others_removed(file)
     )
 }
 
 /// `/rebind`'s check of this clone's own disk: the clone take's manifest, 120 s at most.
-pub async fn check_copy(take: &Take) -> TakeChecked {
-    let shell = whole_copy_shell(&copy_manifest_file(&take.token));
+pub async fn check_copy(project: &Path, take: &Take) -> TakeChecked {
+    let shell = whole_copy_shell(&copy_manifest_file(project, &take.token));
     take_checked(&run_take_shell(&shell, Duration::from_secs(120)).await)
 }
 
@@ -1233,7 +1271,7 @@ pub async fn write_take(
     take: &Take,
     default_stores: &[String],
 ) -> TakeWritten {
-    let file = take_manifest_file(take);
+    let file = take_manifest_file(project, take);
     let stores = take
         .stores
         .clone()
@@ -1267,13 +1305,13 @@ pub async fn check_take(
     let shell = whole_after_shell(
         slug,
         &vouched_for(project, kind_word(take.kind), &stores),
-        &take_manifest_file(take),
+        &take_manifest_file(project, take),
     );
     take_checked(&run_take_shell(&shell, Duration::from_secs(120)).await)
 }
 
 /// The stores a take vouches for when the asker names none: every mounted directory of the plan's volumes,
-/// then Docker's volume directory.
+/// then Docker's volume directory, as Docker says it ([`docker_volumes`]).
 pub fn take_stores(host_paths: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = Vec::new();
     for path in host_paths {
@@ -1281,15 +1319,15 @@ pub fn take_stores(host_paths: impl IntoIterator<Item = String>) -> Vec<String> 
             seen.push(path);
         }
     }
-    seen.push(DOCKER_VOLUMES.to_string());
+    seen.extend(docker_volumes());
     seen
 }
 
 // ---- routes ------------------------------------------------------------------------------------------------
 
-/// The seed record beside the workspace: `<dirname(root)>/.railway-dev/seed.json` (names.rs).
-pub fn seed_file_of(root: &Path) -> PathBuf {
-    super::names::own_in(root.parent().unwrap_or(root), "seed.json")
+/// The caller's seed record (`<--records-dir>/seed.json`, names.rs); `None` without the flag.
+pub fn seed_file_of(_root: &Path) -> Option<PathBuf> {
+    super::names::record(super::names::SEED_RECORD)
 }
 
 /// `branchNow`: the branch HEAD names, `"HEAD"` when detached, `""` with no repository.

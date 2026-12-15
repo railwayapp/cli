@@ -45,7 +45,7 @@ enum Command {
         hide = true,
         after_help = "Examples:\n  railway stack serve\n  railway stack serve --dir ./my-app\n  railway stack serve --version-json"
     )]
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Relay JSON lines on stdin and stdout to the local engine (for Railway's tools)
     #[clap(hide = true)]
     Relay(RelayArgs),
@@ -134,7 +134,7 @@ pub use platform::{RelayArgs, ServeArgs, capabilities, relay, serve};
 pub async fn command(args: Args) -> Result<()> {
     match args.command {
         // The engine and its relay speak to programs: no banner.
-        Command::Serve(serve_args) => serve(serve_args).await,
+        Command::Serve(serve_args) => serve(*serve_args).await,
         Command::Relay(relay_args) => relay(relay_args).await,
         command => {
             eprintln!(

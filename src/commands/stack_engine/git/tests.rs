@@ -289,9 +289,9 @@ fn inside_path_rules() {
 
 // ---- takes ----------------------------------------------------------------------------------------------------
 
-/// The take shells run end to end, on Linux only: they use GNU `find -printf` and `head -n -1`, as a machine
-/// has them. Without Docker, `wimgline` fails and the manifest has no images line.
-#[cfg(target_os = "linux")]
+/// The take shells run end to end with GNU or BSD tools (`find -printf` or `stat -f`, `sha256sum` or `shasum`).
+/// Without Docker, `wimgline` fails and the manifest has no images line.
+#[cfg(unix)]
 #[tokio::test]
 async fn take_shells_run_and_catch_a_write() {
     let (_t, dir) = scratch();
@@ -410,10 +410,12 @@ fn a_take_vouches_for_the_project_where_it_is_and_the_users_home() {
     let project = std::path::Path::new("/srv/checkouts/app");
     let vouched = vouched_for(project, "named", &["/srv/data".to_string()]);
     assert!(vouched.trees.contains(&"/srv/checkouts/app".to_string()));
+    // Nothing beside the project is vouched for unless named with --snapshot-file.
     assert!(
-        vouched
+        !vouched
             .trees
-            .contains(&"/srv/checkouts/.railway-dev/handover.md".to_string())
+            .iter()
+            .any(|t| t.starts_with("/srv/checkouts/."))
     );
     assert_eq!(vouched.stores, vec!["/srv/data".to_string()]);
     if let Some(home) = dirs::home_dir() {
