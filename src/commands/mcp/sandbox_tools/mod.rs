@@ -4,14 +4,17 @@
 //! They run on the agent's machine and reach the sandbox straight through
 //! tcp-proxy, the way the TypeScript SDK does:
 //! - commands run over `/ws/exec` in a durable session, so a long command
-//!   outlives the call and is read back by handle;
+//!   outlives the call and is read back by handle; a stop or a cancel signals
+//!   the command's wrapper from another exec, so the wrapper stops the
+//!   command's whole process group the way its time limit does;
 //! - files are read over `/ws/files`, and listed or searched with one fixed
 //!   command over `/ws/exec`;
-//! - edits go through the stack engine inside the sandbox (its
-//!   `PATCH /v1/files`, reached with `railway stack relay` over `/ws/exec`), so
-//!   each edit is checked against the hashes reads gave, applied all or none,
-//!   and recorded under the caller's name. A sandbox with no engine refuses
-//!   edits rather than writing raw files.
+//! - edits go through the stack engine inside the sandbox when one runs
+//!   there (its `PATCH /v1/files`, reached with `railway stack relay` over
+//!   `/ws/exec`), so each edit is checked against the hashes reads gave,
+//!   applied all or none, and recorded under the caller's name. With no
+//!   engine they go straight to the files over `/ws/files`, every check made
+//!   before anything is written, and the answer says `engine: false`.
 //!
 //! The proxy appends these definitions to the hosted `tools/list` and answers
 //! their `tools/call`s in-process; a hosted tool of the same name wins.
@@ -606,7 +609,8 @@ impl<T: Tokens> Ctx<'_, T> {
         ))
     }
 
-    /// Run one short command to its end and keep its output.
+    /// Run one short command to its end and keep its output. A command still
+    /// running when the wait ends is killed, its whole group with it.
     async fn run_short(
         &self,
         target: &Target,
@@ -624,16 +628,15 @@ impl<T: Tokens> Ctx<'_, T> {
                 session: None,
                 resume_from_last_read: false,
                 wait,
-                stop: false,
+                kill_at_wait: true,
                 keep_bytes,
             },
-            std::future::pending(),
         )
         .await
         .map_err(unreachable_error)?;
         match captured.end {
             CaptureEnd::Exited(_) => Ok(captured),
-            CaptureEnd::Running | CaptureEnd::Stopped(_) => Err(ToolError::new(
+            CaptureEnd::Running => Err(ToolError::new(
                 "timed_out",
                 "platform",
                 format!("The sandbox did not answer within {} s.", wait.as_secs()),

@@ -314,38 +314,99 @@ fn only_handles_this_tool_gave_are_taken() {
 fn the_command_reaches_the_shell_quoted() {
     let hostile = "echo '$(rm -rf /)'; `id` \"$HOME\"";
     let env = BTreeMap::from([("TOKEN_NAME".to_string(), "a'b; reboot".to_string())]);
-    let built = exec::build_command(hostile, Some("/w/it's here"), &env, 30, 10);
+    let built = exec::build_command(
+        hostile,
+        Some("/w/it's here"),
+        &env,
+        30,
+        10,
+        "agent-0123456789abcdef",
+        exec::RUNS_DIR,
+    );
     assert!(built.starts_with("cd -- '/w/it'\\''s here' || exit 1\n"));
     assert!(built.contains("export TOKEN_NAME='a'\\''b; reboot'\n"));
     let quoted = crate::util::shell::shell_quote(hostile);
     assert!(built.contains(&format!("setsid sh -c {quoted} </dev/null &")));
-    assert!(built.contains("( sleep 30; kill -USR1 $$ )"));
+    assert!(built.contains("later 30 kill -USR1 $$"));
+    // The stop finds the wrapper by this line in its command line.
+    assert!(built.contains("\nn=agent-0123456789abcdef\n"));
+    let stop = exec::stop_command("agent-0123456789abcdef", 10, exec::RUNS_DIR);
+    assert!(stop.ends_with(" sh agent-0123456789abcdef 10 /tmp/.railway-runs"));
 }
 
-/// The wrapper run by a real shell: a stop reaches the command's whole process
-/// group, a child that ignores TERM included, and the time limit is told from
-/// a command's own exit 124. (Live check still to do on a sandbox: the same
-/// against the bridge's own signal delivery.)
+#[test]
+fn a_stop_says_what_it_found() {
+    assert_eq!(exec::parse_stop("gone\n"), Some(exec::StopOutcome::Gone));
+    assert_eq!(
+        exec::parse_stop("x\nleft\n\n"),
+        Some(exec::StopOutcome::Left)
+    );
+    assert_eq!(exec::parse_stop("none"), Some(exec::StopOutcome::None));
+    assert_eq!(exec::parse_stop("lost\n"), Some(exec::StopOutcome::Lost));
+    assert_eq!(exec::parse_stop("sh: 1: oops\n"), None);
+}
+
+/// The wrapper and the stop run by a real shell, the way the sandbox runs
+/// them: the wrapper as the leader of its own process group (the bridge starts
+/// each command with `setsid`), the stop as a separate command, never a
+/// signal from the bridge. Each test checks that nothing of the command, nor
+/// of the wrapper's own timers, is left running.
 #[cfg(unix)]
 mod wrapper {
     use super::*;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    const SESSION: &str = "agent-00000000000000aa";
+
     fn alive(pid: i32) -> bool {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
     }
 
-    async fn start(command: &str, timeout: i64) -> (tokio::process::Child, i32) {
-        let script = exec::build_command(command, None, &BTreeMap::new(), timeout, 1);
-        let mut child = tokio::process::Command::new("sh")
+    /// Whether any process is left in process group `pgid`.
+    fn group_alive(pgid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(-pgid), None).is_ok()
+    }
+
+    async fn wait_gone(check: impl Fn() -> bool, within: Duration) -> bool {
+        let until = std::time::Instant::now() + within;
+        while std::time::Instant::now() < until {
+            if !check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        !check()
+    }
+
+    fn spawn(command: &str, timeout: i64, runs: &std::path::Path) -> tokio::process::Child {
+        let script = exec::build_command(
+            command,
+            None,
+            &BTreeMap::new(),
+            timeout,
+            1,
+            SESSION,
+            runs.to_str().unwrap(),
+        );
+        tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
+            .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        // The command prints the pid of a grandchild that ignores TERM.
+            .unwrap()
+    }
+
+    /// Start the wrapper on a command that prints the pid of a grandchild
+    /// that ignores TERM.
+    async fn start(
+        command: &str,
+        timeout: i64,
+        runs: &std::path::Path,
+    ) -> (tokio::process::Child, i32) {
+        let mut child = spawn(command, timeout, runs);
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let pid: i32 = lines
             .next_line()
@@ -358,31 +419,88 @@ mod wrapper {
         (child, pid)
     }
 
+    /// The stop, run as the tool runs it: its own command, on its own.
+    async fn stop(runs: &std::path::Path) -> String {
+        let out = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(exec::stop_command(SESSION, 1, runs.to_str().unwrap()))
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     const STUBBORN: &str = "sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $!; wait";
 
     #[tokio::test]
-    async fn a_stop_kills_the_whole_group_even_a_child_that_ignores_term() {
-        let (mut child, grandchild) = start(STUBBORN, 600).await;
+    async fn a_stop_from_another_command_ends_the_whole_tree() {
+        let runs = tempfile::tempdir().unwrap();
+        let (mut child, grandchild) = start(STUBBORN, 600, runs.path()).await;
+        let wrapper = child.id().unwrap() as i32;
         assert!(alive(grandchild));
-        // What the bridge does on a stop: TERM to the process it started.
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
-            nix::sys::signal::Signal::SIGTERM,
-        )
-        .unwrap();
+        // The stop does not return before the whole tree is gone, the child
+        // that ignores TERM included (KILL after the grace).
+        assert_eq!(stop(runs.path()).await, "gone");
+        assert!(!alive(grandchild), "the grandchild survived the stop");
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await
-            .expect("the wrapper ended after the grace")
+            .expect("the wrapper ended")
             .unwrap();
         assert_ne!(status.code(), Some(0));
-        // KILL follows the grace (1 s here).
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(!alive(grandchild), "the grandchild survived the stop");
+        // The wrapper's timers (the time limit, the KILL) ended with it.
+        assert!(
+            wait_gone(|| group_alive(wrapper), Duration::from_secs(3)).await,
+            "something of the wrapper outlived it"
+        );
+        // Its records are gone; a second stop finds nothing.
+        assert_eq!(stop(runs.path()).await, "none");
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_start_keeps_the_command_from_running() {
+        let runs = tempfile::tempdir().unwrap();
+        let marker = runs.path().join("ran");
+        // A cancel that comes before the command started: the stop runs first.
+        assert_eq!(stop(runs.path()).await, "none");
+        let command = format!("touch '{}'; sleep 100", marker.display());
+        let child = spawn(&command, 600, runs.path());
+        let wrapper = child.id().unwrap() as i32;
+        let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("the wrapper ended at once")
+            .unwrap();
+        assert_eq!(out.status.code(), Some(143));
+        assert!(!marker.exists(), "the command ran");
+        assert!(!group_alive(wrapper));
+    }
+
+    #[tokio::test]
+    async fn a_finished_command_leaves_nothing_running() {
+        // Many times: a command that ends at once races the wrapper's timers.
+        for _ in 0..20 {
+            let runs = tempfile::tempdir().unwrap();
+            let child = spawn("echo done", 600, runs.path());
+            let wrapper = child.id().unwrap() as i32;
+            let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+            // The time limit's timer does not sit out its 600 s.
+            assert!(
+                wait_gone(|| group_alive(wrapper), Duration::from_secs(5)).await,
+                "the time limit's timer outlived the command"
+            );
+            assert_eq!(std::fs::read_dir(runs.path()).unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]
     async fn the_time_limit_stops_the_group_and_says_so() {
-        let (child, grandchild) = start(STUBBORN, 1).await;
+        let runs = tempfile::tempdir().unwrap();
+        let (child, grandchild) = start(STUBBORN, 1, runs.path()).await;
+        let wrapper = child.id().unwrap() as i32;
         let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
             .await
             .expect("the time limit ended it")
@@ -390,13 +508,11 @@ mod wrapper {
         assert_eq!(out.status.code(), Some(124));
         assert!(String::from_utf8_lossy(&out.stderr).contains(exec::TIMED_OUT_LINE));
         assert!(!alive(grandchild));
+        assert!(wait_gone(|| group_alive(wrapper), Duration::from_secs(3)).await);
 
         // A command that exits 124 by itself is not a time limit.
-        let script = exec::build_command("exit 124", None, &BTreeMap::new(), 600, 1);
-        let own = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .output()
+        let own = spawn("exit 124", 600, runs.path())
+            .wait_with_output()
             .await
             .unwrap();
         assert_eq!(own.status.code(), Some(124));
@@ -513,23 +629,62 @@ fn listing_and_search_commands_carry_the_pattern_only_quoted() {
     let hostile = "'; touch /pwned; echo '";
     let glob = read::glob_command(hostile);
     assert!(glob.starts_with("sh -c '"));
-    assert!(
-        glob.ends_with(&crate::util::shell::shell_quote(&read::glob_to_regex(
-            hostile
-        )))
-    );
+    assert!(glob.contains(&format!(
+        " sh {} ",
+        crate::util::shell::shell_quote(&read::glob_to_regex(hostile))
+    )));
     assert!(!glob.contains("; touch /pwned;") || glob.contains("'\\''; touch /pwned; echo '\\''"));
 
     let ask = read::SearchAsk {
         pattern: hostile.to_string(),
+        path: None,
         glob: None,
         context: 2,
         max: 10,
     };
     let search = read::search_command(&ask);
-    assert!(search.ends_with(&format!("{} 2", crate::util::shell::shell_quote(hostile))));
+    assert!(search.ends_with(&format!(
+        "{} 2 . {}",
+        crate::util::shell::shell_quote(hostile),
+        read::SEARCH_SECS
+    )));
     // The pattern is passed as `-e "$1"`, never spliced into the script.
     assert!(search.contains("-e \"$1\""));
+}
+
+#[test]
+fn a_search_looks_only_where_it_is_asked() {
+    assert_eq!(read::glob_root("root/proof/**/*.ts"), "root/proof");
+    assert_eq!(read::glob_root("./src/app/*.ts"), "src/app");
+    assert_eq!(read::glob_root("/srv/a/b.txt"), "srv/a");
+    assert_eq!(read::glob_root("**/*.ts"), ".");
+    assert_eq!(read::glob_root("*.md"), ".");
+    assert_eq!(read::glob_root("src/{a,b}/x.ts"), "src");
+    assert_eq!(read::glob_root("../x/*.ts"), ".");
+    let ask = |path: Option<&str>, glob: Option<&str>| read::SearchAsk {
+        pattern: "needle".into(),
+        path: path.map(String::from),
+        glob: glob.map(String::from),
+        context: 0,
+        max: 10,
+    };
+    // Never `/` walked whole: the path asked, else the glob's directories,
+    // else the working directory.
+    assert_eq!(
+        read::search_root(&ask(Some("/root/proof"), Some("**/*.ts"))),
+        "/root/proof"
+    );
+    assert_eq!(
+        read::search_root(&ask(None, Some("root/proof/**/*.ts"))),
+        "root/proof"
+    );
+    assert_eq!(read::search_root(&ask(None, None)), ".");
+    assert!(
+        read::search_command(&ask(None, Some("root/proof/**/*.ts"))).contains(" root/proof 40")
+    );
+    // The search itself is bounded in the sandbox, its whole group killed.
+    assert!(read::search_command(&ask(None, None)).contains("kill -KILL -\"$g\""));
+    assert!(read::glob_command("root/proof/**/*.ts").ends_with(" root/proof"));
 }
 
 #[test]
@@ -838,8 +993,10 @@ mod protocol {
         upgrades: Mutex<Vec<(String, String)>>,
         /// Every JSON line the engine relay received.
         relay_lines: Mutex<Vec<Value>>,
-        /// Every signal sent to a command.
+        /// Every signal sent to a command over the bridge.
         signals: Mutex<Vec<String>>,
+        /// The session of every stop run in the sandbox.
+        stops: Mutex<Vec<String>>,
         /// Whether an engine answers in the sandbox.
         engine: AtomicBool,
         /// The sandbox's files, by absolute path.
@@ -918,6 +1075,21 @@ mod protocol {
         }
     }
 
+    /// Record any signal sent to a running command; the first one ends it.
+    async fn watch_signals(tx: &mut Sink, rx: &mut Source, seen: &Seen, code: i64) {
+        while let Some(Ok(message)) = rx.next().await {
+            if let WsMessage::Text(t) = message
+                && let Ok(frame) = serde_json::from_str::<Value>(&t)
+                && frame["type"] == "signal"
+            {
+                let signal = frame["data"]["signal"].as_str().unwrap().to_string();
+                seen.signals.lock().unwrap().push(signal);
+                text(tx, json!({ "type": "exit", "data": { "exit_code": code } })).await;
+                return;
+            }
+        }
+    }
+
     async fn serve_exec(mut tx: Sink, mut rx: Source, seen: Arc<Seen>) {
         let Some(Ok(WsMessage::Text(init))) = rx.next().await else {
             return;
@@ -942,6 +1114,32 @@ mod protocol {
         if command == "pwd" {
             out(&mut tx, 0x01, b"/work/app\n").await;
             text(&mut tx, exit(0)).await;
+        } else if command.contains(".stop") && command.contains("echo lost") {
+            // The stop, run on its own: it finds the wrapper and ends it.
+            let session = command
+                .split_whitespace()
+                .find(|w| w.starts_with("agent-"))
+                .unwrap_or_else(|| panic!("no session in {command}"))
+                .to_string();
+            seen.stops.lock().unwrap().push(session);
+            out(&mut tx, 0x01, b"gone\n").await;
+            text(&mut tx, exit(0)).await;
+        } else if command.contains("#done") {
+            // A search: one match, then (unless "slow") its end.
+            if command.contains(" gone/dir ") {
+                out(&mut tx, 0x01, b"#missing\n").await;
+            } else {
+                let found = r#"{"type":"match","data":{"path":{"text":"src/a.ts"},"lines":{"text":"two\n"},"line_number":2}}"#;
+                let mut stdout = format!("#rg\n{found}\n");
+                if !command.contains("slow") {
+                    stdout.push_str("#done\n");
+                }
+                out(&mut tx, 0x01, stdout.as_bytes()).await;
+            }
+            text(&mut tx, exit(0)).await;
+        } else if command == "hang" {
+            // Never ends on its own: only a KILL ends it.
+            watch_signals(&mut tx, &mut rx, &seen, 137).await;
         } else if command.contains("railway stack relay") {
             if !seen.engine.load(Ordering::SeqCst) {
                 out(&mut tx, 0x01, b"/work/app\n").await;
@@ -972,33 +1170,21 @@ mod protocol {
                 }
             }
         } else if command == ":" {
-            // A reattach: the session's newer output, then its end, or a stop.
+            // A reattach: the session's newer output, then its end once a
+            // stop ended it, else it runs on.
             out(&mut tx, 0x01, b"tick 2\n").await;
-            while let Some(Ok(message)) = rx.next().await {
-                if let WsMessage::Text(t) = message
-                    && let Ok(frame) = serde_json::from_str::<Value>(&t)
-                    && frame["type"] == "signal"
-                {
-                    let signal = frame["data"]["signal"].as_str().unwrap().to_string();
-                    seen.signals.lock().unwrap().push(signal);
-                    text(&mut tx, exit(143)).await;
-                    return;
-                }
+            let stopped = session
+                .as_ref()
+                .is_some_and(|s| seen.stops.lock().unwrap().contains(s));
+            if stopped {
+                text(&mut tx, exit(143)).await;
+                return;
             }
+            watch_signals(&mut tx, &mut rx, &seen, 143).await;
         } else if command.contains("sleep 100") {
             out(&mut tx, 0x01, b"tick 1\n").await;
-            // Runs until stopped, or until the caller lets go.
-            while let Some(Ok(message)) = rx.next().await {
-                if let WsMessage::Text(t) = message
-                    && let Ok(frame) = serde_json::from_str::<Value>(&t)
-                    && frame["type"] == "signal"
-                {
-                    let signal = frame["data"]["signal"].as_str().unwrap().to_string();
-                    seen.signals.lock().unwrap().push(signal);
-                    text(&mut tx, exit(143)).await;
-                    return;
-                }
-            }
+            // Runs until the caller lets go.
+            watch_signals(&mut tx, &mut rx, &seen, 143).await;
         } else {
             out(&mut tx, 0x01, b"hi\n").await;
             out(&mut tx, 0x03, b"warn\n").await;
@@ -1337,10 +1523,17 @@ mod protocol {
         let stopped = h
             .call(EXEC_TOOL, json!({ "handle": handle, "stop": true }))
             .await;
-        assert_eq!(stopped["structuredContent"]["state"], "stopped");
+        assert_eq!(
+            stopped["structuredContent"]["state"], "stopped",
+            "{stopped}"
+        );
         assert_eq!(stopped["structuredContent"]["exitCode"], 143);
         assert_eq!(stopped["structuredContent"]["output"], "tick 2\n");
-        assert_eq!(*h.seen.signals.lock().unwrap(), vec!["TERM"]);
+        // The stop ran as its own command for that session; the bridge's
+        // signals, which it drops on a reattach, were never used.
+        let session = handle.rsplit(':').next().unwrap();
+        assert_eq!(*h.seen.stops.lock().unwrap(), vec![session]);
+        assert!(h.seen.signals.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1492,7 +1685,97 @@ mod protocol {
                 std::future::ready(()),
             )
             .await;
-        assert_eq!(result["structuredContent"]["state"], "stopped");
-        assert_eq!(*h.seen.signals.lock().unwrap(), vec!["TERM"]);
+        assert_eq!(result["structuredContent"]["state"], "stopped", "{result}");
+        // Stopped through the wrapper, not a signal the bridge may drop.
+        let session = result["structuredContent"]["handle"]
+            .as_str()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(*h.seen.stops.lock().unwrap(), vec![session]);
+        assert!(h.seen.signals.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_command_runs_stops_it() {
+        let h = Harness::new().await;
+        let result = h
+            .call_with(
+                EXEC_TOOL,
+                json!({ "command": "sleep 100" }),
+                tokio::time::sleep(Duration::from_millis(300)),
+            )
+            .await;
+        assert_eq!(result["structuredContent"]["state"], "stopped", "{result}");
+        assert_eq!(h.seen.stops.lock().unwrap().len(), 1);
+        assert!(h.seen.signals.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_short_command_never_outlives_its_wait() {
+        let h = Harness::new().await;
+        let ws = crate::controllers::sandbox_exec::connect_to(&h.exec_endpoint, JWT)
+            .await
+            .unwrap();
+        let captured = crate::controllers::sandbox_exec::capture(
+            ws,
+            crate::controllers::sandbox_exec::CaptureOptions {
+                command: Some("hang".into()),
+                session: None,
+                resume_from_last_read: false,
+                wait: Duration::from_millis(200),
+                kill_at_wait: true,
+                keep_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            captured.end,
+            crate::controllers::sandbox_exec::CaptureEnd::Running
+        );
+        // KILLed (the bridge signals the command's whole group), not let go.
+        assert_eq!(*h.seen.signals.lock().unwrap(), vec!["KILL"]);
+    }
+
+    #[tokio::test]
+    async fn a_search_answers_from_its_scope_and_within_its_limit() {
+        let h = Harness::new().await;
+        let done = h
+            .call(
+                READ_TOOL,
+                json!({ "search": { "pattern": "two", "glob": "src/**/*.ts" } }),
+            )
+            .await;
+        assert_eq!(done["structuredContent"]["path"], "src", "{done}");
+        assert_eq!(done["structuredContent"]["more"], false);
+        assert_eq!(done["structuredContent"]["matches"][0]["path"], "src/a.ts");
+
+        // Stopped by its time limit: what it found, said to be partial.
+        let slow = h
+            .call(
+                READ_TOOL,
+                json!({ "search": { "pattern": "slow", "path": "src" } }),
+            )
+            .await;
+        assert_eq!(slow.get("isError"), None, "{slow}");
+        assert_eq!(slow["structuredContent"]["more"], true);
+        assert_eq!(slow["structuredContent"]["matches"][0]["line"], 2);
+        assert!(
+            slow["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("stopped after 40 s")
+        );
+
+        let missing = h
+            .call(
+                READ_TOOL,
+                json!({ "search": { "pattern": "x", "path": "gone/dir" } }),
+            )
+            .await;
+        assert_eq!(code_of(&missing), "not_found");
     }
 }

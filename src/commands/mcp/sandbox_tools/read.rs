@@ -28,6 +28,11 @@ const MAX_GLOB_PATHS: usize = 500;
 const MAX_TEXT_CHARS: usize = 400;
 /// The most search output read back from the sandbox.
 const SEARCH_OUTPUT_BYTES: usize = 8_000_000;
+/// How long a search runs in the sandbox before it is stopped and what it
+/// found so far is the answer. Under the call's own wait.
+pub(super) const SEARCH_SECS: u64 = 40;
+/// How long a listing or a search may take before the call gives up on it.
+const RUN_WAIT: Duration = Duration::from_secs(50);
 
 pub(super) fn definition() -> Value {
     json!({
@@ -35,7 +40,8 @@ pub(super) fn definition() -> Value {
         "title": "Read files in a sandbox",
         "description": "Read files from a sandbox, whole or by line range, each with the hash edit-in-sandbox needs \
     to overwrite it. Find files with `glob` (`src/**/*.ts`), or search their contents with `search` (a regular \
-    expression, with lines around each match); in a git repository ignored files are left out. Binary files are listed \
+    expression, with lines around each match) under `search.path`, by default the glob's fixed leading directories or \
+    else the working directory; in a git repository ignored files are left out. Binary files are listed \
     with their size, never shown. Relative paths are under the sandbox's working directory. Read-only: use this, not \
     exec-in-sandbox, to look around.",
         "inputSchema": {
@@ -60,6 +66,7 @@ pub(super) fn definition() -> Value {
                     "type": "object",
                     "properties": {
                         "pattern": { "type": "string", "maxLength": 400, "description": "A regular expression, matched per line." },
+                        "path": { "type": "string", "maxLength": 4096, "description": "Directory or file to search." },
                         "glob": { "type": "string", "maxLength": 400, "description": "Only files whose path matches." },
                         "context": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Lines before and after each match (default 0)." },
                         "max": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Most matches (default 100)." }
@@ -90,6 +97,7 @@ pub(super) struct PathAsk {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SearchAsk {
     pub pattern: String,
+    pub path: Option<String>,
     pub glob: Option<String>,
     pub context: usize,
     pub max: usize,
@@ -162,6 +170,7 @@ fn parse_search(value: Value) -> Result<SearchAsk, ToolError> {
     let pattern = args
         .string("pattern", 400)?
         .ok_or_else(|| invalid("search.pattern", "is required"))?;
+    let path = args.string("path", 4096)?;
     let glob = args.string("glob", 400)?;
     let context = args.int("context", 0, 10)?.unwrap_or(0) as usize;
     let max = args.int("max", 1, 500)?.unwrap_or(100) as usize;
@@ -176,6 +185,7 @@ fn parse_search(value: Value) -> Result<SearchAsk, ToolError> {
     }
     Ok(SearchAsk {
         pattern,
+        path,
         glob,
         context,
         max,
@@ -448,17 +458,38 @@ pub(super) fn glob_to_regex(glob: &str) -> String {
     out
 }
 
-/// Lists the workspace's files (git's view in a repository, so ignored files
+/// The directories a glob starts with before its first wildcard (`src/app`
+/// for `src/app/**/*.ts`), or `.`: where a listing or search need look, so
+/// neither walks the whole filesystem from a working directory of `/`.
+pub(super) fn glob_root(glob: &str) -> String {
+    let glob = glob.trim_start_matches("./").trim_start_matches('/');
+    let mut segments: Vec<&str> = glob.split('/').collect();
+    segments.pop();
+    let fixed: Vec<&str> = segments
+        .into_iter()
+        .take_while(|s| {
+            !s.is_empty() && !s.contains(['*', '?', '{', '}', '[', ']']) && *s != "." && *s != ".."
+        })
+        .collect();
+    if fixed.is_empty() {
+        ".".to_string()
+    } else {
+        fixed.join("/")
+    }
+}
+
+/// Lists the files under `$2` (git's view in a repository, so ignored files
 /// are left out; otherwise every file but `.git`), keeps those matching `$1`,
 /// and prints `<bytes>\t<path>` for the first 501, sorted.
 const GLOB_SCRIPT: &str = r#"set -f
-{ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git -c core.quotepath=off ls-files -co --exclude-standard; else find . -type f ! -path '*/.git/*' | sed 's|^\./||'; fi; } | grep -E -- "$1" | LC_ALL=C sort -u | head -n 501 | while IFS= read -r f; do if [ -f "$f" ]; then printf '%s\t%s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"; fi; done"#;
+{ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git -c core.quotepath=off ls-files -co --exclude-standard -- "$2"; elif [ -e "$2" ]; then find "$2" -type f ! -path '*/.git/*' | sed 's|^\./||'; fi; } | grep -E -- "$1" | LC_ALL=C sort -u | head -n 501 | while IFS= read -r f; do if [ -f "$f" ]; then printf '%s\t%s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"; fi; done"#;
 
 pub(super) fn glob_command(glob: &str) -> String {
     format!(
-        "sh -c {} sh {}",
+        "sh -c {} sh {} {}",
         shell_quote(GLOB_SCRIPT),
-        shell_quote(&glob_to_regex(glob))
+        shell_quote(&glob_to_regex(glob)),
+        shell_quote(&glob_root(glob))
     )
 }
 
@@ -481,12 +512,7 @@ async fn list_glob<T: Tokens>(
     glob: &str,
 ) -> Result<Value, ToolError> {
     let captured = ctx
-        .run_short(
-            target,
-            glob_command(glob),
-            4_000_000,
-            Duration::from_secs(50),
-        )
+        .run_short(target, glob_command(glob), 4_000_000, RUN_WAIT)
         .await?;
     let (paths, more) = parse_glob_output(&captured.stdout.text());
     let text = match (paths.len(), more) {
@@ -502,19 +528,50 @@ async fn list_glob<T: Tokens>(
 
 // ---- search -------------------------------------------------------------------------------------------------
 
-/// Searches with `rg --json` when the sandbox has it (it honours `.gitignore`
-/// itself), else with `grep` over git's file list in a repository, else over
-/// the whole tree. The first line says which. `$1` is the pattern, `$2` the
-/// context lines.
-const SEARCH_SCRIPT: &str = r#"set -f
-{ if command -v rg >/dev/null 2>&1; then echo '#rg'; rg --json -C "$2" -e "$1" .; elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo '#grep'; git -c core.quotepath=off ls-files -co --exclude-standard -z | xargs -0 grep -nHIEs -Z -C "$2" -e "$1" --; else echo '#grep'; grep -rnHIEs -Z -C "$2" --exclude-dir=.git -e "$1" .; fi; } | head -c 8000000"#;
+/// Searches `$3` with `rg --json` when the sandbox has it (it honours
+/// `.gitignore` itself), else with `grep` over git's file list in a
+/// repository, else over the tree. The first line says which (`#missing`
+/// when `$3` does not exist); `#done` last says it ran to its end. `$1` is
+/// the pattern, `$2` the context lines, `$4` the seconds it may run.
+///
+/// The search runs in a process group of its own (its output capped by a
+/// `head` outside it, so what it found survives), and a watchdog KILLs that
+/// whole group when the time is up: nothing of it outlives the call. Not
+/// `timeout`, which some sandboxes have in a version that signals only its
+/// child (uutils coreutils), leaving `rg` running. From `/`, `rg` stays on that one
+/// filesystem, so it never blocks on files like `/sys/kernel/tracing/trace_pipe`
+/// that never end.
+const SEARCH_SCRIPT: &str = r##"set -f
+[ -e "$3" ] || { echo '#missing'; exit 0; }
+x=
+[ "$(cd -- "$3" 2>/dev/null && pwd -P)" = / ] && x=--one-file-system
+s='echo $$ > "$5"; if command -v rg >/dev/null 2>&1; then echo "#rg"; rg ${4:+"$4"} --json -C "$2" -e "$1" -- "$3"; elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "#grep"; git -c core.quotepath=off ls-files -co --exclude-standard -z -- "$3" | xargs -0 -r grep -nHIEs -Z -C "$2" -e "$1" --; else echo "#grep"; grep -rnHIEs -Z -C "$2" --exclude-dir=.git -e "$1" -- "$3"; fi; echo "#done"'
+o=$(mktemp) || exit 1
+if command -v setsid >/dev/null 2>&1; then ( setsid sh -c "$s" sh "$1" "$2" "$3" "$x" "$o.g" </dev/null | head -c 8000000 > "$o" ) & else ( set -m 2>/dev/null; sh -c "$s" sh "$1" "$2" "$3" "$x" "$o.g" </dev/null | head -c 8000000 > "$o" ) & fi
+p=$!
+( i=0; while kill -0 "$p" 2>/dev/null; do if [ "$i" -ge "$4" ]; then read -r g < "$o.g" && kill -KILL -"$g"; exit 0; fi; sleep 1; i=$((i+1)); done ) >/dev/null 2>&1 &
+wait "$p"
+read -r g < "$o.g" 2>/dev/null && kill -KILL -"$g" 2>/dev/null
+cat "$o"
+rm -f "$o" "$o.g""##;
+
+/// Where a search looks: the path asked, else the glob's fixed directories,
+/// else the working directory.
+pub(super) fn search_root(ask: &SearchAsk) -> String {
+    match (&ask.path, &ask.glob) {
+        (Some(path), _) => path.clone(),
+        (None, Some(glob)) => glob_root(glob),
+        (None, None) => ".".to_string(),
+    }
+}
 
 pub(super) fn search_command(ask: &SearchAsk) -> String {
     format!(
-        "sh -c {} sh {} {}",
+        "sh -c {} sh {} {} {} {SEARCH_SECS}",
         shell_quote(SEARCH_SCRIPT),
         shell_quote(&ask.pattern),
-        ask.context
+        ask.context,
+        shell_quote(&search_root(ask))
     )
 }
 
@@ -670,13 +727,22 @@ async fn search<T: Tokens>(
             target,
             search_command(ask),
             SEARCH_OUTPUT_BYTES + 1024,
-            Duration::from_secs(50),
+            RUN_WAIT,
         )
         .await?;
     let stdout = captured.stdout.text();
+    if stdout.lines().next() == Some("#missing") {
+        let path = search_root(ask);
+        return Err(
+            ToolError::arg("not_found", format!("Nothing to search at {path}."))
+                .detail(json!({ "path": path })),
+        );
+    }
     let hits = parse_search_output(&stdout);
     let cut_short = stdout.len() >= SEARCH_OUTPUT_BYTES;
-    if hits.is_empty() {
+    // No `#done`: the time limit stopped it before it ran to its end.
+    let stopped = !cut_short && !stdout.lines().any(|l| l == "#done");
+    if hits.is_empty() && !stopped {
         let why = captured.stderr.text();
         if !why.trim().is_empty() {
             return Err(ToolError::arg(
@@ -687,13 +753,14 @@ async fn search<T: Tokens>(
         }
     }
     let (matches, capped) = assemble_matches(&hits, ask.glob.as_deref(), ask.context, ask.max);
-    let more = capped || cut_short;
+    let more = capped || cut_short || stopped;
     let files = matches
         .iter()
         .filter_map(|m| m["path"].as_str())
         .collect::<std::collections::HashSet<_>>()
         .len();
-    let text = match matches.len() {
+    let mut text = match matches.len() {
+        0 if stopped => format!("No matches for {} yet.", ask.pattern),
         0 => format!("No matches for {}.", ask.pattern),
         n => format!(
             "{n}{} match{} for {} in {files} file{}.{}",
@@ -701,15 +768,20 @@ async fn search<T: Tokens>(
             if n == 1 { "" } else { "es" },
             ask.pattern,
             if files == 1 { "" } else { "s" },
-            if more {
+            if capped || cut_short {
                 " More matched than shown: narrow the search."
             } else {
                 ""
             }
         ),
     };
+    if stopped {
+        text.push_str(&format!(
+            " The search stopped after {SEARCH_SECS} s: give a narrower `path`."
+        ));
+    }
     Ok(success(
         text,
-        json!({ "sandbox": target.summary(), "pattern": ask.pattern, "matches": matches, "more": more }),
+        json!({ "sandbox": target.summary(), "pattern": ask.pattern, "path": search_root(ask), "matches": matches, "more": more }),
     ))
 }

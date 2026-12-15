@@ -192,27 +192,29 @@ pub struct CaptureOptions {
     pub resume_from_last_read: bool,
     /// Return after this long with the command still running.
     pub wait: Duration,
-    /// Stop the command: TERM at once, KILL after [`STOP_GRACE`].
-    pub stop: bool,
+    /// When the wait runs out, KILL the command's process group (the bridge
+    /// signals the group of the process it started) instead of leaving it
+    /// running. For short commands that must never outlive their call.
+    ///
+    /// The bridge drops a signal that comes before it has registered the
+    /// command, so a signal is only ever sent here, well after the start.
+    /// Stopping a long command is not done with signals at all: see the
+    /// exec tool's stop.
+    pub kill_at_wait: bool,
     /// Bytes of merged output to keep (the end is kept).
     pub keep_bytes: usize,
 }
 
-/// How long a stopped command has between TERM and KILL. Longer than the
-/// grace a command's own wrapper gives its process group, so the group is
-/// killed whole before this KILL reaches the wrapper.
-pub const STOP_GRACE: Duration = Duration::from_secs(15);
-/// How long to wait for the exit after KILL before giving up on it.
+/// How long to wait for the exit after a KILL at the wait's end.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureEnd {
     /// The command exited with this code on its own.
     Exited(i32),
-    /// The wait ended first; the command keeps running in its session.
+    /// The wait ended first; the command keeps running in its session (or,
+    /// with `kill_at_wait`, was killed).
     Running,
-    /// A stop (asked, or a cancellation) ended it; the exit code when one came.
-    Stopped(Option<i32>),
     /// The socket closed before an exit.
     Closed,
 }
@@ -232,13 +234,9 @@ pub struct Captured {
     pub stderr: Tail,
 }
 
-/// Run (or reattach to) one command without a terminal. `cancel` resolving
-/// turns the run into a stop, as `stop` does from the start.
-pub async fn capture(
-    ws: WebSocket,
-    opts: CaptureOptions,
-    cancel: impl std::future::Future<Output = ()>,
-) -> Result<Captured> {
+/// Run (or reattach to) one command without a terminal, until it exits or
+/// the wait runs out.
+pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
     let (mut tx, mut rx) = ws.split();
     let init = init_exec_payload(&ExecOptions {
         command: opts.command.clone(),
@@ -262,27 +260,11 @@ pub async fn capture(
         stderr: Tail::new(opts.keep_bytes.min(64 * 1024)),
     };
 
-    let now = tokio::time::Instant::now();
-    // While stopping: when to send KILL, then when to give up.
-    let mut kill_at: Option<tokio::time::Instant> = None;
-    let mut give_up_at: Option<tokio::time::Instant> = None;
-    if opts.stop {
-        tx.send(Message::Text(signal_payload("TERM"))).await?;
-        kill_at = Some(now + STOP_GRACE);
-    }
-    let wait_until = now + opts.wait;
-    tokio::pin!(cancel);
-    let mut cancelled = false;
+    let mut deadline = tokio::time::Instant::now() + opts.wait;
+    // Set once the KILL at the wait's end went out.
+    let mut killed = false;
 
     loop {
-        let stopping = kill_at.is_some() || give_up_at.is_some();
-        let timer = if let Some(at) = kill_at {
-            at
-        } else if let Some(at) = give_up_at {
-            at
-        } else {
-            wait_until
-        };
         tokio::select! {
             message = rx.next() => match message {
                 Some(Ok(Message::Binary(data))) => {
@@ -313,8 +295,8 @@ pub async fn capture(
                         }
                         "exit" => {
                             let code = frame.data["exit_code"].as_i64().map(|c| c as i32);
-                            captured.end = if stopping {
-                                CaptureEnd::Stopped(code)
+                            captured.end = if killed {
+                                CaptureEnd::Running
                             } else {
                                 CaptureEnd::Exited(code.unwrap_or(0))
                             };
@@ -324,36 +306,29 @@ pub async fn capture(
                     }
                 }
                 Some(Ok(Message::Close { .. })) | None => {
-                    captured.end = if stopping { CaptureEnd::Stopped(None) } else { CaptureEnd::Closed };
+                    captured.end = if killed { CaptureEnd::Running } else { CaptureEnd::Closed };
                     return Ok(captured);
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
-                    if stopping {
-                        captured.end = CaptureEnd::Stopped(None);
+                    if killed {
+                        captured.end = CaptureEnd::Running;
                         return Ok(captured);
                     }
                     return Err(e).context("exec stream failed");
                 }
             },
-            _ = &mut cancel, if !cancelled && !stopping => {
-                cancelled = true;
-                let _ = tx.send(Message::Text(signal_payload("TERM"))).await;
-                kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
-            }
-            _ = tokio::time::sleep_until(timer) => {
-                if kill_at.take().is_some() {
+            _ = tokio::time::sleep_until(deadline) => {
+                if opts.kill_at_wait && !killed {
+                    killed = true;
                     let _ = tx.send(Message::Text(signal_payload("KILL"))).await;
-                    give_up_at = Some(tokio::time::Instant::now() + KILL_WAIT);
-                } else if give_up_at.is_some() {
-                    captured.end = CaptureEnd::Stopped(None);
-                    return Ok(captured);
-                } else {
-                    // Dropping the socket releases the stream; a durable
-                    // session keeps the command running.
-                    captured.end = CaptureEnd::Running;
-                    return Ok(captured);
+                    deadline = tokio::time::Instant::now() + KILL_WAIT;
+                    continue;
                 }
+                // Dropping the socket releases the stream; a durable
+                // session keeps the command running.
+                captured.end = CaptureEnd::Running;
+                return Ok(captured);
             }
         }
     }

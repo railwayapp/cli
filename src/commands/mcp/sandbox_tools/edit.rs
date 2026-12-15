@@ -55,10 +55,12 @@ pub(super) fn definition() -> Value {
     json!({
         "name": EDIT_TOOL,
         "title": "Edit files in a sandbox",
-        "description": "Change files in a sandbox, all or nothing: replace an exact string, write a whole file, delete \
-    or rename. Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its \
-    old string. Goes through the stack engine in the sandbox, which records the change under `as`; a sandbox with no \
-    engine refuses. Relative paths are under the sandbox's working directory. To run commands use exec-in-sandbox.",
+        "description": "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
+    Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
+    Every edit is checked before any is written. With the stack engine running in the sandbox, the edits apply all or \
+    none and are recorded under `as`; without one they are written straight to the files and the answer says \
+    `engine: false` (`as`, `key` and `waitSec` then do nothing). Relative paths are under the sandbox's working \
+    directory. To run commands use exec-in-sandbox.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     Args, Ctx, EXEC_TOOL, TargetDefaults, Tokens, ToolError, check_path, exclusive, invalid,
-    next_call, resolve_target, success, target_args, unreachable_error,
+    next_call, resolve_target, short, success, target_args, unreachable_error,
 };
 use crate::controllers::sandbox_exec::{self, CaptureEnd, CaptureOptions, Captured};
 use crate::controllers::shell_token::ShellScope;
@@ -205,16 +205,29 @@ pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
     })
 }
 
+/// Where a command's wrapper records itself in the sandbox, so a stop that
+/// comes on another connection can find it: `<session>.pid` holds the
+/// wrapper's pid and the command's process group; `<session>.stop` asks a
+/// wrapper that has not started its command yet not to.
+pub(super) const RUNS_DIR: &str = "/tmp/.railway-runs";
+
 /// The shell text sent to the bridge. It sets the directory and the
 /// variables, sets its signal traps (before anything starts, so an early stop
 /// is not lost), then starts the command in a process group of its own (a new
-/// session with `setsid`, else the shell's job control) and stays as its
-/// parent:
+/// session with `setsid`, else the shell's job control), records where it is
+/// under [`RUNS_DIR`], and stays as its parent:
 /// - a TERM, INT or HUP to it (a stop, a cancel) goes to the command's whole
-///   group, and KILL follows after `grace_secs` if anything is left;
+///   group, and KILL follows after `grace_secs` if anything is left; the
+///   wrapper waits for the whole group to be gone before it exits;
 /// - the time limit stops the group the same way, writes [`TIMED_OUT_LINE`]
 ///   to stderr and exits 124;
+/// - a stop asked before the command started keeps it from starting;
 /// - otherwise it exits with the command's status.
+///
+/// Its timers (the time limit, the KILL after the grace) count in one-second
+/// sleeps and end within a second of it, even when the TERM it sends them at
+/// its exit is lost (a subshell can miss a signal that comes as it starts):
+/// nothing it started outlives it.
 ///
 /// Every value the caller gave reaches the shell quoted.
 pub(super) fn build_command(
@@ -223,6 +236,8 @@ pub(super) fn build_command(
     env: &BTreeMap<String, String>,
     timeout_secs: i64,
     grace_secs: u64,
+    session: &str,
+    runs_dir: &str,
 ) -> String {
     let mut script = String::new();
     if let Some(cwd) = cwd {
@@ -233,32 +248,196 @@ pub(super) fn build_command(
     }
     let quoted = shell_quote(command);
     let timed_out = shell_quote(TIMED_OUT_LINE);
+    let session = shell_quote(session);
+    let runs_dir = shell_quote(runs_dir);
+    let settle = grace_secs + 2;
     script.push_str(&format!(
-        r#"c=
+        r#"n={session}
+r={runs_dir}
+c=
 a=0
+k=0
 t=0
+g=
 down() {{ [ -n "$c" ] || return 0; kill -"$1" -"$c" 2>/dev/null || kill -"$1" "$c" 2>/dev/null; }}
-stop() {{ a=1; down TERM; ( sleep {grace_secs}; down KILL ) >/dev/null 2>&1 & }}
+later() {{ ( i=0; while [ "$i" -lt "$1" ]; do sleep 1; kill -0 $$ 2>/dev/null || exit 0; i=$((i+1)); done; shift; "$@" ) >/dev/null 2>&1 & }}
+stop() {{ a=1; [ -n "$c" ] && [ "$k" = 0 ] || return 0; k=1; down TERM; later {grace_secs} down KILL; g=$!; }}
 trap stop TERM INT HUP
 timeup() {{ t=1; echo {timed_out} >&2; stop; }}
 trap timeup USR1
+if [ -e "$r/$n.stop" ]; then rm -f "$r/$n.stop"; exit 143; fi
 if command -v setsid >/dev/null 2>&1; then setsid sh -c {quoted} </dev/null & else set -m 2>/dev/null; sh -c {quoted} </dev/null & set +m 2>/dev/null; fi
 c=$!
+mkdir -p "$r" 2>/dev/null && echo "$$ $c" > "$r/$n.$$" 2>/dev/null && mv -f "$r/$n.$$" "$r/$n.pid" 2>/dev/null
+[ -e "$r/$n.stop" ] && a=1
 [ "$a" = 1 ] && stop
-( sleep {timeout_secs}; kill -USR1 $$ ) >/dev/null 2>&1 &
+later {timeout_secs} kill -USR1 $$
 w=$!
 while :; do wait "$c"; s=$?; kill -0 "$c" 2>/dev/null || break; done
-kill "$w" 2>/dev/null
+if [ "$k" = 1 ]; then i=0; while kill -0 -"$c" 2>/dev/null && [ "$i" -lt {settle} ]; do sleep 1; i=$((i+1)); done; kill -KILL -"$c" 2>/dev/null; fi
+kill "$w" $g 2>/dev/null
+rm -f "$r/$n.pid" "$r/$n.stop"
 [ "$t" = 1 ] && exit {TIMED_OUT_EXIT}
 exit "$s""#
     ));
     script
 }
 
+/// Stops the command of session `$1` (its wrapper's records in `$3`) from
+/// another connection, with `$2` seconds of grace: it asks a wrapper that has
+/// not started yet not to start (the `.stop` mark), and sends TERM to a
+/// running wrapper, checked by its pid and by the session name in its command
+/// line, so the wrapper stops the command's group exactly as its time limit
+/// does. It then waits for the
+/// group to be gone, KILLs whatever is left of that group, and prints one
+/// word: `gone`, `left` (something survived), `none` (nothing of the session
+/// is running under a wrapper) or `lost` (the wrapper is gone but its group
+/// is not).
+///
+/// The bridge's own signals are not used: it drops a signal that comes before
+/// it has registered the command (an immediate cancel, a stop on a reattach),
+/// and its KILL reaches only the wrapper's group, which orphaned the command
+/// and its time limit with it.
+pub(super) const STOP_SCRIPT: &str = r#"n=$1
+g=$2
+r=$3
+mkdir -p "$r" 2>/dev/null; : > "$r/$n.stop" 2>/dev/null
+own() { if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline"; else ps -ww -o args= -p "$1" 2>/dev/null; fi | grep -qF -- "n=$n"; }
+read -r w c < "$r/$n.pid" 2>/dev/null || { echo none; exit 0; }
+case "$w:$c" in *[!0-9:]*|:*|*:) echo none; exit 0;; esac
+if ! own "$w"; then
+  if kill -0 -"$c" 2>/dev/null; then echo lost; else echo none; fi
+  exit 0
+fi
+kill -TERM "$w" 2>/dev/null
+i=0
+while kill -0 -"$c" 2>/dev/null && [ "$i" -lt $((g + 3)) ]; do sleep 1; i=$((i + 1)); done
+if kill -0 -"$c" 2>/dev/null; then kill -KILL -"$c" 2>/dev/null; sleep 1; fi
+if kill -0 -"$c" 2>/dev/null; then echo left; else echo gone; fi"#;
+
+pub(super) fn stop_command(session: &str, grace_secs: u64, runs_dir: &str) -> String {
+    format!(
+        "sh -c {} sh {} {grace_secs} {}",
+        shell_quote(STOP_SCRIPT),
+        shell_quote(session),
+        shell_quote(runs_dir)
+    )
+}
+
+/// What the stop found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopOutcome {
+    Gone,
+    Left,
+    None,
+    Lost,
+}
+
+pub(super) fn parse_stop(stdout: &str) -> Option<StopOutcome> {
+    match stdout.lines().map(str::trim).rfind(|l| !l.is_empty())? {
+        "gone" => Some(StopOutcome::Gone),
+        "left" => Some(StopOutcome::Left),
+        "none" => Some(StopOutcome::None),
+        "lost" => Some(StopOutcome::Lost),
+        _ => None,
+    }
+}
+
 fn new_session_name() -> String {
     let bytes: [u8; 8] = rand::thread_rng().r#gen();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("agent-{hex}")
+}
+
+/// Stop session `session`'s command on its own connection and say what was
+/// found.
+async fn stop_session<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+) -> Result<StopOutcome, ToolError> {
+    let captured = ctx
+        .run_short(
+            target,
+            stop_command(session, KILL_GRACE_SECS, RUNS_DIR),
+            8 * 1024,
+            Duration::from_secs(KILL_GRACE_SECS + 15),
+        )
+        .await?;
+    parse_stop(&captured.stdout.text()).ok_or_else(|| {
+        ToolError::new(
+            "stop_failed",
+            "platform",
+            format!(
+                "Could not stop the command: {}",
+                short(&captured.output.text())
+            ),
+        )
+        .retryable()
+    })
+}
+
+/// Read a session back for a short while: its output and, when it ended, its
+/// exit.
+async fn read_back<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+    wait: Duration,
+) -> Result<Captured, ToolError> {
+    let ws = ctx
+        .open(target, ShellScope::Shell, &ctx.exec_endpoint)
+        .await?;
+    sandbox_exec::capture(
+        ws,
+        CaptureOptions {
+            command: None,
+            session: Some(session.to_string()),
+            resume_from_last_read: true,
+            wait,
+            kill_at_wait: false,
+            keep_bytes: OUTPUT_BYTES,
+        },
+    )
+    .await
+    .map_err(unreachable_error)
+}
+
+fn not_stopped(outcome: StopOutcome, handle: &str) -> ToolError {
+    let message = match outcome {
+        StopOutcome::Lost => {
+            "The command's wrapper is gone but some of its processes still run; they were not touched."
+        }
+        _ => "The command did not stop: some of its processes are still running.",
+    };
+    ToolError::new("stop_failed", "platform", message)
+        .retryable()
+        .detail(json!({ "handle": handle }))
+}
+
+/// Stop a command and answer for it: `stopped` once nothing of it runs.
+async fn stop_and_answer<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+    started: Instant,
+) -> Result<Value, ToolError> {
+    let handle = handle_of(&target.sandbox_id, session);
+    let outcome = stop_session(ctx, target, session).await?;
+    if matches!(outcome, StopOutcome::Left | StopOutcome::Lost) {
+        return Err(not_stopped(outcome, &handle));
+    }
+    let captured = read_back(ctx, target, session, Duration::from_secs(3)).await?;
+    let stopped = match (outcome, captured.end) {
+        // It had ended before the stop: that exit is the answer.
+        (StopOutcome::None, CaptureEnd::Exited(_)) => false,
+        // Running with no wrapper record: not a command this stop can reach.
+        (StopOutcome::None, CaptureEnd::Running) if captured.durable => {
+            return Err(not_stopped(StopOutcome::Left, &handle));
+        }
+        _ => true,
+    };
+    answer(target, &captured, false, stopped, started.elapsed())
 }
 
 pub(super) async fn call<T: Tokens>(
@@ -269,68 +448,71 @@ pub(super) async fn call<T: Tokens>(
 ) -> Result<Value, ToolError> {
     let parsed = parse(arguments)?;
     let target = resolve_target(parsed.sandbox.clone(), parsed.environment.clone(), defaults)?;
-    let ws = ctx
-        .open(&target, ShellScope::Shell, &ctx.exec_endpoint)
-        .await?;
     let started = Instant::now();
-    let (options, fresh) = match &parsed.mode {
+    match parsed.mode {
+        Mode::Stop { session } => {
+            ctx.alive(&target, stop_and_answer(ctx, &target, &session, started))
+                .await
+        }
+        Mode::ReadBack { session } => {
+            let captured = ctx
+                .alive(&target, read_back(ctx, &target, &session, parsed.wait))
+                .await?;
+            answer(&target, &captured, false, false, started.elapsed())
+        }
         Mode::Run {
             command,
             cwd,
             env,
             timeout_secs,
-        } => (
-            CaptureOptions {
-                command: Some(build_command(
-                    command,
-                    cwd.as_deref(),
-                    env,
-                    *timeout_secs,
-                    KILL_GRACE_SECS,
-                )),
-                session: Some(new_session_name()),
-                resume_from_last_read: false,
-                wait: parsed.wait,
-                stop: false,
-                keep_bytes: OUTPUT_BYTES,
-            },
-            true,
-        ),
-        Mode::ReadBack { session } => (
-            CaptureOptions {
-                command: None,
-                session: Some(session.clone()),
-                resume_from_last_read: true,
-                wait: parsed.wait,
-                stop: false,
-                keep_bytes: OUTPUT_BYTES,
-            },
-            false,
-        ),
-        Mode::Stop { session } => (
-            CaptureOptions {
-                command: None,
-                session: Some(session.clone()),
-                resume_from_last_read: true,
-                wait: parsed.wait,
-                stop: true,
-                keep_bytes: OUTPUT_BYTES,
-            },
-            false,
-        ),
-    };
-    let captured = ctx
-        .alive(&target, sandbox_exec::capture(ws, options, cancel))
-        .await
-        .map_err(unreachable_error)?;
-    answer(&target, &captured, fresh, started.elapsed())
+        } => {
+            let session = new_session_name();
+            let run = async {
+                let ws = ctx
+                    .open(&target, ShellScope::Shell, &ctx.exec_endpoint)
+                    .await?;
+                sandbox_exec::capture(
+                    ws,
+                    CaptureOptions {
+                        command: Some(build_command(
+                            &command,
+                            cwd.as_deref(),
+                            &env,
+                            timeout_secs,
+                            KILL_GRACE_SECS,
+                            &session,
+                            RUNS_DIR,
+                        )),
+                        session: Some(session.clone()),
+                        resume_from_last_read: false,
+                        wait: parsed.wait,
+                        kill_at_wait: false,
+                        keep_bytes: OUTPUT_BYTES,
+                    },
+                )
+                .await
+                .map_err(unreachable_error)
+            };
+            // A cancel stops the command the way `stop` does, whenever it
+            // comes: before the command started, or while it runs.
+            let cancelled = tokio::select! {
+                captured = ctx.alive(&target, run) => Err(captured),
+                () = cancel => Ok(()),
+            };
+            match cancelled {
+                Err(captured) => answer(&target, &captured?, true, false, started.elapsed()),
+                Ok(()) => stop_and_answer(ctx, &target, &session, started).await,
+            }
+        }
+    }
 }
 
-/// The answer for a capture that ended.
+/// The answer for a capture that ended. `stopped`: a stop ended it.
 pub(super) fn answer(
     target: &super::Target,
     captured: &Captured,
     fresh: bool,
+    stopped: bool,
     elapsed: Duration,
 ) -> Result<Value, ToolError> {
     let handle = captured
@@ -338,6 +520,8 @@ pub(super) fn answer(
         .as_deref()
         .map(|s| handle_of(&target.sandbox_id, s));
     let (state, exit_code) = match captured.end {
+        CaptureEnd::Exited(code) if stopped => ("stopped", Some(code)),
+        _ if stopped => ("stopped", None),
         CaptureEnd::Exited(code)
             if code == TIMED_OUT_EXIT && captured.stderr.text().contains(TIMED_OUT_LINE) =>
         {
@@ -345,7 +529,6 @@ pub(super) fn answer(
         }
         CaptureEnd::Exited(code) => ("exited", Some(code)),
         CaptureEnd::Running => ("running", None),
-        CaptureEnd::Stopped(code) => ("stopped", code),
         CaptureEnd::Closed if captured.durable => ("running", None),
         CaptureEnd::Closed => {
             return Err(ToolError::new(
