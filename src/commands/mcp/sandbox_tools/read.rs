@@ -12,15 +12,15 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::{
-    Args, Ctx, READ_TOOL, TargetDefaults, Tokens, ToolError, absolute, check_path, exclusive,
-    invalid, resolve_target, short, success, target_args,
+    Args, Ctx, READ_TOOL, TargetDefaults, Tokens, ToolError, absolute, check_path, content_hash,
+    exclusive, invalid, resolve_target, short, success, target_args,
 };
 use crate::controllers::sandbox_files::FilesError;
 use crate::util::shell::shell_quote;
 
 /// The most of one file an answer shows.
 pub(super) const FILE_BYTES: usize = 256 * 1024;
-/// Files larger than this are listed, not read whole.
+/// Files larger than this are listed, not read (their hash needs them whole).
 pub(super) const READ_LIMIT: u64 = 16 * 1024 * 1024;
 /// A NUL in this much of a file's start makes it binary.
 const BINARY_SNIFF: usize = 8 * 1024;
@@ -38,7 +38,8 @@ pub(super) fn definition() -> Value {
     json!({
         "name": READ_TOOL,
         "title": "Read files in a sandbox",
-        "description": "Read files from a sandbox, whole or by line range. Find files with `glob` (`src/**/*.ts`), or search their contents with `search` (a regular \
+        "description": "Read files from a sandbox, whole or by line range, each with the hash edit-in-sandbox needs \
+    to overwrite it. Find files with `glob` (`src/**/*.ts`), or search their contents with `search` (a regular \
     expression, with lines around each match) under `search.path`, by default the glob's fixed leading directories or \
     else the working directory; in a git repository ignored files are left out. Binary files are listed \
     with their size, never shown. Files over 16 MiB are read by line range only. Relative paths are under the sandbox's working directory. Read-only: use this, not \
@@ -85,6 +86,7 @@ pub(super) fn definition() -> Value {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
+                            "hash": { "type": "string" },
                             "lines": {
                                 "type": "object",
                                 "properties": {
@@ -97,15 +99,16 @@ pub(super) fn definition() -> Value {
                             "content": { "type": "string" },
                             "truncated": { "type": "boolean" }
                         },
-                        "required": ["path", "lines", "content", "truncated"]
+                        "required": ["path", "hash", "lines", "content", "truncated"]
                     } },
                     "binary": { "type": "array", "items": {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
-                            "bytes": { "type": "integer" }
+                            "bytes": { "type": "integer" },
+                            "hash": { "type": "string" }
                         },
-                        "required": ["path", "bytes"]
+                        "required": ["path", "bytes", "hash"]
                     } },
                     "missing": { "type": "array", "items": { "type": "string" } },
                     "skipped": { "type": "array", "items": {
@@ -363,19 +366,20 @@ pub(super) fn cut_lines(text: &str, from: Option<usize>, to: Option<usize>) -> C
 }
 
 /// Reads a file too large to fetch whole, in the sandbox: prints
-/// `#<newlines> <ends with a newline 0|1> <text|binary>`, then (for
+/// `#<hash> <newlines> <ends with a newline 0|1> <text|binary>`, then (for
 /// text) lines `$2` to `$3` (to the end when empty), at most one byte more
 /// than an answer shows. `#unreadable` when it cannot be read.
 const RANGE_SCRIPT: &str = r##"f=$1
 a=$2
 b=$3
 [ -f "$f" ] && [ -r "$f" ] || { echo '#unreadable'; exit 0; }
+h=$(sha256sum < "$f" | cut -c1-16)
 n=$(wc -l < "$f" | tr -d ' ')
 e=$(tail -c 1 < "$f" | wc -l | tr -d ' ')
 s=$(head -c 8192 < "$f" | wc -c | tr -d ' ')
 z=$(head -c 8192 < "$f" | tr -d '\000' | wc -c | tr -d ' ')
-if [ "$z" != "$s" ]; then echo "#$n $e binary"; exit 0; fi
-echo "#$n $e text"
+if [ "$z" != "$s" ]; then echo "#$h $n $e binary"; exit 0; fi
+echo "#$h $n $e text"
 if [ -n "$b" ]; then sed -n "${a},${b}p;${b}q" < "$f"; else sed -n "${a},\$p" < "$f"; fi | head -c LIMIT"##;
 
 pub(super) fn range_command(path: &str, from: Option<usize>, to: Option<usize>) -> String {
@@ -391,8 +395,8 @@ pub(super) fn range_command(path: &str, from: Option<usize>, to: Option<usize>) 
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Ranged {
-    Text(Cut),
-    Binary,
+    Text { hash: String, cut: Cut },
+    Binary { hash: String },
 }
 
 /// The answer from [`RANGE_SCRIPT`]'s output, for a file of `size` bytes
@@ -400,22 +404,29 @@ pub(super) enum Ranged {
 pub(super) fn parse_range_output(stdout: &str, size: u64, from: Option<usize>) -> Option<Ranged> {
     let (head, body) = stdout.split_once('\n').unwrap_or((stdout, ""));
     let mut words = head.strip_prefix('#')?.split_whitespace();
+    let hash = words.next()?.to_string();
+    if hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
     let newlines: usize = words.next()?.parse().ok()?;
     let ends_with_newline = words.next()? == "1";
     let kind = words.next()?;
     if kind == "binary" {
-        return Some(Ranged::Binary);
+        return Some(Ranged::Binary { hash });
     }
     let total = newlines + usize::from(size > 0 && !ends_with_newline);
     let from = from.unwrap_or(1).max(1);
     let shown = cut_lines(body, None, None);
-    Some(Ranged::Text(Cut {
-        content: shown.content,
-        from,
-        to: from - 1 + shown.to,
-        total,
-        truncated: shown.truncated,
-    }))
+    Some(Ranged::Text {
+        hash,
+        cut: Cut {
+            content: shown.content,
+            from,
+            to: from - 1 + shown.to,
+            total,
+            truncated: shown.truncated,
+        },
+    })
 }
 
 pub(super) fn is_binary(bytes: &[u8]) -> bool {
@@ -488,14 +499,15 @@ async fn read_paths<T: Tokens>(
                 )
                 .await?;
             match parse_range_output(&captured.stdout.text(), entry.size, ask.from) {
-                Some(Ranged::Text(cut)) => files.push(json!({
+                Some(Ranged::Text { hash, cut }) => files.push(json!({
                     "path": ask.path,
+                    "hash": hash,
                     "lines": { "from": cut.from, "to": cut.to, "total": cut.total },
                     "content": cut.content,
                     "truncated": cut.truncated,
                 })),
-                Some(Ranged::Binary) => {
-                    binary.push(json!({ "path": ask.path, "bytes": entry.size }));
+                Some(Ranged::Binary { hash }) => {
+                    binary.push(json!({ "path": ask.path, "bytes": entry.size, "hash": hash }));
                 }
                 None => skipped.push(json!({ "path": ask.path, "why": "could not be read" })),
             }
@@ -513,13 +525,15 @@ async fn read_paths<T: Tokens>(
             }
             Err(FilesError::Transport(e)) => return Err(lost(e)),
         };
+        let hash = content_hash(&bytes);
         if is_binary(&bytes) {
-            binary.push(json!({ "path": ask.path, "bytes": bytes.len() }));
+            binary.push(json!({ "path": ask.path, "bytes": bytes.len(), "hash": hash }));
             continue;
         }
         let cut = cut_lines(&String::from_utf8_lossy(&bytes), ask.from, ask.to);
         files.push(json!({
             "path": ask.path,
+            "hash": hash,
             "lines": { "from": cut.from, "to": cut.to, "total": cut.total },
             "content": cut.content,
             "truncated": cut.truncated,
