@@ -144,6 +144,8 @@ pub(super) fn generate(dir: &Path, files: &DirFiles, fs: &dyn FileSystem) -> Opt
 /// Requested rust version, railpack source order (later beats earlier):
 /// edition floor < rust-version.txt/.rust-version < Cargo.toml rust-version <
 /// rust-toolchain.toml channel < app mise config.
+// Kept as ported (see PORT.md).
+#[allow(clippy::redundant_closure)]
 fn deploy_requested_version(
     dir: &Path,
     cargo: &toml::Value,

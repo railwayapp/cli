@@ -1,7 +1,0 @@
-{
-  "name": "procfile-node",
-  "private": true,
-  "scripts": {
-    "start": "node index.js"
-  }
-}

@@ -2,8 +2,7 @@
 //!
 //! Railpack's `install` step is a BuildKit dependency-layer trick (build a
 //! dummy main against Cargo.toml, then `rm -rf src …`) — destructive on a
-//! real source tree, so the deploy profile emits no install commands and the
-//! parity harness masks that family for rust.
+//! real source tree, so the deploy profile emits no install commands.
 
 use super::versions;
 use crate::magicpack::types::DeployProfile;

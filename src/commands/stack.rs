@@ -3,7 +3,7 @@
 //! The work is done by a local engine: one long-running process per project directory that builds and runs the
 //! services in Docker containers and answers requests on a Unix socket. `up`, `down`, `status`, `logs` and `exec`
 //! are thin clients of that socket; `serve` (the engine itself) and `relay` (JSON lines on stdio to the socket, how
-//! Railway's server reaches an engine inside a sandbox) are hidden, for Railway's own tools.
+//! Railway's server reaches an engine inside a machine) are hidden, for Railway's own tools.
 //!
 //! The engine needs Unix sockets and runs on macOS and Linux only. On Windows it is not compiled, and every
 //! `railway stack` command says so in one sentence (see the `windows` module at the end).
@@ -165,11 +165,11 @@ mod client {
     use serde::Deserialize;
     use serde_json::{Value, json};
 
-    use crate::commands::sandbox_daemon::{
+    use crate::commands::stack_engine::{
         Answers, DAEMON_LOG_FILE, Paths, daemon_answers, in_checkout, live_socket, private_dir,
         request_unix, version_json,
     };
-    pub use crate::commands::sandbox_daemon::{RelayArgs, ServeArgs, relay, serve};
+    pub use crate::commands::stack_engine::{RelayArgs, ServeArgs, relay, serve};
 
     use super::{Command, DirArgs, ExecArgs, LogsArgs, StatusArgs, UpArgs};
 
@@ -435,8 +435,8 @@ mod client {
     /// its), its output appended to the engine's log in the project's state directory.
     fn start_engine(paths: &Paths) -> Result<tokio::process::Child> {
         use std::os::unix::process::CommandExt;
-        // The person's own state directory (outside the checkout, off a sandbox) is made private before the log is
-        // opened in it; a sandbox's, in the checkout, keeps its mode.
+        // The person's own state directory (outside the checkout, off a machine) is made private before the log is
+        // opened in it; a machine's, in the checkout, keeps its mode.
         if paths.state == in_checkout(&paths.project) {
             std::fs::create_dir_all(&paths.state)
                 .with_context(|| format!("could not create {}", paths.state.display()))?;

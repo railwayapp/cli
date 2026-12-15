@@ -128,7 +128,7 @@ unicode-width = "0.2.1"
 vte = "0.15.0"
 terminal-colorsaurus = "1.0.3"
 
-# The local engine behind `railway stack` (src/commands/sandbox_daemon) and the
+# The local engine behind `railway stack` (src/commands/stack_engine) and the
 # project discovery it uses (src/magicpack; see its PORT.md). Neither is built
 # on Windows.
 [target.'cfg(unix)'.dependencies]

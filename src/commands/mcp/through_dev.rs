@@ -1,8 +1,8 @@
 //! `railway mcp` with its upstream on the local dev engine instead of `mcp.railway.com`.
 //!
-//! Inside a sandbox there is no Railway login. When [`ENV`] names a project directory, the
+//! Inside a machine there is no Railway login. When `railway mcp --engine-dir <DIR>` names a project directory, the
 //! stdio proxy reads no config and no token: every JSON-RPC message from stdin goes to that
-//! project's engine (`railway stack serve`) as `POST /v1/sandbox/upward` with
+//! project's engine (`railway stack serve`) as `POST /v1/upward` with
 //! `{ "route": "/mcp", "body": <the message>, "timeoutSec": <ANSWER_SECS> }`. The engine
 //! sends it up the stream held by whoever is attached from outside, and answers with that
 //! caller's `reply`, which is the JSON-RPC response; it is written to stdout as one line.
@@ -23,10 +23,7 @@ use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::commands::sandbox_daemon::{Paths, PostError, record_text, request_unix};
-
-/// The project directory whose engine carries MCP calls. Unset or empty: the normal proxy.
-pub const ENV: &str = "RAILWAY_MCP_THROUGH_DEV";
+use crate::commands::stack_engine::{Paths, PostError, record_text, request_unix};
 
 /// The route the far side answers.
 pub const ROUTE: &str = "/mcp";
@@ -43,30 +40,45 @@ pub const NOT_OPEN_CODE: i64 = -32001;
 /// JSON-RPC server-error code for "asked, but no answer came back".
 pub const NO_ANSWER_CODE: i64 = -32002;
 
-pub const NOT_OPEN: &str = "Railway's tools are not reachable from this sandbox right now. The person who owns it opens this sandbox for an agent again from outside, from Railway (the `sandbox-open` tool, for example from the Railway dashboard or their own agent connected to Railway); then try again.";
+pub const NOT_OPEN: &str = "Railway's tools are not reachable from this machine right now. The person who owns it opens it for an agent again from outside, from Railway; then try again.";
 pub const GONE: &str = "The connection to Railway was lost while this request was in flight. It was sent again under the same request id (so it runs at most once) until the time allowed ran out, and no answer came back: whether it was carried out is not known; check before trying it again.";
 pub const TIMED_OUT: &str = "Railway did not answer in time. Whether the request was carried out is not known; check before trying it again.";
 pub const EMPTY: &str = "Railway sent back no answer to this request.";
 
 type Out = mpsc::UnboundedSender<String>;
 
-/// The project directory from [`ENV`], when set and not empty.
-pub fn project_dir() -> Option<PathBuf> {
-    dir_from(std::env::var_os(ENV))
-}
-
-fn dir_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+/// [`invocation`]: what main.rs asks.
+pub fn this_invocation(cli: &clap::ArgMatches) -> Option<PathBuf> {
+    invocation(cli)
 }
 
 /// The project directory when this invocation is `railway mcp` (or `railway mcp proxy`) and
-/// [`ENV`] is set; `None` for every other command (`mcp local`, `mcp install` included).
+/// `--engine-dir` names a directory; `None` for every other command (`mcp local`, `mcp install` included).
 /// main.rs runs this path straight after parsing, before any update check, token refresh,
 /// `Configs::new` or telemetry, so nothing here reads a login or calls Railway's API.
-pub fn invocation(cli: &clap::ArgMatches, env: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub fn invocation(cli: &clap::ArgMatches) -> Option<PathBuf> {
     match cli.subcommand() {
-        Some(("mcp", m)) if matches!(m.subcommand_name(), None | Some("proxy")) => dir_from(env),
+        Some(("mcp", m)) if matches!(m.subcommand_name(), None | Some("proxy")) => m
+            .get_one::<PathBuf>("engine_dir")
+            .filter(|d| !d.as_os_str().is_empty())
+            .cloned(),
         _ => None,
+    }
+}
+
+/// The JSON-RPC ids of a message or a batch (requests have one; notifications do not).
+fn ids_of(msg: &JsonValue) -> Vec<JsonValue> {
+    match msg {
+        JsonValue::Array(items) => items
+            .iter()
+            .filter_map(|m| m.get("id").cloned().filter(|id| !id.is_null()))
+            .collect(),
+        _ => msg
+            .get("id")
+            .cloned()
+            .filter(|id| !id.is_null())
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -85,7 +97,7 @@ pub fn up_body(msg: JsonValue, wait: Duration) -> JsonValue {
 fn engine_socket(dir: &Path) -> PathBuf {
     let paths = match Paths::for_project(dir) {
         Ok(paths) => paths,
-        Err(_) => return crate::commands::sandbox_daemon::state_dir(dir).join("engine.sock"),
+        Err(_) => return crate::commands::stack_engine::state_dir(dir).join("engine.sock"),
     };
     if paths.socket.exists() {
         return paths.socket;
@@ -195,18 +207,18 @@ fn request_id() -> String {
     )
 }
 
-/// One message sent up: `POST /v1/sandbox/upward` under its key.
+/// One message sent up: `POST /v1/upward` under its key.
 async fn send_up(
     socket: &str,
     id: &str,
     body: &str,
 ) -> std::result::Result<(u16, String), PostError> {
-    request_unix(socket, "POST", "/v1/sandbox/upward", Some(id), Some(body)).await
+    request_unix(socket, "POST", "/v1/upward", Some(id), Some(body)).await
 }
 
 /// One message up through the engine; its answer (or a plain-words error) out.
 async fn handle(socket: &str, msg: JsonValue, wait: Duration, out: &Out) {
-    let ids = super::proxy::ids_of(&msg);
+    let ids = ids_of(&msg);
     let body = up_body(msg, wait).to_string();
     let id = request_id();
     let began = std::time::Instant::now();
@@ -391,8 +403,8 @@ mod tests {
             .collect()
     }
 
-    /// The no-login path is chosen from the parsed command and the variable alone; main.rs
-    /// returns into it before token refresh, `Configs::new` and telemetry.
+    /// The no-login path is chosen from the parsed command alone (`--engine-dir`, never the
+    /// environment); main.rs returns into it before token refresh, `Configs::new` and telemetry.
     #[test]
     fn only_bare_mcp_and_mcp_proxy_take_the_no_login_path() {
         let parse = |args: &[&str]| {
@@ -400,15 +412,24 @@ mod tests {
             argv.extend_from_slice(args);
             crate::build_args().try_get_matches_from(argv).unwrap()
         };
-        let set = || Some(std::ffi::OsString::from("/work/app"));
-        let want = Some(PathBuf::from("/work/app"));
-        assert_eq!(invocation(&parse(&["mcp"]), set()), want);
-        assert_eq!(invocation(&parse(&["mcp", "proxy"]), set()), want);
-        assert_eq!(invocation(&parse(&["mcp", "local"]), set()), None);
-        assert_eq!(invocation(&parse(&["mcp", "install"]), set()), None);
-        assert_eq!(invocation(&parse(&["status"]), set()), None);
-        assert_eq!(invocation(&parse(&["mcp"]), None), None);
-        assert_eq!(invocation(&parse(&["mcp"]), Some("".into())), None);
+        let want = Some(PathBuf::from("/srv/app"));
+        let dir = ["--engine-dir", "/srv/app"];
+        assert_eq!(invocation(&parse(&["mcp", dir[0], dir[1]])), want);
+        assert_eq!(invocation(&parse(&["mcp", dir[0], dir[1], "proxy"])), want);
+        assert_eq!(invocation(&parse(&["mcp", dir[0], dir[1], "local"])), None);
+        assert_eq!(
+            invocation(&parse(&["mcp", dir[0], dir[1], "install"])),
+            None
+        );
+        assert_eq!(invocation(&parse(&["status"])), None);
+        assert_eq!(invocation(&parse(&["mcp"])), None);
+        assert_eq!(invocation(&parse(&["mcp", "proxy"])), None);
+        let empty =
+            crate::build_args().try_get_matches_from(["railway", "mcp", "--engine-dir", ""]);
+        assert!(
+            empty.is_err(),
+            "an empty directory is refused before anything runs"
+        );
     }
 
     fn handshake() -> Vec<JsonValue> {
@@ -449,7 +470,7 @@ mod tests {
         );
         let seen = e.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3, "the notification went up too");
-        assert!(seen.iter().all(|(path, _)| path == "/v1/sandbox/upward"));
+        assert!(seen.iter().all(|(path, _)| path == "/v1/upward"));
         assert_eq!(
             seen[2].1,
             json!({"route":"/mcp","body":call,"timeoutSec":2})
@@ -570,7 +591,7 @@ mod tests {
         })
         .await;
         let call =
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox-edit"}});
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"files-edit"}});
         let out = run(&socket.to_string_lossy(), &[call]).await;
         assert_eq!(
             out,

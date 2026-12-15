@@ -522,6 +522,8 @@ fn bundler_outdir(
     config_output_dir(content.as_deref(), key, default)
 }
 
+// The loop returns from its first project by design (the first project is the default one).
+#[allow(clippy::never_loop)]
 fn angular_output_dir(config: &Option<Value>) -> Option<String> {
     let projects = config.as_ref()?.get("projects")?.as_object()?;
     for project in projects.values() {

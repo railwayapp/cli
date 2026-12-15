@@ -28,7 +28,7 @@ pub use engine::{NativeRun, enforce_project_pin, run as run_native};
 #[allow(dead_code)]
 pub use eval::{
     EvalContext, EvaluatedFile, NodeRun, evaluate_file, evaluate_file_with_context,
-    evaluate_file_with_run,
+    evaluate_file_with_node,
 };
 #[allow(dead_code)]
 pub use graph::{

@@ -1,9 +1,8 @@
 //! Railpack default tool versions and version-request normalization.
 //!
-//! Mirrors railpack at the tag pinned in `tests/railpack_parity/RAILPACK_VERSION`.
-//! Every constant here is parity-load-bearing: the harness compares the
-//! requested versions magicpack emits against `railpack prepare`'s
-//! `resolvedPackages[*].requestedVersion` per fixture.
+//! Mirrors railpack's defaults at the release magicpack follows: the versions
+//! magicpack requests are the ones `railpack prepare` would request
+//! (`resolvedPackages[*].requestedVersion`).
 
 pub const NODE: &str = "22";
 pub const BUN: &str = "latest";

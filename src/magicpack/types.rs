@@ -189,9 +189,8 @@ impl Service {
 /// Computed at detection time by the `deploy` module; never merged
 /// field-by-field with the dev commands — a runtime either carries a deploy
 /// profile (authoritative, empty vec = "no commands for this phase") or falls
-/// back to its dev fields wholesale. The parity harness
-/// (tests/railpack_parity) asserts these match `railpack prepare` output
-/// exactly per fixture.
+/// back to its dev fields wholesale. They are meant to match what
+/// `railpack prepare` plans for the same project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployProfile {
     /// Ordered install-phase commands, one shell command per entry.

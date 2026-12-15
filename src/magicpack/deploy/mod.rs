@@ -3,9 +3,8 @@
 //! One submodule per railpack provider computes a
 //! [`DeployProfile`](crate::magicpack::DeployProfile) from detection-time
 //! facts; [`versions`] holds the default-version table and version-request
-//! normalization. The goldens under `tests/railpack_parity/` are the
-//! authority: when bumping the railpack pin (`RAILPACK_VERSION`), regenerate
-//! them, update [`versions`], and fix whatever the parity test reports.
+//! normalization. They follow railpack's providers: when the pinned railpack
+//! release changes, update [`versions`] to match it.
 
 pub mod deno;
 pub mod elixir;

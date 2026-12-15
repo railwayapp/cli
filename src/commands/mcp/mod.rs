@@ -9,7 +9,6 @@ pub(crate) mod install;
 mod lifecycle;
 pub(crate) mod params;
 mod proxy;
-// Through the local engine, which is not built on Windows (commands/stack.rs).
 #[cfg(not(windows))]
 pub(crate) mod through_dev;
 mod tools;
@@ -20,6 +19,13 @@ use handler::RailwayMcp;
 pub struct Args {
     #[clap(subcommand)]
     command: Option<Commands>,
+
+    /// Carry every message through the local engine of this project directory (`railway stack serve`) instead of
+    /// Railway's MCP server; reads no login. Read from the parsed command by main.rs, before anything else runs
+    #[cfg(not(windows))]
+    #[clap(long, value_name = "DIR", hide = true)]
+    #[allow(dead_code)]
+    engine_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Parser)]
@@ -43,26 +49,10 @@ pub async fn command(args: Args) -> Result<()> {
         // `mcp local` keeps the in-process server for anything that cannot
         // reach mcp.railway.com, and `mcp proxy` still resolves here so
         // configs written before the cutover keep working.
-        // With RAILWAY_MCP_THROUGH_DEV set, the upstream is that project's
-        // dev engine instead: no login, no token, no mcp.railway.com.
-        None | Some(Commands::Proxy) => {
-            #[cfg(not(windows))]
-            if let Some(dir) = through_dev::project_dir() {
-                return through_dev::serve(dir).await;
-            }
-            proxy::serve_proxy().await
-        }
+        None | Some(Commands::Proxy) => proxy::serve_proxy().await,
         Some(Commands::Local) => serve_stdio().await,
         Some(Commands::Install(install_args)) => install::command(install_args).await,
     }
-}
-
-/// `railway mcp` (or `railway mcp proxy`) with RAILWAY_MCP_THROUGH_DEV set: the
-/// project directory whose dev engine carries every call. main.rs runs it before
-/// any update check, token refresh or telemetry, so nothing calls Railway's API.
-#[cfg(not(windows))]
-pub fn through_dev_invocation(cli: &clap::ArgMatches) -> Option<std::path::PathBuf> {
-    through_dev::invocation(cli, std::env::var_os(through_dev::ENV))
 }
 
 async fn serve_stdio() -> Result<()> {

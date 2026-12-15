@@ -20,6 +20,8 @@ pub struct Facts {
     pub has_pom: bool,
 }
 
+// Kept as ported (see PORT.md).
+#[allow(clippy::needless_late_init)]
 pub fn profile(facts: &Facts) -> DeployProfile {
     let mut tools = BTreeMap::new();
     let mut build = Vec::new();

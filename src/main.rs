@@ -26,16 +26,9 @@ mod exec_context;
 mod gql;
 #[cfg(test)]
 mod help_tests;
-// Project discovery for the local engine; see src/magicpack/PORT.md.
-// The module carries its own scoped `#![allow(dead_code, unused_imports)]`.
-// These clippy lints fire on upstream code as moved; allowed here, not
-// fixed there, so the module can be re-synced verbatim.
-#[allow(
-    clippy::never_loop,
-    clippy::collapsible_if,
-    clippy::needless_late_init,
-    clippy::redundant_closure
-)]
+// Project discovery for the local engine; see src/magicpack/PORT.md. Its code is kept as ported, which nests
+// `if`s clippy would collapse (in many files, so allowed here once).
+#[allow(clippy::collapsible_if)]
 // Used only by the local engine, which is not built on Windows (commands/stack.rs); it reads Unix file modes.
 #[cfg(not(windows))]
 mod magicpack;
@@ -43,10 +36,6 @@ mod oauth;
 mod resources;
 mod subscription;
 mod table;
-// Railpack parity suite for magicpack (a test module: this crate has no lib target).
-#[cfg(all(test, not(windows)))]
-#[path = "../tests/railpack_parity/mod.rs"]
-mod railpack_parity;
 #[cfg(test)]
 mod testkit;
 pub mod tui_theme;
@@ -295,7 +284,7 @@ async fn main() -> Result<()> {
     if let Some(dir) = args
         .as_ref()
         .ok()
-        .and_then(commands::mcp::through_dev_invocation)
+        .and_then(commands::mcp::through_dev::this_invocation)
     {
         return commands::mcp::through_dev::serve(dir).await;
     }

@@ -223,7 +223,7 @@ pub fn profile(facts: &Facts) -> DeployProfile {
     let spa = facts.spa && facts.spa_output_dir.is_some();
     let start = if spa {
         // Railpack serves SPAs with caddy; magicpack serves them with SWS
-        // (never caddy) — the parity harness masks start for SPA fixtures.
+        // (never caddy), so the start command differs from railpack's here.
         facts.spa_output_dir.as_ref().map(|dir| {
             let dir = dir.trim_end_matches('/');
             // `--page-fallback` is resolved relative to the process CWD (the

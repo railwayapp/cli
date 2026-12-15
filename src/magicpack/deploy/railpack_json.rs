@@ -88,7 +88,6 @@ fn exec_commands(cmds: &[serde_json::Value]) -> Vec<String> {
 
 /// Strip // line comments and trailing commas outside of strings (the JSONC
 /// subset railpack's config and test files use).
-/// Public for the execution-parity renderer, which parses the same JSONC.
 pub fn strip_jsonc_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
