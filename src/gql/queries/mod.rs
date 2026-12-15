@@ -567,6 +567,16 @@ impl From<environment_instances::DeploymentStatus> for SubscriptionDeploymentSta
     }
 }
 
+/// Follows what `databasePasswordReset` started on a high-availability
+/// cluster, member by member.
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "src/gql/schema.json",
+    query_path = "src/gql/queries/strings/DatabasePasswordRotationProgress.graphql",
+    response_derives = "Debug, Serialize, Clone"
+)]
+pub struct DatabasePasswordRotationProgress;
+
 /// Used by `railway postgres pitr progress`.
 #[derive(GraphQLQuery)]
 #[graphql(
