@@ -213,6 +213,11 @@ pub struct CaptureOptions {
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long a held wait waits for the server to confirm a durable session.
 const START_WAIT: Duration = Duration::from_secs(15);
+/// When the wait ends, output already on its way is still taken (the
+/// session counts what it sent as read): until it is quiet this long...
+const DRAIN_QUIET: Duration = Duration::from_millis(250);
+/// ...and at most this long.
+const DRAIN_MAX: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureEnd {
@@ -272,11 +277,16 @@ pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
     let mut deadline = wait_ends;
     // Set once the KILL at the wait's end went out.
     let mut killed = false;
+    // Set once the wait ended: the last output is being taken, until then.
+    let mut draining: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
             message = rx.next() => match message {
                 Some(Ok(Message::Binary(data))) => {
+                    if let Some(cap) = draining {
+                        deadline = (tokio::time::Instant::now() + DRAIN_QUIET).min(cap);
+                    }
                     if let Some((tag, payload)) = decode_binary_frame(&data) {
                         match tag {
                             STREAM_STDOUT => {
@@ -302,10 +312,12 @@ pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
                                 captured.durable = true;
                                 // A held wait that already ran out ends now.
                                 if opts.hold_until_durable
+                                    && draining.is_none()
                                     && tokio::time::Instant::now() >= wait_ends
                                 {
-                                    captured.end = CaptureEnd::Running;
-                                    return Ok(captured);
+                                    let now = tokio::time::Instant::now();
+                                    draining = Some(now + DRAIN_MAX);
+                                    deadline = now + DRAIN_QUIET;
                                 }
                             }
                         }
@@ -352,6 +364,12 @@ pub async fn capture(ws: WebSocket, opts: CaptureOptions) -> Result<Captured> {
                     killed = true;
                     let _ = tx.send(Message::Text(signal_payload("KILL"))).await;
                     deadline = tokio::time::Instant::now() + KILL_WAIT;
+                    continue;
+                }
+                if draining.is_none() && !killed {
+                    let now = tokio::time::Instant::now();
+                    draining = Some(now + DRAIN_MAX);
+                    deadline = now + DRAIN_QUIET;
                     continue;
                 }
                 // Dropping the socket releases the stream; a durable
