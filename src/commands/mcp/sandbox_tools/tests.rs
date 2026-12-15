@@ -138,6 +138,10 @@ fn no_description_names_a_gated_tool() {
             }
             // No listed input says it is not used.
             assert!(!text.contains("Not used"), "{text:?}");
+            // Nothing asks for a hash or a key.
+            for word in ["hash", "key"] {
+                assert!(!text.to_lowercase().contains(word), "{word:?} in {text:?}");
+            }
         }
     }
 }
@@ -156,9 +160,8 @@ fn the_local_tools_read_the_same_with_or_without_the_gated_tools() {
     assert_eq!(
         edit["description"],
         "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
-Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
-Every edit is checked before any is written, then the edits are written straight to the files. Relative paths are \
-under the sandbox's working directory. To run commands use exec-in-sandbox."
+Every edit is checked before any is written. Relative paths are under the sandbox's working directory. To run \
+commands use exec-in-sandbox."
     );
     let mut inputs: Vec<&String> = edit["inputSchema"]["properties"]
         .as_object()
@@ -230,7 +233,7 @@ fn only_a_call_of_a_local_tool_is_recognised() {
 
 #[test]
 fn errors_carry_a_code_a_message_and_a_next_step() {
-    let result = ToolError::arg("hash_required", "Deleting a.ts needs its hash.")
+    let result = ToolError::arg("no_match", "oldString was not found in a.ts.")
         .detail(json!({ "path": "a.ts" }))
         .next(next_call(
             READ_TOOL,
@@ -238,7 +241,7 @@ fn errors_carry_a_code_a_message_and_a_next_step() {
             "read_file",
         ))
         .into_result();
-    assert_eq!(code_of(&result), "hash_required");
+    assert_eq!(code_of(&result), "no_match");
     let error = &result["structuredContent"]["error"];
     assert_eq!(error["source"], "local");
     assert_eq!(error["retryable"], false);
@@ -246,7 +249,7 @@ fn errors_carry_a_code_a_message_and_a_next_step() {
     assert_eq!(error["next"][0]["tool"], READ_TOOL);
     assert_eq!(
         result["content"][0]["text"],
-        "Deleting a.ts needs its hash."
+        "oldString was not found in a.ts."
     );
 }
 
@@ -291,13 +294,6 @@ fn the_target_comes_from_the_call_then_this_machine() {
             .code,
         "environment_required"
     );
-}
-
-#[test]
-fn content_hash_is_the_first_16_hex_digits_of_sha256() {
-    // The first 16 hex digits of SHA-256.
-    assert_eq!(content_hash(b""), "e3b0c44298fc1c14");
-    assert_eq!(content_hash(b"abc"), "ba7816bf8f01cfea");
 }
 
 #[test]
@@ -370,25 +366,10 @@ fn exec_arguments_are_checked() {
         "invalid_arguments"
     );
     assert_eq!(code(json!("ls")), "invalid_arguments");
-    // `key`: up to 128 letters, digits, `_` or `-`, with a command only.
-    let keyed = parse(json!({ "command": "ls", "key": "build_1-A" })).unwrap();
-    assert!(matches!(keyed.mode, exec::Mode::Run { key: Some(ref k), .. } if k == "build_1-A"));
-    assert!(parse(json!({ "command": "ls", "key": "k".repeat(128) })).is_ok());
-    for bad in [
-        json!("k".repeat(129)),
-        json!("a.b"),
-        json!("a b"),
-        json!(""),
-        json!(7),
-    ] {
-        assert_eq!(
-            code(json!({ "command": "ls", "key": bad })),
-            "invalid_arguments"
-        );
-    }
+    // `key` is not an input.
     assert_eq!(
-        code(json!({ "handle": "run:s:agent-0123456789abcdef", "key": "k" })),
-        "exclusive_arguments"
+        code(json!({ "command": "ls", "key": "k" })),
+        "invalid_arguments"
     );
 }
 
@@ -770,21 +751,19 @@ fn lines_are_cut_as_asked() {
 #[test]
 fn a_large_file_read_by_range_counts_lines_as_a_whole_read_does() {
     // The sandbox's answer for lines 2-3 of "l1\nl2\nl3\nl4" (no last newline).
-    let got = read::parse_range_output("#a7bcc066fe4c9a49 3 0 text\nl2\nl3\n", 11, Some(2));
+    let got = read::parse_range_output("#3 0 text\nl2\nl3\n", 11, Some(2));
     let whole = read::cut_lines("l1\nl2\nl3\nl4", Some(2), Some(3));
-    assert_eq!(
-        got,
-        Some(read::Ranged::Text {
-            hash: "a7bcc066fe4c9a49".into(),
-            cut: whole
-        })
-    );
-    let past = read::parse_range_output("#a7bcc066fe4c9a49 3 0 text\n", 11, Some(9));
-    let Some(read::Ranged::Text { cut, .. }) = past else {
+    assert_eq!(got, Some(read::Ranged::Text(whole)));
+    let past = read::parse_range_output("#3 0 text\n", 11, Some(9));
+    let Some(read::Ranged::Text(cut)) = past else {
         panic!("{past:?}")
     };
     assert_eq!((cut.from, cut.to, cut.total), (9, 8, 4));
     assert_eq!(read::parse_range_output("#unreadable\n", 11, Some(2)), None);
+    assert_eq!(
+        read::parse_range_output("#1 1 binary\n", 11, None),
+        Some(read::Ranged::Binary)
+    );
 }
 
 #[test]
@@ -930,8 +909,8 @@ fn edit_arguments_are_checked() {
     let parsed = parse(json!({ "edits": [
         { "path": "a.ts", "oldString": "x", "newString": "y", "replaceAll": true },
         { "path": "b.ts", "content": "" },
-        { "path": "c.ts", "delete": true, "hash": "0123456789abcdef" },
-        { "path": "d.ts", "renameTo": "e.ts", "hash": "0123456789abcdef" }
+        { "path": "c.ts", "delete": true },
+        { "path": "d.ts", "renameTo": "e.ts" }
     ] }))
     .unwrap();
     assert_eq!(parsed.edits.len(), 4);
@@ -939,14 +918,12 @@ fn edit_arguments_are_checked() {
     let code = |v: Value| parse(v).unwrap_err().code;
     assert_eq!(code(json!({ "edits": [] })), "invalid_arguments");
     assert_eq!(code(json!({})), "invalid_arguments");
-    assert_eq!(
-        code(json!({ "edits": [{ "path": "a", "delete": true }] })),
-        "hash_required"
-    );
-    // A rename has no old text to guard it, so it needs the hash.
-    let rename = parse(json!({ "edits": [{ "path": "a", "renameTo": "b" }] })).unwrap_err();
-    assert_eq!(rename.code, "hash_required");
-    assert_eq!(rename.next[0]["tool"], READ_TOOL);
+    // `hash` is not an input.
+    let hashed =
+        parse(json!({ "edits": [{ "path": "a", "delete": true, "hash": "0123456789abcdef" }] }))
+            .unwrap_err();
+    assert_eq!(hashed.code, "invalid_arguments");
+    assert_eq!(hashed.detail["field"], "hash");
     // One call carries at most 16 MiB of text.
     let big = "x".repeat(9 * 1024 * 1024);
     let too_large = parse(
@@ -969,10 +946,6 @@ fn edit_arguments_are_checked() {
         "invalid_arguments"
     );
     assert_eq!(
-        code(json!({ "edits": [{ "path": "a", "content": "x", "hash": "a b" }] })),
-        "invalid_arguments"
-    );
-    assert_eq!(
         code(json!({ "edits": [{ "path": "a", "content": "x" }], "as": "two words" })),
         "invalid_arguments"
     );
@@ -981,7 +954,7 @@ fn edit_arguments_are_checked() {
         "invalid_arguments"
     );
     let indexed = parse(
-        json!({ "edits": [{ "path": "a", "content": "x" }, { "path": "b", "delete": true }] }),
+        json!({ "edits": [{ "path": "a", "content": "x" }, { "path": "b", "delete": false }] }),
     )
     .unwrap_err();
     assert_eq!(indexed.detail["index"], 1);
@@ -996,19 +969,19 @@ fn direct_edits_are_all_checked_before_any_is_written() {
         ("/w/b".to_string(), Some(b"bee".to_vec())),
         ("/w/new".to_string(), None),
     ]);
-    let hash_b = content_hash(b"bee");
-    // A file made earlier in the call needs no hash after; the plan is in order.
+    // Writes over a file that exists, in order; the plan is in order.
     let steps = plan(
         &edits(json!([
             { "path": "/w/new", "content": "one" },
             { "path": "/w/new", "content": "two" },
             { "path": "/w/a", "oldString": "x = 1", "newString": "x = 2", "replaceAll": true },
-            { "path": "/w/b", "renameTo": "/w/new2", "hash": hash_b }
+            { "path": "/w/b", "renameTo": "/w/new2" },
+            { "path": "/w/new2", "oldString": "bee", "newString": "b" }
         ])),
         &original,
     )
     .unwrap();
-    assert_eq!(steps.len(), 4);
+    assert_eq!(steps.len(), 5);
     assert_eq!(
         steps[2],
         Step::Write {
@@ -1016,8 +989,14 @@ fn direct_edits_are_all_checked_before_any_is_written() {
             bytes: b"x = 2\nx = 2\n".to_vec()
         }
     );
-    assert!(
-        matches!(&steps[3], Step::Rename { to, hash, .. } if to == "/w/new2" && *hash == hash_b)
+    assert!(matches!(&steps[3], Step::Rename { to, .. } if to == "/w/new2"));
+    // A replace sees what an earlier edit of the call left.
+    assert_eq!(
+        steps[4],
+        Step::Write {
+            path: "/w/new2".into(),
+            bytes: b"b".to_vec()
+        }
     );
 
     let refused = |v: Value| plan(&edits(v), &original).unwrap_err();
@@ -1030,18 +1009,19 @@ fn direct_edits_are_all_checked_before_any_is_written() {
         "no_match"
     );
     assert_eq!(
-        refused(json!([{ "path": "/w/b", "content": "c" }])).code,
-        "hash_required"
-    );
-    assert_eq!(
-        refused(json!([{ "path": "/w/b", "content": "c", "hash": "0000000000000000" }])).code,
-        "hash_mismatch"
-    );
-    assert_eq!(
-        refused(json!([{ "path": "/w/new", "delete": true, "hash": "h" }])).code,
+        refused(json!([{ "path": "/w/new", "oldString": "x", "newString": "y" }])).code,
         "file_not_found"
     );
-    let taken = refused(json!([{ "path": "/w/b", "renameTo": "/w/a", "hash": hash_b }]));
+    assert_eq!(
+        refused(json!([{ "path": "/w/new", "delete": true }])).code,
+        "file_not_found"
+    );
+    assert_eq!(
+        refused(json!([{ "path": "/w/new", "renameTo": "/w/x" }])).code,
+        "file_not_found"
+    );
+    // A rename never overwrites a file.
+    let taken = refused(json!([{ "path": "/w/b", "renameTo": "/w/a" }]));
     assert_eq!(
         (taken.code, taken.detail["path"].as_str()),
         ("path_exists", Some("/w/a"))
@@ -1049,7 +1029,7 @@ fn direct_edits_are_all_checked_before_any_is_written() {
     // The second edit fails, so there is no plan at all: nothing is written.
     let second = refused(json!([
         { "path": "/w/new", "content": "fine" },
-        { "path": "/w/b", "content": "c", "hash": "0000000000000000" }
+        { "path": "/w/a", "oldString": "zzz", "newString": "y" }
     ]));
     assert_eq!(second.detail["index"], 1);
 }
@@ -1396,7 +1376,6 @@ mod protocol {
         exec_endpoint: String,
         defaults: TargetDefaults,
         heartbeats: Heartbeats,
-        run_keys: RunKeys,
     }
 
     impl Harness {
@@ -1417,7 +1396,6 @@ mod protocol {
                     ..TargetDefaults::default()
                 },
                 heartbeats: Heartbeats::default(),
-                run_keys: RunKeys::default(),
             }
         }
 
@@ -1440,7 +1418,6 @@ mod protocol {
                 exec_endpoint: self.exec_endpoint.clone(),
                 roots: &self.roots,
                 heartbeats: &self.heartbeats,
-                run_keys: &self.run_keys,
             };
             tokio::time::timeout(
                 Duration::from_secs(30),
@@ -1492,7 +1469,7 @@ mod protocol {
             .await;
         let out = &result["structuredContent"];
         assert_eq!(out["files"][0]["content"], "one\ntwo\nthree\n");
-        assert_eq!(out["files"][0]["hash"], content_hash(b"one\ntwo\nthree\n"));
+        assert!(out["files"][0].get("hash").is_none());
         assert_eq!(out["files"][1]["content"], "two\n");
         assert_eq!(
             out["files"][1]["lines"],
@@ -1582,37 +1559,28 @@ mod protocol {
     async fn edits_go_to_the_files_checked_first() {
         let h = Harness::new().await;
         let before = h.seen.files.lock().unwrap().clone();
-        let a_hash = content_hash(b"one\ntwo\nthree\n");
 
-        // All or none: the second edit's stale hash refuses the call, and the
-        // first edit is not applied either.
-        let stale = h
+        // All or none: the second edit's old string is not there, so the call
+        // is refused and the first edit is not applied either.
+        let unmatched = h
             .call(
                 EDIT_TOOL,
                 json!({ "edits": [
                 { "path": "new.txt", "content": "made\n" },
-                { "path": "src/a.ts", "content": "x", "hash": "0000000000000000" }
+                { "path": "src/a.ts", "oldString": "zzz", "newString": "y" }
             ] }),
             )
             .await;
-        assert_eq!(code_of(&stale), "hash_mismatch");
+        assert_eq!(code_of(&unmatched), "no_match");
         assert_eq!(
-            stale["structuredContent"]["error"]["detail"]["path"],
+            unmatched["structuredContent"]["error"]["detail"]["path"],
             "src/a.ts"
         );
         assert_eq!(
-            stale["structuredContent"]["error"]["next"][0]["args"]["paths"],
+            unmatched["structuredContent"]["error"]["next"][0]["args"]["paths"],
             json!(["src/a.ts"])
         );
         assert_eq!(*h.seen.files.lock().unwrap(), before);
-        // Overwriting a file that exists needs its hash.
-        let unhashed = h
-            .call(
-                EDIT_TOOL,
-                json!({ "edits": [{ "path": "src/a.ts", "content": "x" }] }),
-            )
-            .await;
-        assert_eq!(code_of(&unhashed), "hash_required");
 
         let result = h
             .call(
@@ -1620,8 +1588,7 @@ mod protocol {
                 json!({ "edits": [
                 { "path": "src/a.ts", "oldString": "two", "newString": "2" },
                 { "path": "docs/new.md", "content": "hello\n" },
-                { "path": "/work/app/logo.png", "renameTo": "assets/logo.png",
-                  "hash": content_hash(&[0x89, b'P', b'N', b'G', 0, 1, 2]) }
+                { "path": "/work/app/logo.png", "renameTo": "assets/logo.png" }
             ] }),
             )
             .await;
@@ -1635,9 +1602,9 @@ mod protocol {
         assert_eq!(
             out["applied"],
             json!([
-                { "path": "src/a.ts", "op": "replace", "hash": content_hash(b"one\n2\nthree\n") },
-                { "path": "docs/new.md", "op": "write", "hash": content_hash(b"hello\n") },
-                { "path": "assets/logo.png", "op": "rename", "hash": content_hash(&[0x89, b'P', b'N', b'G', 0, 1, 2]) }
+                { "path": "src/a.ts", "op": "replace" },
+                { "path": "docs/new.md", "op": "write" },
+                { "path": "assets/logo.png", "op": "rename" }
             ])
         );
         let files = h.seen.files.lock().unwrap().clone();
@@ -1645,15 +1612,25 @@ mod protocol {
         assert_eq!(files["/work/app/docs/new.md"], b"hello\n");
         assert!(files.contains_key("/work/app/assets/logo.png"));
         assert!(!files.contains_key("/work/app/logo.png"));
-        assert_ne!(a_hash, content_hash(&files["/work/app/src/a.ts"]));
 
-        // Deleting needs the hash too.
+        // A write over a file that exists, and a delete, just happen.
+        let overwritten = h
+            .call(
+                EDIT_TOOL,
+                json!({ "edits": [{ "path": "src/a.ts", "content": "x" }] }),
+            )
+            .await;
+        assert_eq!(overwritten.get("isError"), None, "{overwritten}");
+        assert_eq!(h.seen.files.lock().unwrap()["/work/app/src/a.ts"], b"x");
         let deleted = h
-            .call(EDIT_TOOL, json!({ "edits": [{ "path": "docs/new.md", "delete": true, "hash": content_hash(b"hello\n") }] }))
+            .call(
+                EDIT_TOOL,
+                json!({ "edits": [{ "path": "docs/new.md", "delete": true }] }),
+            )
             .await;
         assert_eq!(
-            deleted["structuredContent"]["applied"][0]["hash"],
-            Value::Null
+            deleted["structuredContent"]["applied"],
+            json!([{ "path": "docs/new.md", "op": "delete" }])
         );
         assert!(
             !h.seen
@@ -1704,89 +1681,7 @@ mod protocol {
     }
 
     #[tokio::test]
-    async fn the_same_key_runs_once() {
-        let h = Harness::new().await;
-        for _ in 0..3 {
-            let result = h
-                .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-1" }))
-                .await;
-            assert_eq!(result.get("isError"), None, "{result}");
-        }
-        assert_eq!(starts(&h, "make test"), 1);
-        // A key is per sandbox: the same key elsewhere is a run of its own.
-        let elsewhere = h
-            .call(
-                EXEC_TOOL,
-                json!({ "command": "make test", "key": "k-1", "sandbox": "sbx-2", "environmentId": "env-1" }),
-            )
-            .await;
-        assert_eq!(elsewhere["structuredContent"]["sandbox"]["id"], "sbx-2");
-        assert_eq!(starts(&h, "make test"), 2);
-    }
-
-    #[tokio::test]
-    async fn a_resent_running_command_returns_its_handle() {
-        let h = Harness::new().await;
-        let first = h
-            .call(
-                EXEC_TOOL,
-                json!({ "command": "sleep 100", "waitSec": 0, "key": "long" }),
-            )
-            .await;
-        assert_eq!(first["structuredContent"]["state"], "running", "{first}");
-        let again = h
-            .call(
-                EXEC_TOOL,
-                json!({ "command": "sleep 100", "waitSec": 0, "key": "long" }),
-            )
-            .await;
-        assert_eq!(again["structuredContent"]["state"], "running", "{again}");
-        assert_eq!(
-            again["structuredContent"]["handle"],
-            first["structuredContent"]["handle"]
-        );
-        assert_eq!(starts(&h, "sleep 100"), 1);
-    }
-
-    #[tokio::test]
-    async fn a_resent_finished_command_returns_the_same_result() {
-        let h = Harness::new().await;
-        let first = h
-            .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-2" }))
-            .await;
-        assert_eq!(first["structuredContent"]["exitCode"], 3, "{first}");
-        let again = h
-            .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-2" }))
-            .await;
-        assert_eq!(again, first);
-        assert_eq!(again["structuredContent"]["output"], "hi\nwarn\n");
-        assert_eq!(starts(&h, "make test"), 1);
-    }
-
-    #[tokio::test]
-    async fn the_same_key_with_another_command_is_an_error() {
-        let h = Harness::new().await;
-        let first = h
-            .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-3" }))
-            .await;
-        let other = h
-            .call(EXEC_TOOL, json!({ "command": "make lint", "key": "k-3" }))
-            .await;
-        assert_eq!(code_of(&other), "key_conflict");
-        let error = &other["structuredContent"]["error"];
-        assert!(
-            error["message"].as_str().unwrap().contains("`k-3`"),
-            "{error}"
-        );
-        assert_eq!(
-            error["detail"]["handle"],
-            first["structuredContent"]["handle"]
-        );
-        assert_eq!(starts(&h, "make lint"), 0);
-    }
-
-    #[tokio::test]
-    async fn without_a_key_every_call_runs() {
+    async fn a_resent_command_runs_again() {
         let h = Harness::new().await;
         let first = h.call(EXEC_TOOL, json!({ "command": "make test" })).await;
         let second = h.call(EXEC_TOOL, json!({ "command": "make test" })).await;

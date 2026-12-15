@@ -1,15 +1,15 @@
 //! `edit-in-sandbox`: change files in a sandbox.
 //!
 //! The edit goes straight to the files over `/ws/files`, as the SDK writes
-//! them: every file is read and every check made first (hashes, old strings),
-//! then the changes are applied in order (see [`super::direct`]). Whatever
+//! them: every file is read and every check made first (old strings, files
+//! that must or must not exist), then the changes are applied in order (see [`super::direct`]). Whatever
 //! watches the files in the sandbox picks the change up from there.
 
 use serde_json::{Value, json};
 
 use super::{
-    Args, Ctx, EDIT_TOOL, READ_TOOL, TargetDefaults, Tokens, ToolError, check_path, invalid,
-    next_call, resolve_target, target_args,
+    Args, Ctx, EDIT_TOOL, TargetDefaults, Tokens, ToolError, check_path, invalid, resolve_target,
+    target_args,
 };
 
 /// The most text (old and new strings, whole contents) one call carries:
@@ -17,9 +17,8 @@ use super::{
 pub(super) const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
 
 const DESCRIPTION: &str = "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
-    Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
-    Every edit is checked before any is written, then the edits are written straight to the files. Relative paths are \
-    under the sandbox's working directory. To run commands use exec-in-sandbox.";
+    Every edit is checked before any is written. Relative paths are under the sandbox's working directory. To run \
+    commands use exec-in-sandbox.";
 
 pub(super) fn definition() -> Value {
     let edit = json!({
@@ -30,8 +29,7 @@ pub(super) fn definition() -> Value {
             "newString": { "type": "string", "description": "Replace: the text to put in its place." },
             "replaceAll": { "type": "boolean", "description": "Replace: every occurrence (else it must occur once)." },
             "content": { "type": "string", "description": "Write: the whole file." },
-            "hash": { "type": "string", "description": "The file's hash from read-in-sandbox: needed to overwrite or delete a file that exists." },
-            "delete": { "type": "boolean", "const": true, "description": "Delete the file (needs hash)." },
+            "delete": { "type": "boolean", "const": true, "description": "Delete the file." },
             "renameTo": { "type": "string", "description": "Rename (move) the file to this path." }
         },
         "required": ["path"],
@@ -61,10 +59,9 @@ pub(super) fn definition() -> Value {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
-                            "op": { "enum": ["replace", "write", "delete", "rename"] },
-                            "hash": { "type": ["string", "null"] }
+                            "op": { "enum": ["replace", "write", "delete", "rename"] }
                         },
-                        "required": ["path", "op", "hash"]
+                        "required": ["path", "op"]
                     }
                 }
             },
@@ -87,21 +84,17 @@ pub(super) enum Edit {
         old: String,
         new: String,
         all: bool,
-        hash: Option<String>,
     },
     Write {
         path: String,
         content: String,
-        hash: Option<String>,
     },
     Delete {
         path: String,
-        hash: String,
     },
     Rename {
         path: String,
         to: String,
-        hash: String,
     },
 }
 
@@ -141,19 +134,6 @@ pub(super) struct Parsed {
     pub edits: Vec<Edit>,
 }
 
-fn hash_arg(args: &mut Args) -> Result<Option<String>, ToolError> {
-    let hash = args.string("hash", 128)?;
-    if let Some(h) = &hash
-        && !h.chars().all(|c| c.is_ascii_alphanumeric() || c == ':')
-    {
-        return Err(invalid(
-            "edits[].hash",
-            "is not a hash read-in-sandbox gave",
-        ));
-    }
-    Ok(hash)
-}
-
 fn parse_edit(index: usize, value: &Value) -> Result<Edit, ToolError> {
     let at = |e: ToolError| {
         let mut e = e;
@@ -187,13 +167,11 @@ fn parse_edit(index: usize, value: &Value) -> Result<Edit, ToolError> {
                 .map_err(at)?
                 .ok_or_else(|| at(invalid("edits[].newString", "is required with oldString")))?;
             let all = args.flag("replaceAll").map_err(at)?.unwrap_or(false);
-            let hash = hash_arg(&mut args).map_err(at)?;
             Edit::Replace {
                 path,
                 old,
                 new,
                 all,
-                hash,
             }
         }
         ["content"] => {
@@ -201,31 +179,13 @@ fn parse_edit(index: usize, value: &Value) -> Result<Edit, ToolError> {
                 .text("content", 16_000_000)
                 .map_err(at)?
                 .unwrap_or_default();
-            let hash = hash_arg(&mut args).map_err(at)?;
-            Edit::Write {
-                path,
-                content,
-                hash,
-            }
+            Edit::Write { path, content }
         }
         ["delete"] => {
             if args.flag("delete").map_err(at)? != Some(true) {
                 return Err(at(invalid("edits[].delete", "must be true")));
             }
-            let hash = hash_arg(&mut args).map_err(at)?.ok_or_else(|| {
-                at(ToolError::new(
-                    "hash_required",
-                    "local",
-                    format!("Deleting {path} needs its hash from read-in-sandbox."),
-                )
-                .detail(json!({ "path": path }))
-                .next(next_call(
-                    READ_TOOL,
-                    json!({ "paths": [path] }),
-                    "read_file",
-                )))
-            })?;
-            Edit::Delete { path, hash }
+            Edit::Delete { path }
         }
         ["renameTo"] => {
             let to = args
@@ -233,27 +193,12 @@ fn parse_edit(index: usize, value: &Value) -> Result<Edit, ToolError> {
                 .map_err(at)?
                 .unwrap_or_default();
             check_path("edits[].renameTo", &to).map_err(at)?;
-            // A rename has no old text to guard it: only the hash a read gave
-            // keeps it from moving a file changed since.
-            let hash = hash_arg(&mut args).map_err(at)?.ok_or_else(|| {
-                at(ToolError::new(
-                    "hash_required",
-                    "local",
-                    format!("Renaming {path} needs its hash from read-in-sandbox."),
-                )
-                .detail(json!({ "path": path }))
-                .next(next_call(
-                    READ_TOOL,
-                    json!({ "paths": [path] }),
-                    "read_file",
-                )))
-            })?;
-            Edit::Rename { path, to, hash }
+            Edit::Rename { path, to }
         }
         _ => {
             return Err(at(ToolError::arg(
                 "invalid_edit",
-                "Each edit is one of: { path, oldString, newString }, { path, content }, { path, delete: true, hash } or { path, renameTo }.",
+                "Each edit is one of: { path, oldString, newString }, { path, content }, { path, delete: true } or { path, renameTo }.",
             )
             .detail(json!({ "fields": ["oldString", "content", "delete", "renameTo"] }))));
         }
