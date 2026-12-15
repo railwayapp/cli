@@ -901,8 +901,13 @@ pub fn environment_config_to_graph(
                     },
                     "deploy": service.get("deploy").cloned().unwrap_or(Value::Null),
                     "volumeMounts": service.get("volumeMounts").cloned().unwrap_or(Value::Null),
-                    "volume": database_volume_config(service, config.get("volumes")),
                 }));
+                // Set after the prune: an alert threshold is an empty object
+                // (`"80": {}`), and pruning it would read every alert as absent.
+                let volume = database_volume_config(service, config.get("volumes"));
+                if !volume.is_null() {
+                    node["volume"] = volume;
+                }
                 if let Some(networking) =
                     networking_from_environment_config(service, service_id, options)
                 {
