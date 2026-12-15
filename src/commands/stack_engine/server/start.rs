@@ -101,6 +101,19 @@ pub async fn start(ctx: &Arc<Ctx>) -> Result<()> {
     Ok(())
 }
 
+/// The start was refused because another engine serves this workspace: the error a rebind hands its document over
+/// on (mod.rs `hand_rebind_over_or_fail`).
+#[derive(Debug)]
+pub struct WorkspaceTaken(pub String);
+
+impl std::fmt::Display for WorkspaceTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another daemon serves this workspace: {}", self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceTaken {}
+
 /// Takes the workspace for this daemon: a recorded daemon that should go is told to, then the daemon lock is taken.
 async fn take_workspace(ctx: &Arc<Ctx>, me: &identity::Identity) -> Result<()> {
     std::fs::create_dir_all(&ctx.paths.state)
@@ -124,11 +137,23 @@ async fn take_workspace(ctx: &Arc<Ctx>, me: &identity::Identity) -> Result<()> {
     )
     .await;
     if !decided.take {
-        anyhow::bail!("another daemon serves this workspace: {}", decided.why);
+        return Err(WorkspaceTaken(decided.why).into());
     }
     if let Some(pid) = decided.signal {
         identity::tell_to_go(pid, lifetime::pid_runs, identity::GO_MS).await;
     }
+    // The kernel's lock first: it holds against any live engine of this workspace, whatever its command line says. An
+    // engine told to go has its time to end ([`identity::GO_MS`]) and a little more.
+    let hold = identity::hold_workspace_within(
+        &ctx.paths.state,
+        Duration::from_millis(identity::GO_MS + 2_000),
+    )
+    .await
+    .context("could not take the workspace's lock")?;
+    let Some(hold) = hold else {
+        return Err(WorkspaceTaken("another engine holds this workspace's lock".into()).into());
+    };
+    *ctx.workspace_hold.lock_anyway() = Some(hold);
     let file = ctx.paths.state.join(identity::DAEMON_LOCK_FILE);
     let deps = identity::LockDeps::machine(me, is_daemon);
     match identity::take_daemon_lock(&file, me, &deps)
@@ -136,9 +161,7 @@ async fn take_workspace(ctx: &Arc<Ctx>, me: &identity::Identity) -> Result<()> {
         .context("could not take the workspace's daemon lock")?
     {
         identity::LockTaken::Held => {}
-        identity::LockTaken::Refused { why, .. } => {
-            anyhow::bail!("another daemon serves this workspace: {why}")
-        }
+        identity::LockTaken::Refused { why, .. } => return Err(WorkspaceTaken(why).into()),
     }
     Ok(())
 }
@@ -271,10 +294,6 @@ pub async fn durable(
     paths: &super::super::base::paths::Paths,
     durable: bool,
 ) -> Option<Result<String>> {
-    // The platform's pre-teardown file runs this binary as the prepare (teardown.rs): nothing of a daemon starts.
-    if teardown::is_prepare() {
-        return Some(teardown::run_as_prepare(&paths.project).await);
-    }
     let machine_id = identity::machine_id_for(&paths.project).unwrap_or_default();
     if !durable || machine_id.is_empty() || super::super::base::settings::get().detached {
         return None;
@@ -304,6 +323,8 @@ pub async fn stop(ctx: &Arc<Ctx>) {
         &ctx.paths.state.join(identity::DAEMON_LOCK_FILE),
         i64::from(ctx.pid),
     );
+    // Let go last: the next engine of this workspace may start now.
+    ctx.workspace_hold.lock_anyway().take();
 }
 
 /// A hold port moved at this start: the router's file asks the new one (rewritten in place, its id made again; the

@@ -4,10 +4,10 @@
 //! sh -c`) for a service. It is started detached under a `sh` wrapper that writes its output and, once it has
 //! ended, its exit status in one rename: `<stateDir>/runs/<name>/{out,pid,status,ranOn}`. It outlives the call.
 //!
-//! In a machine a run outlives the engine too, with the engine's whole environment, as the platform relies on. On a
-//! person's machine a run in the workspace starts from a cleared environment (`base/launch.rs`, with
-//! [`HOST_RUN_EXTRA`]: no token, key or agent socket of the engine's reaches it), and its process group is recorded
-//! (`group`) so that the engine's stop and `/down` end it ([`end_host_runs`]). Everything the daemon around `/run` owns (the build barrier, the check, the containers, the
+//! A run starts from a cleared environment (`base/launch.rs`, with [`HOST_RUN_EXTRA`]: no token, key or agent socket
+//! of the engine's reaches it) unless the engine was started with `--pass-environment` on a dedicated machine
+//! (`base/settings.rs`). Its process group is always recorded (`group`) so that the engine's stop and `/down` end it
+//! ([`end_host_runs`]). Everything the daemon around `/run` owns (the build barrier, the check, the containers, the
 //! cron jobs, the router's 5xx record) is reached through [`RunHost`].
 
 use super::base::js;
@@ -120,10 +120,6 @@ pub trait RunHost: FilesHost {
     fn state_dir(&self) -> &Path;
     /// The newest generation that is live (`applied`): a run's `ranOn`.
     fn applied(&self) -> u64;
-    /// Whether this engine serves a machine: there a run keeps the engine's environment and outlives it.
-    fn has_machine_id(&self) -> bool {
-        false
-    }
     /// Waits until a generation at least `needs` (and the current one) is applied.
     async fn barrier(&self, needs: u64, timeout_ms: u64) -> Barrier;
     /// `options.runner`: the argv a command line is appended to. The default runs `sh -c` in the workspace and
@@ -439,14 +435,10 @@ pub async fn start_run<H: RunHost + ?Sized>(
     }
     fs::write(dir.join("ranOn"), ran_on.to_string())?;
     super::base::file::write_private(&dir.join("out"), "")?;
-    // Off a machine, a run in the workspace is the person's machine running a command it was sent: none of the
-    // engine's credentials go with it, and the engine's stop ends it.
-    let on_host = at.service.is_none() && !host.has_machine_id();
-    let mut cmd = if on_host {
-        super::base::launch::tokio_command("sh", HOST_RUN_EXTRA, &[])
-    } else {
-        tokio::process::Command::new("sh")
-    };
+    // A run keeps the engine's whole environment only when the caller asked for it on a dedicated machine
+    // (`--pass-environment` with `--dedicated-machine`, base/settings.rs); otherwise none of the engine's credentials
+    // go with it. Either way its process group is recorded, so the engine's stop and `/down` end it.
+    let mut cmd = super::base::launch::tokio_command("sh", HOST_RUN_EXTRA, &[]);
     cmd.arg("-c")
         .arg(WRAPPER)
         .arg("railway-run")
@@ -486,7 +478,7 @@ pub async fn start_run<H: RunHost + ?Sized>(
     };
     fs::write(dir.join("pid"), pid.to_string())?;
     // The wrapper leads its own process group: its id is the group's, which the engine's stop ends.
-    if on_host && pid > 0 {
+    if pid > 0 {
         fs::write(dir.join("group"), pid.to_string())?;
     }
     Ok(None)
@@ -2014,6 +2006,63 @@ mod tests {
         end_host_runs(&state, HOST_RUN_GO_MS).await;
         assert!(!alive(), "the engine's stop ended the run's whole group");
         assert!(!run_dir(&state, "long").join("group").exists());
+    }
+
+    // No run gets the engine's whole environment unless the engine was started with `--pass-environment` on a
+    // dedicated machine (none is, here), whether in the workspace or in a service; and every run's process group is
+    // recorded, so the engine's stop ends it. `CARGO_MANIFEST_DIR` stands in for a credential: cargo sets it for the
+    // test process and the launch base does not keep it.
+    #[tokio::test]
+    async fn no_run_keeps_the_engines_environment_and_every_run_is_ended_with_it() {
+        let (_tmp, root, state) = scratch();
+        let host = Host::new(&root, &state);
+        for (name, at) in [
+            (
+                "here",
+                RunWhere {
+                    workspace: true,
+                    ..RunWhere::default()
+                },
+            ),
+            (
+                "there",
+                RunWhere {
+                    service: Some("web".into()),
+                    container: Some("web-1".into()),
+                    ..RunWhere::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                start_run(
+                    &host,
+                    name,
+                    "echo \"[$CARGO_MANIFEST_DIR]\"; sleep 30",
+                    &at,
+                    1
+                )
+                .await
+                .unwrap(),
+                None
+            );
+            assert!(
+                run_dir(&state, name).join("group").exists(),
+                "{name}: the run's group is recorded"
+            );
+            let out = run_dir(&state, name).join("out");
+            let began = Instant::now();
+            while !fs::read_to_string(&out).unwrap_or_default().contains(']')
+                && began.elapsed() < Duration::from_secs(10)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let said = fs::read_to_string(&out).unwrap();
+            assert!(said.contains("[]"), "{name}: {said}");
+        }
+        end_host_runs(&state, HOST_RUN_GO_MS).await;
+        for name in ["here", "there"] {
+            assert!(!run_dir(&state, name).join("group").exists(), "{name}");
+        }
     }
 
     // A run's output file over the cap becomes the line saying so plus the last megabyte from a line

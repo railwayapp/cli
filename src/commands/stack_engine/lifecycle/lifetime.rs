@@ -1,7 +1,7 @@
 //! The machine's lifetime: the counted session's rule, the daemon's half of it (the keep and the agent host's
 //! server), and the hold over a capture.
 //!
-//! Routes: `/alive`, `/keep`, `/host` (answered in any lock state, before the guard), `/related`, `/hold`, `/release`.
+//! Routes: `/alive`, `/keep` (answered in any lock state, before the guard), `/related`, `/hold`, `/release`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,8 +17,6 @@ use crate::commands::stack_engine::base::file::write_private;
 pub const ALIVE_FILE: &str = "alive.pid";
 /// Design 4.6: the linger is the smaller of ten minutes and half the machine's own idle timeout.
 pub const LINGER_MAX_MS: u64 = 10 * 60_000;
-/// The words with a `/keep` or `/host` while no counted session runs.
-pub const NO_SESSION_WARNING: &str = "No counted session is running in this machine, so nothing here can keep it: it goes at its idle timeout after the last call from outside. Only a client outside can start the session (Railway's tools do with their next call); this request was recorded.";
 
 /// `lingerMs`.
 pub fn linger_ms(idle_timeout_minutes: Option<u64>) -> u64 {
@@ -225,7 +223,6 @@ impl Lifecycle {
         self.pull();
         let running = self.running_runs();
         let kept = self.keep(now);
-        let host = self.hooks.host_work(now);
         let linger = linger_ms(self.hooks.idle_timeout_minutes());
         let mut st = self.st();
         let mut work: Vec<String> = vec![];
@@ -263,7 +260,6 @@ impl Lifecycle {
         if let Some((until, minutes)) = kept {
             work.push(format!("kept until {until} (asked for {minutes} min)"));
         }
-        work.extend(host);
         if !work.is_empty() {
             st.last_work = now;
         }
@@ -329,16 +325,6 @@ impl Lifecycle {
         let _ = std::fs::create_dir_all(&self.opts.state_dir);
         // Best effort: the pid is held in memory; the file is for a successor.
         let _ = write_private(&file, format!("{}\n", json!({ "pid": pid, "at": now })));
-    }
-
-    /// What a `/keep` or `/host` says while no counted session runs.
-    fn no_session(&self) -> Obj {
-        let mut out = Obj::new();
-        if self.hooks.session().is_some_and(|s| !s.running) {
-            out.insert("session".into(), json!({ "running": false }));
-            out.insert("warning".into(), json!(NO_SESSION_WARNING));
-        }
-        out
     }
 
     /// `PUT /related`: written at once when open and not held; otherwise the last one is owed.
@@ -511,7 +497,7 @@ pub fn start_detached_from(exe: &Path, project: &Path, args: &[String]) {
             .unwrap_or_else(std::process::Stdio::null)
     };
     // The engine itself, not another program: it keeps the session's whole environment (Railway's settings, Docker's,
-    // the platform's), as the session that starts it has.
+    // the caller's), as the session that starts it has.
     let mut command = std::process::Command::new(exe);
     command.args(args);
     // Said on its own line, so the daemon is not a session itself; never twice (a restart keeps its own arguments).
@@ -611,7 +597,7 @@ async fn interrupted(ctrl_c: impl std::future::Future<Output = std::io::Result<(
     }
 }
 
-/// The counted session: the one process the platform's idle
+/// The counted session: the one process its caller's idle
 /// reaper counts. It writes `S/alive.pid`, starts the daemon detached, asks `/alive` every `every_ms` and exits
 /// when the rule says so (`alive_decision`), or when told to go, or when another session took its place. Returns
 /// why it ended; the daemon and the services go on.
@@ -713,19 +699,6 @@ pub async fn alive_route(core: &Arc<Lifecycle>, _body: Value) -> Reply {
     Reply::ok(Value::Object(core.work_in_hand(now_ms())))
 }
 
-/// `POST /host { pid?, providers? }`: an agent host's registration.
-pub async fn host_route(core: &Arc<Lifecycle>, _body: Value) -> Reply {
-    // This engine does not track the programs that keep a machine busy: nothing is registered or watched, and the
-    // reply says so rather than claim it.
-    let mut said = core.no_session();
-    said.insert("registered".into(), Value::Bool(false));
-    said.insert("detail".into(), Value::String(HOST_NOT_TRACKED.into()));
-    Reply::ok(Value::Object(core.with_where(said)))
-}
-
-/// What `/host` says: the engine does not do it.
-pub const HOST_NOT_TRACKED: &str = "this engine does not track programs that keep the machine busy: nothing was registered, and none counts as work";
-
 /// `PUT /related { rows }`: 400 when the record is not one.
 pub async fn related_route(core: &Arc<Lifecycle>, body: Value) -> Reply {
     let said = core.record_related(body_obj(&body).get("rows"));
@@ -780,7 +753,7 @@ pub(crate) mod tests {
             format!("{{\"pid\":{pid},\"providers\":[]}}"),
         )
         .unwrap();
-        let core = make(options(&s, Some("sbx")), &Arc::new(Fake::default()));
+        let core = make(options(&s, Some("machine")), &Arc::new(Fake::default()));
         assert!(
             core.host().is_none(),
             "a zombie host server is not a registered host"
@@ -793,7 +766,7 @@ pub(crate) mod tests {
 
     // The rule: the linger, and each asking's outcome.
     #[test]
-    pub(crate) fn w17_the_rule() {
+    pub(crate) fn the_counted_sessions_rule() {
         assert_eq!(
             [
                 linger_ms(None),

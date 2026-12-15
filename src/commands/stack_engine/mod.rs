@@ -48,4 +48,4 @@ mod up;
 pub use base::paths::{Paths, in_checkout, live_socket, private_dir, record_text, state_dir};
 pub use base::socket::{Answers, PostError, daemon_answers, request_unix};
 pub use lifecycle::lifetime::DAEMON_LOG_FILE;
-pub use server::{RelayArgs, ServeArgs, relay, serve, version_json};
+pub use server::{RelayArgs, ServeArgs, relay, serve, stop_left_containers, version_json};

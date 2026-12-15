@@ -47,7 +47,7 @@ use base::paths::{Paths, live_socket};
 #[derive(Debug, Parser)]
 #[clap(after_help = r#"Examples:
   railway stack serve
-  railway stack serve --dir /work/my-app
+  railway stack serve --dir ./my-app
   railway stack serve --version-json"#)]
 pub struct ServeArgs {
     /// The project's directory (a git checkout); default: the current directory
@@ -88,7 +88,7 @@ pub struct ServeArgs {
 
     /// This machine is dedicated to the engine (a hosted machine, never a person's own computer): the steps that
     /// change the machine (`--listen-all`, `--pass-environment`, `--may-stop-docker`, `--block-network`) act only with
-    /// it. Needs `--machine-id`; refused where the project's parent is not a directory of root's
+    /// it. Needs `--machine-id`
     #[clap(long, requires = "machine_id")]
     pub dedicated_machine: bool,
 
@@ -160,16 +160,28 @@ pub struct ServeArgs {
     #[clap(long, value_name = "FILE")]
     pub snapshot_file: Vec<PathBuf>,
 
+    /// A directory outside the project (a data store, such as Docker's volume directory) that every snapshot's take
+    /// also checks for writes (repeatable). Without it no directory outside the project is walked
+    #[clap(long, value_name = "DIR")]
+    pub snapshot_store: Vec<PathBuf>,
+
+    /// A resolver (an IP address) to give every container while networks are blocked with `--block-network`
+    /// (repeatable); default: the machine's own resolvers
+    #[clap(long, value_name = "IP")]
+    pub dns: Vec<std::net::IpAddr>,
+
     /// Where a `--rebind` start writes its record (its state and the rebind's answer) for the caller; without it no
     /// record is written
     #[clap(long, value_name = "FILE")]
     pub rebind_record: Option<PathBuf>,
 
-    /// With `--prepare-stop`: stop the engine's own writers of the project before the disk is synced
+    /// With `--prepare-stop`, or written into the `--prepare-stop-file` script: stop the engine's own writers of the
+    /// project before the disk is synced
     #[clap(long, hide = true)]
     pub quiet_writers: bool,
 
-    /// With `--prepare-stop`: stop the machine's Docker last (with `--may-stop-docker` on a dedicated machine)
+    /// With `--prepare-stop`, or written into the `--prepare-stop-file` script: stop the machine's Docker last (with
+    /// `--may-stop-docker` on a dedicated machine)
     #[clap(long, hide = true)]
     pub stop_docker: bool,
 
@@ -206,6 +218,8 @@ pub(in crate::commands::stack_engine::server) struct Ctx {
     pub machine: Option<MachineRef>,
     /// The clone's label, when the machine is one (lifecycle).
     pub clone_label: Mutex<Option<String>>,
+    /// The kernel's lock on the workspace, held from the start until the stop (`identity::hold_workspace`).
+    pub workspace_hold: Mutex<Option<lifecycle::identity::WorkspaceHold>>,
     /// What code this daemon is (`/identity.stamp`, the record's and the lock's): its version and its binary's
     /// identity (`lifecycle::identity::lock_stamp`). A successor
     /// started from a changed binary of the same version is from other code.
@@ -301,6 +315,7 @@ impl Ctx {
                 status,
                 machine,
                 clone_label: Mutex::new(None),
+                workspace_hold: Mutex::new(None),
                 stamp: lifecycle::identity::lock_stamp(
                     env!("CARGO_PKG_VERSION"),
                     lifecycle::lifetime::program_path().as_deref(),
@@ -402,15 +417,7 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    let project = std::path::absolute(&dir)?;
-    let dedicated =
-        base::settings::dedicated(args.dedicated_machine, machine_id.as_deref(), &project);
-    if args.dedicated_machine && !dedicated {
-        eprintln!(
-            "railway stack serve: --dedicated-machine is not taken: {} is not in a directory of root's, so this machine is treated as a person's own and nothing that changes it is done",
-            project.display()
-        );
-    }
+    let dedicated = base::settings::dedicated(args.dedicated_machine, machine_id.as_deref());
     // A firewall the caller asked for is never left out quietly: refused before anything is set or written.
     if !args.prepare_stop {
         may_block(&args.block_network, dedicated, stack::guard::nft_runs)?;
@@ -436,11 +443,20 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         prepare_stop_deadline_secs: args.prepare_stop_deadline_secs,
         records_dir: args.records_dir.clone(),
         snapshot_files: args.snapshot_file.clone(),
+        snapshot_stores: args.snapshot_store.clone(),
+        dns: args.dns.iter().map(ToString::to_string).collect(),
         rebind_record: args.rebind_record.clone(),
         quiet_writers: args.quiet_writers,
         stop_docker: args.stop_docker,
     });
     let paths = Paths::for_project(&dir)?;
+    // The machine's prepare-to-stop (the script `--prepare-stop-file` writes): nothing of an engine starts, and the
+    // live engine's state and the note its clients read are left as they are.
+    if args.prepare_stop {
+        return lifecycle::teardown::run_as_prepare(&paths.project)
+            .await
+            .map(|_| ());
+    }
     // Where clients find this engine's state: a note in this user's own state home, or none.
     base::paths::note_state_place(&paths.project, args.state_in_project);
     // `--rebind`: the document is checked, and the project a copy of one that was brought up, before anything is
@@ -506,10 +522,9 @@ fn may_block(
 /// Makes the state directory and its workspace.
 ///
 /// Off a machine the state directory is the person's own, outside the checkout (`base::paths::state_dir`): it must be
-/// this user's, 0700 and not a link, and nothing in the project is looked at. An engine before this one kept it in
-/// `<project>/.railway/local`; one found there is ignored, and said once.
+/// this user's, 0700 and not a link, and nothing in the project is looked at.
 ///
-/// In a machine it stays in the checkout, where the platform reads it: it is checked for what a repository could
+/// With `--state-in-project` it stays in the checkout, where the program that started the engine reads it: it is checked for what a repository could
 /// have planted there ([`state_is_the_users`]) and kept out of git (`S/.gitignore` is `*`), so `/git` and
 /// `/state { git }` never list the engine's own files as uncommitted.
 ///
@@ -525,7 +540,9 @@ fn prepare_state(paths: &Paths) -> Result<()> {
                 .with_context(|| format!("could not create {}", home.display()))?;
         }
         base::paths::private_dir(&paths.state)?;
-        say_old_state_once(&in_checkout, &paths.state);
+    }
+    if base::settings::get().machine_id.is_some() {
+        machine_dir_is_the_users(&paths.project)?;
     }
     if let Some(quiet) = &paths.quiet {
         base::paths::private_dir(quiet)?;
@@ -540,23 +557,6 @@ fn prepare_state(paths: &Paths) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Off a machine: says, once, that a state directory left in the checkout by an earlier engine is no longer read and
-/// can be deleted. Nothing of it is read, moved or deleted.
-fn say_old_state_once(old: &Path, state: &Path) {
-    let said = state.join("old-state-said");
-    if std::fs::symlink_metadata(old).is_err() || said.exists() {
-        return;
-    }
-    eprintln!(
-        "railway stack serve: {} is from an earlier version and is no longer read (the state is kept in {} now); it \
-         can be deleted",
-        old.display(),
-        state.display()
-    );
-    // Not kept: the line is said again at the next start, nothing worse.
-    let _ = base::file::write_private(&said, "");
 }
 
 /// The most entries of the state directory looked at for a link at the start: far above what an engine leaves there,
@@ -602,6 +602,32 @@ fn state_is_the_users(paths: &Paths) -> Result<()> {
     }
 }
 
+/// With `--machine-id`, the machine operations (a pause's take, the prepare-to-stop) keep files in
+/// `<project>/.railway/local/machine` (names.rs), whatever the state directory is. None of `.railway`,
+/// `.railway/local` or `.railway/local/machine` may be a link a repository planted, which would send those writes
+/// outside the project; and `.railway/local` is kept out of git (`.gitignore` is `*`), so the take's files never show
+/// as the person's changes.
+fn machine_dir_is_the_users(project: &Path) -> Result<()> {
+    let local = base::paths::in_checkout(project);
+    let machine = super::names::machine_dir(project);
+    for dir in [project.join(".railway"), local.clone(), machine.clone()] {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|found| found.file_type().is_symlink()) {
+            anyhow::bail!(
+                "{} is a link: the engine keeps its machine files only in a directory of the project's own",
+                dir.display()
+            );
+        }
+    }
+    std::fs::create_dir_all(&machine)
+        .with_context(|| format!("could not create {}", machine.display()))?;
+    let ignore = local.join(".gitignore");
+    if std::fs::symlink_metadata(&ignore).is_err() {
+        std::fs::write(&ignore, "*\n")
+            .with_context(|| format!("could not write {}", ignore.display()))?;
+    }
+    Ok(())
+}
+
 /// The first link found under `dir` (not following any), looking at `most` entries at most. A directory that cannot
 /// be read holds nothing the engine could write through either.
 fn link_under(dir: &Path, most: usize) -> Option<PathBuf> {
@@ -637,7 +663,7 @@ async fn hand_rebind_over_or_fail(
     rebind: Option<RebindDocument>,
     error: anyhow::Error,
 ) -> Result<()> {
-    let taken = format!("{error:#}").contains("another daemon serves this workspace");
+    let taken = error.downcast_ref::<start::WorkspaceTaken>().is_some();
     let Some(body) = rebind.filter(|_| taken) else {
         return Err(error);
     };
@@ -782,6 +808,35 @@ async fn serve_until_stopped(ctx: Arc<Ctx>, listeners: Listeners, rebind: Option
         && let Some(said) = still_running(&ctx)
     {
         eprintln!("railway stack serve: stopped. {said}");
+    }
+}
+
+/// `docker compose` arguments that stop the containers of the Compose project `slug`.
+fn stop_left_args(slug: &str) -> [&str; 4] {
+    ["compose", "-p", slug, "stop"]
+}
+
+/// With no engine running: stops the containers the project's last engine left running, by the plan it last applied
+/// (`S/applied-plan.json`), as `railway stack down` does through a running engine. `Ok(None)`: no plan was ever
+/// applied here, so no engine started any. `Ok(Some(slug))`: the Compose project `slug` is stopped.
+pub fn stop_left_containers(state_dir: &Path) -> Result<Option<String>, String> {
+    let Some(plan) = plan::read_applied_document(state_dir)? else {
+        return Ok(None);
+    };
+    let mut docker = base::launch::std_command("docker", &[], &[]);
+    docker.args(stop_left_args(&plan.slug));
+    match base::launch::run_within(docker, Some(Duration::from_secs(120))) {
+        base::launch::Ended::Exited { status: 0, .. } => Ok(Some(plan.slug)),
+        base::launch::Ended::Exited { status, stderr, .. } => Err(format!(
+            "`docker compose -p {} stop` ended {status}: {}",
+            plan.slug,
+            stderr.trim()
+        )),
+        base::launch::Ended::Failed(error) => Err(format!("Docker could not be run: {error}")),
+        base::launch::Ended::OutOfTime => Err(format!(
+            "`docker compose -p {} stop` did not end within 120 s",
+            plan.slug
+        )),
     }
 }
 

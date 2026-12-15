@@ -35,7 +35,7 @@ use super::super::compose;
 use super::super::docker::output_watch::{WatcherWord, reads_as_broken, watcher_verdict};
 use super::super::docker::{self, Container, WaveRetries};
 use super::super::plan::{Healthcheck, LocalPlan, LocalService};
-use super::super::up::{Seen, Wave, WaveOutcome, start_budget, wave_seen};
+use super::super::up::{HealthFailed, Seen, Wave, WaveOutcome, start_budget, wave_seen};
 use super::probe::{self, ProbeAnswer, ProbeTarget};
 use super::trial::{TrialSeen, dev_trial_verdict};
 use super::{Cmd, DockerStack, compose_said};
@@ -98,6 +98,15 @@ fn fail(key: &str, reason: String, lines: Vec<String>) -> WaveOutcome {
         key: Some(key.to_string()),
         reason: Some(reason),
         lines,
+        health: None,
+    }
+}
+
+/// [`fail`] for a service that was not healthy, and how.
+fn fail_health(key: &str, reason: String, lines: Vec<String>, health: HealthFailed) -> WaveOutcome {
+    WaveOutcome {
+        health: Some(health),
+        ..fail(key, reason, lines)
     }
 }
 
@@ -592,7 +601,12 @@ impl WaveFollow<'_> {
         match docker::own_check(&self.run, &sick.name).await {
             Some(false) => {
                 let lines = self.last_lines(&sick.name).await;
-                return failed(fail(key, "healthcheck failed".into(), lines));
+                return failed(fail_health(
+                    key,
+                    "healthcheck failed".into(),
+                    lines,
+                    HealthFailed::Check,
+                ));
             }
             // Not known (its check did not answer in its bound): asked again next turn.
             None => {
@@ -780,7 +794,7 @@ impl WaveFollow<'_> {
                     let dead = super::super::plan::dead_references(self.plan, &service.name);
                     if super::super::plan::dead_reference_cuts_short(&dead, false) {
                         let lines = self.last_lines(&row.name).await;
-                        return failed(fail(
+                        return failed(fail_health(
                             key,
                             format!(
                                 "healthcheck failed: it answered, and not with success, for {} s; the likely cause is a reference that does not resolve here: {}",
@@ -788,6 +802,7 @@ impl WaveFollow<'_> {
                                 dead.join("; ")
                             ),
                             lines,
+                            HealthFailed::DeadReference,
                         ));
                     }
                 }

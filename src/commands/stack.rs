@@ -56,6 +56,11 @@ enum Command {
 #[derive(Debug, Parser)]
 struct UpArgs {
     /// The project's directory (default: the current directory)
+    #[clap(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+
+    /// The project's directory, as `--dir` gives it
+    #[clap(value_name = "DIR", conflicts_with = "dir", hide = true)]
     path: Option<PathBuf>,
 
     /// Leave the engine running in the background and return once the services are up (exit 1 if they fail)
@@ -167,7 +172,7 @@ mod client {
 
     use crate::commands::stack_engine::{
         Answers, DAEMON_LOG_FILE, Paths, daemon_answers, in_checkout, live_socket, private_dir,
-        request_unix, version_json,
+        request_unix, stop_left_containers, version_json,
     };
     pub use crate::commands::stack_engine::{RelayArgs, ServeArgs, relay, serve};
 
@@ -310,13 +315,19 @@ mod client {
     }
 
     async fn up(args: UpArgs) -> Result<()> {
-        let paths = project_paths(args.path)?;
+        let paths = project_paths(args.dir.or(args.path))?;
         let (engine, mut started) = match Engine::find(&paths).await {
             Some(engine) => (engine, None),
             None => {
                 eprintln!("Starting the local engine for {}", paths.project.display());
                 let mut child = start_engine(&paths)?;
-                match wait_for_engine(&paths, &mut child).await {
+                // The engine runs in a process group of its own, so a Ctrl-C here does not reach it: one pressed
+                // while it starts stops it too, and nothing is left running.
+                let waited = tokio::select! {
+                    waited = wait_for_engine(&paths, &mut child) => waited,
+                    _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("interrupted")),
+                };
+                match waited {
                     Ok(engine) => (engine, Some(child)),
                     Err(error) => {
                         stop_child(&mut child).await;
@@ -344,7 +355,7 @@ mod client {
             return Ok(());
         };
         eprintln!(
-            "The services are up. Press Ctrl-C to stop the engine (the containers keep running)."
+            "The services are up. Press Ctrl-C to stop the engine; the containers keep running until `railway stack down`."
         );
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -537,7 +548,19 @@ mod client {
     async fn down(args: DirArgs) -> Result<()> {
         let paths = project_paths(args.dir)?;
         let Some(engine) = Engine::find(&paths).await else {
-            eprintln!("{}", no_engine(&paths));
+            // No engine answers: the containers the last one left running (an engine stopped with Ctrl-C keeps them)
+            // are stopped by their Compose project.
+            let state = paths.state.clone();
+            let stopped = tokio::task::spawn_blocking(move || stop_left_containers(&state))
+                .await
+                .context("the stop of the project's containers did not finish")?;
+            match stopped {
+                Ok(Some(_)) => eprintln!("No local engine was running. The services are stopped."),
+                Ok(None) => eprintln!("{}", no_engine(&paths)),
+                Err(why) => bail!(
+                    "No local engine is running, and the project's containers could not be stopped: {why}"
+                ),
+            }
             return Ok(());
         };
         let pid = engine.pid().await?;

@@ -126,7 +126,7 @@ fn seeded(dir: &Path, branch: &str) -> PathBuf {
 /// generation in its message, the engine's own identity, never `.railway/local`; the user's index is untouched and
 /// no hook runs.
 #[test]
-fn snapshot_w5_and_its_commit() {
+fn a_snapshot_and_its_commit() {
     let (_t, dir) = scratch();
     let project = seeded(&dir, "main");
     write(
@@ -303,13 +303,13 @@ async fn take_shells_run_and_catch_a_write() {
         stores: vec![],
     };
     let ran = run_take_shell(
-        &whole_write_shell("sbx", "clone", &vouched, 10, &file, 0.2),
+        &whole_write_shell("machine", "clone", &vouched, 10, &file, 0.2),
         Duration::from_secs(60),
     )
     .await;
     let written = take_written(&ran, &file, 0.2);
     assert!(written.ok, "{:?} {}", written.reason, ran.out);
-    assert_eq!(written.first_line.as_deref(), Some("save sbx clone"));
+    assert_eq!(written.first_line.as_deref(), Some("save machine clone"));
     let checked = take_checked(
         &run_take_shell(
             &whole_after_shell("app", &vouched, &file),
@@ -324,7 +324,7 @@ async fn take_shells_run_and_catch_a_write() {
     );
     // Again, with a write after the mark: refused, and named.
     let ran = run_take_shell(
-        &whole_write_shell("sbx", "clone", &vouched, 10, &file, 0.2),
+        &whole_write_shell("machine", "clone", &vouched, 10, &file, 0.2),
         Duration::from_secs(60),
     )
     .await;
@@ -349,7 +349,7 @@ async fn take_shells_run_and_catch_a_write() {
 /// copy whose take left no manifest is refused, and says so.
 #[tokio::test]
 async fn the_copy_check_refuses_a_disk_without_its_manifest() {
-    let shell = whole_copy_shell("/w/m.clone.t1");
+    let shell = whole_copy_shell("/w/template-whole.clone.t1");
     assert!(
         shell.contains("if why=$(whole_copy); then for o in"),
         "{shell}"
@@ -359,19 +359,87 @@ async fn the_copy_check_refuses_a_disk_without_its_manifest() {
         "{shell}"
     );
     let (_t, dir) = scratch();
-    let file = dir.join("absent.clone.t1").to_string_lossy().to_string();
+    let file = dir
+        .join("template-whole.clone.t1")
+        .to_string_lossy()
+        .to_string();
     let checked =
         take_checked(&run_take_shell(&whole_copy_shell(&file), Duration::from_secs(60)).await);
     assert!(!checked.ok);
     assert!(
-        checked
-            .why
-            .as_deref()
-            .is_some_and(|why| why
-                .starts_with("the manifest of this take is not on the disk (absent.clone.t1)")),
+        checked.why.as_deref().is_some_and(|why| why
+            .starts_with("the manifest of this take is not on the disk (template-whole.clone.t1)")),
         "{:?}",
         checked.why
     );
+}
+
+// A clone's clean-up of other takes removes only the engine's own manifests beside its own: a project under a
+// directory whose name holds `.save.` (or `.clone.`) never has files outside it removed.
+#[test]
+fn a_clone_removes_no_file_outside_its_own_manifests() {
+    let (_t, root) = scratch();
+    let project = root.join("site.save.d").join("app");
+    let file = copy_manifest_file(&project, "t1");
+    let machine = Path::new(&file).parent().unwrap().to_path_buf();
+    fs::create_dir_all(&machine).unwrap();
+    let outside = [
+        root.join("site"),
+        root.join("site.save.bak"),
+        root.join("site.clone.x"),
+        root.join("site.at"),
+    ];
+    for path in &outside {
+        write(path, "the person's\n");
+    }
+    let other_take = machine.join("template-whole.save.old");
+    write(&other_take, "another take\n");
+    write(Path::new(&file), "this take\n");
+    let shell = format!("M={}\n{}", sh_quote(&file), others_removed(&file));
+    let ran = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&shell)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success() || ran.status.code() == Some(1),
+        "{ran:?}"
+    );
+    for path in &outside {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
+    assert!(!other_take.exists(), "the source's other take stays");
+    assert!(
+        Path::new(&file).exists(),
+        "the clone's own manifest is kept"
+    );
+    // A name that is not one of the engine's own manifests removes nothing at all.
+    assert_eq!(others_removed("/w/site.save.d/notes.clone.t1"), ":");
+    assert_eq!(others_removed("/w/template-whole.clone.t-1"), ":");
+}
+
+// A take never writes through a link where its manifest goes (`.railway/local` planted as a link by a repository):
+// it fails, and nothing is written where the link points.
+#[tokio::test]
+async fn a_take_never_writes_through_a_linked_state_directory() {
+    let (_t, root) = scratch();
+    let project = root.join("app");
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(project.join(".railway")).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project.join(".railway/local")).unwrap();
+    let file = copy_manifest_file(&project, "t1");
+    let vouched = Vouched {
+        trees: vec![project.join("src").to_string_lossy().into_owned()],
+        stores: vec![],
+    };
+    let ran = run_take_shell(
+        &whole_write_shell("m-1", "clone", &vouched, 5, &file, 0.2),
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(!take_written(&ran, &file, 0.2).ok, "{}", ran.out);
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{}", ran.out);
 }
 
 // A machine id or a manifest's path is a value in the take's shell, never shell: `$(…)` in either is
@@ -418,17 +486,22 @@ fn a_take_vouches_for_the_project_where_it_is_and_the_users_home() {
             .any(|t| t.starts_with("/srv/checkouts/."))
     );
     assert_eq!(vouched.stores, vec!["/srv/data".to_string()]);
+    // Nothing of the user's home is read: no login file, unless a flag names it.
     if let Some(home) = dirs::home_dir() {
         assert!(
-            vouched
+            !vouched
                 .trees
-                .contains(&home.join(".profile").to_string_lossy().into_owned())
-        );
-        assert_eq!(
-            home_live(),
-            vec![home.join(".cache").to_string_lossy().into_owned()]
+                .iter()
+                .any(|t| t.starts_with(&*home.to_string_lossy())),
+            "{:?}",
+            vouched.trees
         );
     }
+    // Docker's volume directory is no store of a take unless a flag names it.
+    assert_eq!(
+        take_stores(["/srv/data".to_string()]),
+        vec!["/srv/data".to_string()]
+    );
     let automatic = vouched_for(project, "automatic", &["/srv/data".to_string()]);
     assert!(
         !automatic.trees.contains(&"/srv/checkouts/app".to_string()) && automatic.stores.is_empty()

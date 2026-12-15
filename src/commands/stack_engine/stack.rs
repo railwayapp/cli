@@ -1147,6 +1147,7 @@ impl Stack for DockerStack {
                     key: wave.keys.first().cloned(),
                     reason: Some(error),
                     lines: vec![],
+                    health: None,
                 };
             }
         };

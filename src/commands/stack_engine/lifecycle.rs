@@ -1,7 +1,7 @@
 //! The daemon's lifecycle: the lock, the generation and the barrier's core half, seal and unseal, the ready
 //! procedure on a cloned disk, identity and clone detection, and the machine's lifetime.
 //!
-//! Routes: `/alive`, `/keep`, `/host`, `/ready`, `/rebind`, `/started`, `/saved`, `/related`, `/hold`,
+//! Routes: `/alive`, `/keep`, `/ready`, `/rebind`, `/started`, `/saved`, `/related`, `/hold`,
 //! `/release`, `/adopt-check`, `/seal`, `/unseal`, `/close`; and the guard every other route passes (503 while
 //! `preparing`/`failed`, 423 for `/edit` and `/run` under a seal or a close, 503 for `/wait` and `/run` while a
 //! caller's bring-up is awaited).
@@ -86,7 +86,7 @@ pub fn first_line(text: &str, most: usize) -> String {
 
 pub use super::names::safe_id;
 
-/// The machine this daemon runs in, as the platform names it.
+/// The machine this daemon runs in, as its caller names it (`--machine-id`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineRef {
     pub id: String,
@@ -323,8 +323,6 @@ pub trait Hooks: Send + Sync + 'static {
     async fn running_services(&self) -> Option<Vec<String>> {
         None
     }
-    /// The turns in flight recorded with a save.
-    fn record_turns_at_save(&self, _machine_id: &str) {}
     /// A check's record no longer answers (the verified record's owner).
     fn forget_check(&self) {}
     /// The seal: a production set that is up beside the dev servers is taken down before anything is stopped
@@ -334,10 +332,6 @@ pub trait Hooks: Send + Sync + 'static {
     }
     /// A background production build is asked to end after the service in hand.
     fn pause_production(&self) {}
-    /// What runs under the host's server, as `/alive` words (CtxHooks over hosts.rs).
-    fn host_work(&self, _now: i64) -> Vec<String> {
-        vec![]
-    }
     /// What the last teardown prepare on this disk did (`teardown`, `/state.teardown`).
     fn teardown(&self) -> Option<Value> {
         None
@@ -853,7 +847,6 @@ pub fn no_apply_in_hand(core: &Lifecycle) -> bool {
 pub async fn route(core: &Arc<Lifecycle>, route: &str, body: Value) -> Option<Reply> {
     Some(match route {
         "/alive" => lifetime::alive_route(core, body).await,
-        "/host" => lifetime::host_route(core, body).await,
         "/rebind" => ready::rebind_route(core, body).await,
         _ => {
             if let Some(refused) = core.guard() {

@@ -591,9 +591,6 @@ impl Lifecycle {
                 timer,
             ));
         }
-        if let Some(machine) = &self.opts.machine {
-            self.hooks.record_turns_at_save(&machine.id);
-        }
         timer.did("manifest");
         Ok(manifest)
     }

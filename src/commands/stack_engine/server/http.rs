@@ -325,7 +325,7 @@ fn or_500(ctx: &Ctx, result: Result<Reply>) -> Reply {
     })
 }
 
-/// `answer`: `/alive`, `/host`, then the counted, guarded routes.
+/// `answer`: `/alive`, then the counted, guarded routes.
 async fn answer(
     ctx: Arc<Ctx>,
     route: String,
@@ -333,10 +333,8 @@ async fn answer(
     order: Option<Json>,
     id: Option<String>,
 ) -> Reply {
-    match route.as_str() {
-        "/alive" => return or_500(&ctx, super::routes::alive(&ctx, body, id).await),
-        "/host" => return or_500(&ctx, super::routes::host(&ctx, body, id).await),
-        _ => {}
+    if route == "/alive" {
+        return or_500(&ctx, super::routes::alive(&ctx, body, id).await);
     }
     let counts = route != "/up/reply";
     if counts {
@@ -567,7 +565,7 @@ pub(super) fn attach(ctx: &Arc<Ctx>) -> Resp {
 pub const MAX_BODY: usize = 32 << 20;
 
 /// How many requests the `/v1` door has taken since the engine started, and how many of them it answered 404 "no
-/// route". The older door is gone; `legacy` is said as nothing taken, for a reader that still prints it.
+/// route".
 #[derive(Default)]
 pub struct Doors {
     v1: std::sync::atomic::AtomicU64,
@@ -575,11 +573,10 @@ pub struct Doors {
 }
 
 impl Doors {
-    /// `{ v1: { total, noRoute }, legacy: { total: 0, routes: {} } }`, as `GET /v1` says them.
+    /// `{ v1: { total, noRoute } }`, as `GET /v1` says them.
     pub fn said(&self) -> Value {
         json!({
             "v1": { "total": self.v1.load(Ordering::Relaxed), "noRoute": self.v1_no_route.load(Ordering::Relaxed) },
-            "legacy": { "total": 0, "routes": {} },
         })
     }
 

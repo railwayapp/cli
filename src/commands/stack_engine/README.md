@@ -40,7 +40,7 @@ request's body may be at most 32 MiB.
 
 | Method and path | What it does |
 |---|---|
-| `GET /v1` | who the engine is (`pid`, `stamp`, `machineId`, `startedAt`), `api: "v1"`, its `features`, and `doors`: `{ v1: { total, noRoute }, legacy: { total: 0, routes: {} } }`, the requests taken on `/v1` and those it answered "no route" (`legacy` is always nothing: the older door is gone) |
+| `GET /v1` | who the engine is (`pid`, `stamp`, `machineId`, `startedAt`), `api: "v1"`, its `features`, and `doors`: `{ v1: { total, noRoute } }`, the requests taken on `/v1` and those it answered "no route" |
 | `GET /v1/status?look=` | the workspace and every service: lock, modes, addresses, restarts, databases; `look` adds a named look |
 | `POST /v1/up` | brings services up: `{ services: [] }` (or no body) from the Railway file, `{ services: ["web"] }` only those, or a plan or start document |
 | `GET /v1/up` | the bring-up in hand or last ended: its state, step, services and failure |
@@ -74,7 +74,6 @@ for these operations. They answer 409 when the engine was started without `--mac
 | Method and path | What it does |
 |---|---|
 | `GET /v1/machine/alive` | whether there is work in hand, and how long the machine has been idle |
-| `POST /v1/machine/host` | answers `registered: false`: this engine does not track programs that keep the machine busy |
 | `POST /v1/machine/rebind` | the machine was cloned or restored: takes its new identity and addresses, adopts the state the disk carried, and starts its services |
 | `PUT /v1/machine/related` | the host's record of machines cloned from this one |
 | `POST /v1/machine/adopt-check` | takes over a check's result recorded by the machine this one was cloned from |
@@ -100,17 +99,20 @@ for these operations. They answer 409 when the engine was started without `--mac
 | `--block-network <cidr>` | block new connections from the machine and its containers to this network (repeatable) |
 | `--records-dir <dir>` | where the host keeps records for the engine (`seed.json`, `origin.json`, `clone.json`); without it nothing outside the project is read |
 | `--snapshot-file <file>` | a file outside the project every snapshot also vouches for (repeatable) |
+| `--snapshot-store <dir>` | a directory outside the project (a data store, such as Docker's volume directory) every snapshot also checks for writes (repeatable); without it none is walked |
+| `--dns <ip>` | a resolver containers are given while networks are blocked (repeatable); default: the machine's own |
 | `--rebind-record <file>` | where a `--rebind` start writes its record; without it none is written |
 | `--prepare-stop-deadline-secs <n>` | the prepare-to-stop script ends its run within `n` seconds |
 
 The last four change the machine itself, so each also needs `--dedicated-machine`; without it they do nothing, and
-`--block-network` refuses to start. The project's parent directory must also be a real directory owned by root:
-otherwise `--dedicated-machine` is not taken. Nothing about where a project sits ever makes a machine dedicated.
+`--block-network` refuses to start. Only `--dedicated-machine` makes a machine dedicated; where a project sits never
+matters. A command `/runs` starts in the workspace or a service starts from a cleared environment unless
+`--pass-environment` is given on a dedicated machine, and the engine's stop ends it.
 `--block-network` installs an nftables table of its own (`inet railway_stack_guard`) before anything starts, and the
 engine starts nothing when `nft` cannot install it; without the flag no firewall is touched. With
 `--listen-all`, nothing guards the apps and the hold port but the machine's own network policy. With
 `--prepare-stop-file` the engine writes there a script the host runs before it stops the machine (`serve --prepare-stop`
-with the machine's id);
+with the engine's own flags, and any the host adds when it runs the script).
 `railway stack relay` takes `--machine-id`, `--state-in-project` and `--search-root <dir>` (the newest engine of a
 project directly under `<dir>`).
 
@@ -136,7 +138,7 @@ its real path. The state home is `$XDG_STATE_HOME/railway/stacks`; without it, `
 | `engine.log` | in the state directory: what the engine printed when started in the background (set aside as `engine.log.1` past 10 MiB) |
 | `compose.json` | in the state directory: the Compose project the engine renders and runs |
 | `events.ndjson` | in the state directory: the bring-up's events, one JSON line each |
-| `/_railway/state.json`, `/_railway/changes.json` | on the router: the project's state and its uncommitted changes, for the Railway panel |
+| `/_railway/state.json`, `/_railway/changes.json` | on the router: the project's state and its uncommitted changes, for Railway's dashboard |
 
 ## Settings
 
@@ -155,4 +157,4 @@ Railway's MCP server, with no login.
 ## Stopping
 
 SIGTERM, SIGINT and, without `--machine-id`, SIGHUP stop the engine: it removes its socket and stops watching the workspace.
-The services' containers keep running; `railway stack down` stops them first.
+The services' containers keep running; `railway stack down` stops them, with or without a running engine.

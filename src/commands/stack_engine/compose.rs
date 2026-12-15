@@ -76,8 +76,6 @@ pub const ROUTER_MARK_PATH: &str = "/_railway/mark/";
 pub const PUBLIC_UNHELD_BROWSER: &str = "^Mozilla/";
 pub const PUBLIC_UNHELD_FEED: &str = "railway-feed";
 pub const BESIDE_LABEL: &str = "dev.railway.local.beside";
-/// The resolvers the platform gives an isolated machine.
-pub const ISOLATED_RESOLVERS: [&str; 2] = ["8.8.8.8", "1.1.1.1"];
 /// The header a request carries to get the app's own frame headers.
 pub const AS_IS_HEADER: &str = "X-Railway-Headers";
 pub const AS_IS_VALUE: &str = "app";
@@ -274,7 +272,7 @@ pub struct RenderEnv {
     pub hold_port: Option<u32>,
     pub feed_token: Option<String>,
     pub cpus: usize,
-    /// Whether the router publishes external routes on every address of the machine (in a machine: the platform
+    /// Whether the router publishes external routes on every address of the machine (in a machine: its caller
     /// reaches them from outside), or on its loopback only (a person's machine: nobody else on the network does).
     #[serde(default)]
     pub every_interface: bool,
@@ -313,10 +311,19 @@ pub struct ContainerNetwork {
     pub extra_hosts: Option<Vec<String>>,
 }
 
-/// The resolvers every container is given while networks are blocked (`--block-network`), so that no container
-/// asks a resolver inside them.
+/// The resolvers every container is given while networks are blocked (`--block-network`): those named with `--dns`.
+/// None named, or nothing blocked: `None`, and containers resolve as Docker does by default, through the machine's
+/// own resolvers (which the block keeps open, stack/guard.rs).
 pub fn isolated_dns(blocked: Option<&super::stack::guard::Blocked>) -> Option<Vec<String>> {
-    blocked.map(|_| ISOLATED_RESOLVERS.iter().map(|s| s.to_string()).collect())
+    dns_while_blocked(blocked, &super::base::settings::get().dns)
+}
+
+/// [`isolated_dns`] for the resolvers given.
+fn dns_while_blocked(
+    blocked: Option<&super::stack::guard::Blocked>,
+    dns: &[String],
+) -> Option<Vec<String>> {
+    blocked.map(|_| dns.to_vec()).filter(|dns| !dns.is_empty())
 }
 
 /// One environment service a machine is attached to, with the addresses its private name had (stack/guard.rs).
@@ -975,7 +982,7 @@ fn router_service(plan: &LocalPlan, env: &RenderEnv) -> ComposeService {
             .filter(|(external, listen)| *external && *listen != router.port)
             .map(|(_, listen)| listen),
     );
-    // In a machine every address (the platform reaches them from outside); on a person's machine its loopback only.
+    // In a machine every address (the machine's caller reaches them from outside); on a person's machine its loopback only.
     ports.extend(external_listens.iter().map(|port| {
         if env.every_interface {
             format!("{port}:{port}")
@@ -2370,7 +2377,7 @@ mod tests {
         assert_eq!(other, ContainerNetwork::default());
     }
 
-    // "compose: while networks are blocked no container resolves names through the machine's resolver"; nothing
+    // While networks are blocked, containers get the resolvers the caller named (`--dns`); none named, or nothing
     // blocked, containers resolve as Docker does by default.
     #[test]
     fn isolated_resolvers_while_networks_are_blocked() {
@@ -2378,27 +2385,27 @@ mod tests {
             &["fd12::/16".into()],
             Some("search example.internal\nnameserver fd12::10\n"),
         );
-        assert_eq!(
-            isolated_dns(blocked.as_ref()),
-            Some(vec!["8.8.8.8".into(), "1.1.1.1".into()])
-        );
+        // No resolver is chosen for the caller: with none named (`--dns`), containers keep the machine's own.
+        assert_eq!(isolated_dns(blocked.as_ref()), None);
         assert_eq!(isolated_dns(None), None);
+        let named = vec!["192.0.2.53".to_string(), "2001:db8::53".to_string()];
+        assert_eq!(
+            dns_while_blocked(blocked.as_ref(), &named),
+            Some(named.clone())
+        );
+        assert_eq!(dns_while_blocked(None, &named), None);
         let golden = demo();
         let isolated = render(
             &golden.plan,
             &golden.env,
             &ContainerNetwork {
-                dns: isolated_dns(blocked.as_ref()),
+                dns: dns_while_blocked(blocked.as_ref(), &named),
                 extra_hosts: None,
             },
         );
         assert!(isolated.compose.services.len() > 5);
         for (name, service) in isolated.compose.services.iter() {
-            assert_eq!(
-                service.dns.as_ref().unwrap(),
-                &vec!["8.8.8.8", "1.1.1.1"],
-                "{name}"
-            );
+            assert_eq!(service.dns.as_ref().unwrap(), &named, "{name}");
         }
     }
 
@@ -2460,7 +2467,7 @@ mod tests {
     // dashboard it is, and answers a request for the app's own headers as they are"
     #[test]
     fn the_router_rewrites_frame_headers_only_on_published_addresses_when_told() {
-        let dash = vec!["https://railway-develop.com".to_string()];
+        let dash = vec!["https://dashboard.example.com".to_string()];
         let mut local = demo();
         local.plan.router.frame_origins = Some(dash.clone());
         assert!(
@@ -2483,7 +2490,7 @@ mod tests {
             .iter()
             .find(|s| s.starts_with("http://web-abc.up.railway.app:8101"))
             .unwrap();
-        assert!(web.contains(r#"header_down Content-Security-Policy "(?i)(^|[;,])(\s*)frame-ancestors(\s+[^;,\s]+)*" "${1}${2}frame-ancestors https://railway-develop.com""#), "{web}");
+        assert!(web.contains(r#"header_down Content-Security-Policy "(?i)(^|[;,])(\s*)frame-ancestors(\s+[^;,\s]+)*" "${1}${2}frame-ancestors https://dashboard.example.com""#), "{web}");
         assert!(web.contains("header_down -X-Frame-Options"));
         assert!(web.contains(&format!("@asis header {AS_IS_HEADER} app")));
         // Two header operations, and `Cache-Control: no-cache` on the framed path, so a preview shows an edited
@@ -3116,25 +3123,25 @@ mod tests {
 
         // In a machine: a token nobody owns (an older daemon's, or a cloned disk's) is replaced once,
         // then kept by its owner.
-        let replaced = feed_token_for(&dir, "sbx-a").unwrap();
+        let replaced = feed_token_for(&dir, "machine-a").unwrap();
         assert!(matches!(replaced, TokenFate::Replaced(_)));
         assert_ne!(replaced.token(), token);
         assert_eq!(
-            feed_token_for(&dir, "sbx-a").unwrap(),
+            feed_token_for(&dir, "machine-a").unwrap(),
             TokenFate::Kept(replaced.token().to_string())
         );
         // A clone of it (another machine on the copied disk) gets its own.
-        let cloned = feed_token_for(&dir, "sbx-b").unwrap();
+        let cloned = feed_token_for(&dir, "machine-b").unwrap();
         assert!(matches!(cloned, TokenFate::Replaced(_)));
         assert_ne!(cloned.token(), replaced.token());
         assert_eq!(
             std::fs::read_to_string(dir.join(names::FEED_TOKEN_OWNER_FILE)).unwrap(),
-            "sbx-b\n"
+            "machine-b\n"
         );
         // None at all: made.
         let (_tmp2, fresh) = state_dir();
         assert!(matches!(
-            feed_token_for(&fresh, "sbx-c").unwrap(),
+            feed_token_for(&fresh, "machine-c").unwrap(),
             TokenFate::Made(_)
         ));
         // Outside a machine it is the plain feed_token.
@@ -3156,10 +3163,10 @@ mod tests {
         let carried = caddyfile(&plan, Some(&old), Some(40123));
         let (_tmp, dir) = state_dir();
         std::fs::write(dir.join(names::FEED_TOKEN_FILE), format!("{old}\n")).unwrap();
-        std::fs::write(dir.join(names::FEED_TOKEN_OWNER_FILE), "sbx-source\n").unwrap();
+        std::fs::write(dir.join(names::FEED_TOKEN_OWNER_FILE), "machine-source\n").unwrap();
         std::fs::create_dir_all(dir.join("router")).unwrap();
         std::fs::write(dir.join(names::CADDYFILE), &carried).unwrap();
-        let fate = rotate_feed_token(&dir, "sbx-clone").unwrap();
+        let fate = rotate_feed_token(&dir, "machine-clone").unwrap();
         let TokenFate::Replaced(new) = &fate else {
             panic!("{fate:?}")
         };
@@ -3169,7 +3176,7 @@ mod tests {
         assert_ne!(router_file_id(&now), router_file_id(&carried));
         // Its own token, next start: the file is not touched.
         assert_eq!(
-            rotate_feed_token(&dir, "sbx-clone").unwrap(),
+            rotate_feed_token(&dir, "machine-clone").unwrap(),
             TokenFate::Kept(new.clone())
         );
         assert_eq!(rekey_caddyfile(&now, &old, new), None);

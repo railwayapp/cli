@@ -168,6 +168,18 @@ pub struct WaveOutcome {
     pub reason: Option<String>,
     /// Its last lines (12).
     pub lines: Vec<String>,
+    /// When the wave failed because the service was not healthy: how. `None` for any other end.
+    pub health: Option<HealthFailed>,
+}
+
+/// How a service of a wave was not healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthFailed {
+    /// Its health check failed.
+    Check,
+    /// Its health request was answered, and not with success, and a reference that does not resolve here is the
+    /// likely cause (named in the outcome's `reason`).
+    DeadReference,
 }
 
 /// The dev loop's decision of how an edit reaches each service, written on a plan before it is rendered: handed to
@@ -2084,7 +2096,7 @@ pub fn start_from_file(project: &Path, services: &[String]) -> Value {
 
 /// A body with neither a plan nor a start document but `services` (`{ services: [] }` for every service): the start
 /// from the Railway file it asks for, `wait` and `timeoutSec` carried. `None`: the body says no such thing (an empty
-/// `{}` reads the job, as the legacy door always has; `POST /v1/up` sends `services`).
+/// `{}` reads the job, as it always has; `POST /v1/up` sends `services`).
 fn from_file_asked(body: &Value, root: &Path) -> Option<Result<Value, (u16, Value)>> {
     let given = body.get("services")?;
     let services = match serde_json::from_value::<Vec<String>>(given.clone()) {
@@ -2409,6 +2421,7 @@ pub(crate) mod tests {
                     key: Some(key.clone()),
                     reason: Some("healthcheck failed".into()),
                     lines: vec!["listening on 8080".into()],
+                    health: Some(HealthFailed::Check),
                 };
             }
             let mut rows = self.rows.lock().unwrap();

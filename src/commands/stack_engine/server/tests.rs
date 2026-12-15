@@ -1555,6 +1555,7 @@ impl Stack for FlakyStack {
                 key: Some("web".into()),
                 reason: Some("healthcheck failed".into()),
                 lines: vec!["error: Cannot find module".into()],
+                health: Some(bring::HealthFailed::Check),
             };
         }
         ran
@@ -2989,7 +2990,7 @@ mod from_docker {
                 run,
                 events: events.clone(),
                 held_file: Some(ctx.paths.work.join("not-started.json")),
-                owner: "sbx".into(),
+                owner: "machine".into(),
                 retry_ms: 600_000,
             },
         );
@@ -3392,7 +3393,7 @@ mod from_rebind {
         let mut paths = Paths::for_project(&project).unwrap();
         paths.quiet = Some(dir.path().join("shm"));
         std::fs::create_dir_all(&paths.work).unwrap();
-        let ctx = Ctx::new_as(paths, Some("sbx-1".into()));
+        let ctx = Ctx::new_as(paths, Some("machine-1".into()));
         assert!(ctx.machine.is_some());
         let socket = dir.path().join("s.sock");
         let listener = crate::commands::stack_engine::server::http::bind_unix(&socket).unwrap();
@@ -4941,4 +4942,38 @@ mod from_up {
                 .unwrap();
         assert_eq!(on_disk.state, JobState::Done);
     }
+}
+
+// With a machine id, the machine's files go under `<project>/.railway/local/machine`: a `.railway/local` that is a link
+// (a repository could carry one) refuses the start, and otherwise `.railway/local` is kept out of git.
+#[test]
+fn the_machine_files_never_follow_a_link_and_stay_out_of_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("app");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(project.join(".railway")).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, project.join(".railway/local")).unwrap();
+    let refused = machine_dir_is_the_users(&project).unwrap_err();
+    assert!(format!("{refused:#}").contains("is a link"), "{refused:#}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    std::fs::remove_file(project.join(".railway/local")).unwrap();
+    machine_dir_is_the_users(&project).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join(".railway/local/.gitignore")).unwrap(),
+        "*\n"
+    );
+    assert!(project.join(".railway/local/machine").is_dir());
+}
+
+// `railway stack down` with no engine running stops what the last engine left by its Compose project; with no plan
+// ever applied there is nothing to stop and Docker is not asked.
+#[test]
+fn down_without_an_engine_stops_the_project_the_last_engine_left() {
+    assert_eq!(
+        stop_left_args("my-app"),
+        ["compose", "-p", "my-app", "stop"]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(stop_left_containers(dir.path()), Ok(None));
 }

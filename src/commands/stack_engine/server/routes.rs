@@ -19,11 +19,6 @@ pub async fn alive(ctx: &Arc<Ctx>, body: Value, _id: Option<String>) -> Result<R
     Ok(lifetime::alive_route(&core, body).await)
 }
 
-/// `/host`: `{ where, host?, session?, warning? }`; `W/host.json`.
-pub async fn host(ctx: &Arc<Ctx>, body: Value, _id: Option<String>) -> Result<Reply> {
-    Ok(lifetime::host_route(&core(ctx), body).await)
-}
-
 /// The keys of `/state` that state.rs says itself: the lifecycle's own word on them is not taken.
 const STATE_OWN: [&str; 5] = ["manifest", "loop", "clients", "builds", "holds"];
 

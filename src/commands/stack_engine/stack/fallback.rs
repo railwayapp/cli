@@ -24,7 +24,7 @@ use std::path::Path;
 use crate::commands::stack_engine::{
     plan::{LocalPlan, dead_references},
     types::ServiceMode,
-    up::{Rendered, Stack, Wave, WaveOutcome},
+    up::{HealthFailed, Rendered, Stack, Wave, WaveOutcome},
 };
 
 use super::dev_state::{mark_proven, read_dev_state};
@@ -81,9 +81,9 @@ pub async fn fall_back(
         // the same answer (found live: 857 s, two waits of the health check's whole budget). Said, and not tried
         // twice; its dev command is not recorded as rejected for it.
         let dead = dead_references(plan, &name);
-        let said_why = reason.as_deref().unwrap_or("");
-        if !dead.is_empty() && said_why.contains("healthcheck failed") {
-            if !said_why.contains("does not resolve here") {
+        if !dead.is_empty() && out.outcome.health.is_some() {
+            // The follower already named the reference in its reason; otherwise it is said here.
+            if out.outcome.health != Some(HealthFailed::DeadReference) {
                 out.said.push(dead_reference_said(&name, &dead));
             }
             break;
@@ -129,6 +129,7 @@ pub async fn fall_back(
                         "the Compose file could not be made again after its dev command was given up: {error}"
                     )),
                     lines: Vec::new(),
+                    health: None,
                 };
                 break;
             }
@@ -295,12 +296,13 @@ mod tests {
         }
     }
 
-    fn failed(reason: &str) -> WaveOutcome {
+    fn failed(reason: &str, health: Option<HealthFailed>) -> WaveOutcome {
         WaveOutcome {
             ok: false,
             key: Some("api".into()),
             reason: Some(reason.into()),
             lines: vec![],
+            health,
         }
     }
 
@@ -318,11 +320,14 @@ mod tests {
             dir.path(),
             &mut plan,
             &wave(),
-            failed("healthcheck failed"),
+            failed("healthcheck failed", Some(HealthFailed::Check)),
             "2026-12-09T00:00:00.000Z",
         )
         .await;
-        assert_eq!(out.outcome, failed("healthcheck failed"));
+        assert_eq!(
+            out.outcome,
+            failed("healthcheck failed", Some(HealthFailed::Check))
+        );
         assert!(out.rendered.is_none());
         assert_eq!(
             out.said,
@@ -345,15 +350,25 @@ mod tests {
     // command given up as ever; and a health failure without a dead reference is too.
     #[tokio::test]
     async fn only_a_failed_health_check_is_kept_from_the_fall_back_by_a_dead_reference() {
-        for (dead, reason) in [
-            (true, "its dev command exited 1"),
-            (true, "its dev command did not answer in 30 s"),
-            (false, "healthcheck failed"),
+        for (dead, reason, health) in [
+            (true, "its dev command exited 1", None),
+            (true, "its dev command did not answer in 30 s", None),
+            (false, "healthcheck failed", Some(HealthFailed::Check)),
+            // The words alone decide nothing: a reason that mentions a health check, from a failure that is not one.
+            (true, "its dev command exited 1 (healthcheck failed)", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let stack = Waves::default();
             let mut plan = plan(dead);
-            let out = fall_back(&stack, dir.path(), &mut plan, &wave(), failed(reason), "x").await;
+            let out = fall_back(
+                &stack,
+                dir.path(),
+                &mut plan,
+                &wave(),
+                failed(reason, health),
+                "x",
+            )
+            .await;
             assert!(out.outcome.ok, "{reason}");
             assert_eq!(
                 out.said,

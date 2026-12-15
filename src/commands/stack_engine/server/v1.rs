@@ -234,7 +234,6 @@ fn call_of(
         ("GET", ["git"]) => route("/git", read::<GitQuery>(query)?),
         ("GET", ["wait"]) => route("/wait", read::<WaitQuery>(query)?),
         ("GET", ["machine", "alive"]) => route("/alive", json!({})),
-        ("POST", ["machine", "host"]) => route("/host", written),
         ("POST", ["machine", "rebind"]) => route("/rebind", written),
         ("PUT", ["machine", "related"]) => route("/related", written),
         ("POST", ["machine", "adopt-check"]) => route("/adopt-check", written),
@@ -467,7 +466,6 @@ mod tests {
         // Each names the engine's own route for the operation; the earlier spellings are gone.
         for (method, path, route) in [
             ("GET", &["machine", "alive"][..], "\"/alive\""),
-            ("POST", &["machine", "host"], "\"/host\""),
             ("POST", &["machine", "rebind"], "\"/rebind\""),
             ("PUT", &["machine", "related"], "\"/related\""),
             ("POST", &["machine", "adopt-check"], "\"/adopt-check\""),

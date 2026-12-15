@@ -4,10 +4,10 @@
 //! Nothing here is guessed. A machine whose state, environment, network or Docker the engine may treat as its own is
 //! one its caller says so of. Steps that change the machine itself (handing every variable to children, listening
 //! on every address, stopping the machine's Docker, blocking networks) need their own flag AND a machine its
-//! caller states is dedicated to the engine (`--dedicated-machine`, with `--machine-id`). Where the project sits is
-//! never a reason to believe that; it is only a further reason to refuse it ([`path_refuses_dedication`]).
+//! caller states is dedicated to the engine (`--dedicated-machine`, with `--machine-id`). Where the project sits
+//! never changes that.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// The settings of this process.
@@ -26,8 +26,8 @@ pub struct Settings {
     pub pass_environment: bool,
     /// The engine may stop the machine's Docker when the machine is about to stop (`--may-stop-docker`).
     pub may_stop_docker: bool,
-    /// The caller stated that the machine is dedicated to the engine (`--dedicated-machine` with `--machine-id`), and
-    /// the project's place did not refuse it ([`dedicated`]).
+    /// The caller stated that the machine is dedicated to the engine (`--dedicated-machine` with `--machine-id`,
+    /// [`dedicated`]).
     pub dedicated: bool,
     /// This process is the prepare-to-stop of the project, run once by the machine before it stops
     /// (`--prepare-stop`), not an engine.
@@ -58,6 +58,11 @@ pub struct Settings {
     pub records_dir: Option<PathBuf>,
     /// Files outside the project every take also vouches for (`--snapshot-file`).
     pub snapshot_files: Vec<PathBuf>,
+    /// Directories outside the project every take also checks for writes, as data stores (`--snapshot-store`).
+    pub snapshot_stores: Vec<PathBuf>,
+    /// The resolvers containers are given while networks are blocked (`--dns`). Empty: Docker's default, the
+    /// machine's own resolvers.
+    pub dns: Vec<String>,
     /// Where a `--rebind` start writes its record for the caller (`--rebind-record`). `None`: it is not written.
     pub rebind_record: Option<PathBuf>,
     /// As the prepare-to-stop: stop the engine's own writers before the sync (`--quiet-writers`).
@@ -84,32 +89,10 @@ pub fn is_set() -> bool {
     SETTINGS.get().is_some()
 }
 
-/// Whether the machine counts as dedicated to the engine: the caller said so (`--dedicated-machine`), named the
-/// machine (`--machine-id`), and the project's place does not refuse it. Nothing about the machine grants it.
-pub fn dedicated(stated: bool, machine_id: Option<&str>, project: &Path) -> bool {
-    stated
-        && machine_id.is_some_and(|id| !id.trim().is_empty())
-        && !path_refuses_dedication(project)
-}
-
-/// Whether the project's place rules out a dedicated machine even when the caller states one: its parent is not a
-/// real directory (not a link) that belongs to root, as a directory a person made for their own checkouts is. Only
-/// ever a refusal: a parent of root's says nothing in favour (a root user's projects, `/opt`, `/srv` all have one).
-pub fn path_refuses_dedication(project: &Path) -> bool {
-    let Some(parent) = project.parent() else {
-        return true;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        !std::fs::symlink_metadata(parent)
-            .is_ok_and(|found| found.file_type().is_dir() && found.uid() == 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = parent;
-        true
-    }
+/// Whether the machine counts as dedicated to the engine: the caller said so (`--dedicated-machine`) and named the
+/// machine (`--machine-id`). Nothing else decides it: not where the project sits, and nothing about the machine.
+pub fn dedicated(stated: bool, machine_id: Option<&str>) -> bool {
+    stated && machine_id.is_some_and(|id| !id.trim().is_empty())
 }
 
 impl Settings {
@@ -159,37 +142,14 @@ mod tests {
         assert_eq!(asks(&get()), [false; 3]);
     }
 
-    // Where a project sits never makes a machine dedicated: a project under a directory of root's (a root user's
-    // projects, `/opt`, `/srv`) is not one unless the caller states it, with the machine's id.
-    #[cfg(unix)]
+    // Only the stated flag, with the machine's id, makes a machine dedicated; where the project sits neither grants
+    // nor refuses it.
     #[test]
-    fn a_directory_of_roots_grants_nothing_without_the_stated_flag() {
-        let under_root = Path::new("/usr/app");
-        assert!(!path_refuses_dedication(under_root));
-        assert!(!dedicated(false, Some("m-1"), under_root), "no flag");
-        assert!(!dedicated(false, None, under_root), "nothing stated");
-        assert!(!dedicated(true, None, under_root), "no machine id");
-        assert!(
-            !dedicated(true, Some("  "), under_root),
-            "an empty machine id"
-        );
-        assert!(dedicated(true, Some("m-1"), under_root));
-    }
-
-    // The project's place only refuses: a project in a directory of the user's own is never dedicated, stated or not.
-    // Run as root, the temporary directory's parent may be root's: only the refusal of `/` (no parent) is checked.
-    #[test]
-    fn a_users_own_directory_refuses_a_stated_dedication() {
-        assert!(path_refuses_dedication(Path::new("/")));
-        assert!(!dedicated(true, Some("m-1"), Path::new("/")));
-        #[cfg(unix)]
-        if nix::unistd::getuid().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("app");
-        std::fs::create_dir_all(&project).unwrap();
-        assert!(path_refuses_dedication(&project));
-        assert!(!dedicated(true, Some("m-1"), &project));
+    fn only_the_stated_flag_makes_a_machine_dedicated() {
+        assert!(!dedicated(false, Some("m-1")), "no flag");
+        assert!(!dedicated(false, None), "nothing stated");
+        assert!(!dedicated(true, None), "no machine id");
+        assert!(!dedicated(true, Some("  ")), "an empty machine id");
+        assert!(dedicated(true, Some("m-1")));
     }
 }

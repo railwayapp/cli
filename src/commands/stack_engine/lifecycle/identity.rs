@@ -384,6 +384,83 @@ fn process_cwd(pid: i64) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// The file the kernel's lock of a workspace is taken on ([`hold_workspace`]).
+pub const WORKSPACE_HOLD_FILE: &str = "engine.hold";
+
+/// The kernel's exclusive lock (`flock`) on the workspace's [`WORKSPACE_HOLD_FILE`], held while this value lives. The
+/// kernel releases it when the process ends however it ends, so it never names a process that is gone, and no
+/// process has to be recognised by its command line for it to hold.
+#[derive(Debug)]
+pub struct WorkspaceHold(#[allow(dead_code)] std::fs::File);
+
+/// The workspace's lock for this process: `Ok(None)` while another process holds it.
+pub fn hold_workspace(state_dir: &Path) -> std::io::Result<Option<WorkspaceHold>> {
+    use fs2::FileExt as _;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let mut file = open.open(state_dir.join(WORKSPACE_HOLD_FILE))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            // The holder's pid, for [`holds_workspace`]: written only while the lock is held.
+            file.set_len(0)?;
+            file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+            Ok(Some(WorkspaceHold(file)))
+        }
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `pid` is the engine that holds the workspace's lock now: the lock is held (it cannot be taken), and the
+/// file names `pid`, as only the holder writes it. No command line is read.
+pub fn holds_workspace(state_dir: &Path, pid: i64) -> bool {
+    let file = state_dir.join(WORKSPACE_HOLD_FILE);
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let Ok(held) = open.open(&file) else {
+        return false;
+    };
+    if held.try_lock_shared().is_ok() {
+        // Nobody holds it: no engine runs. Let go at once (dropping the file would too).
+        let _ = fs2::FileExt::unlock(&held);
+        return false;
+    }
+    std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        == Some(pid)
+}
+
+/// [`hold_workspace`], asked again every 100 ms for up to `wait`: an engine told to go (a replaced binary's) lets go
+/// of it as it ends. `Ok(None)`: another process still holds it.
+pub async fn hold_workspace_within(
+    state_dir: &Path,
+    wait: Duration,
+) -> std::io::Result<Option<WorkspaceHold>> {
+    let began = std::time::Instant::now();
+    loop {
+        if let Some(hold) = hold_workspace(state_dir)? {
+            return Ok(Some(hold));
+        }
+        if began.elapsed() >= wait {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// What `take_daemon_lock` asks of the machine.
 pub struct LockDeps<'a> {
     pub alive: Box<dyn Fn(i64) -> bool + Send + Sync + 'a>,
@@ -660,6 +737,41 @@ mod tests {
             settle_ms: 10,
             go_ms: 200,
         }
+    }
+
+    // The workspace's lock holds against a live engine with no stand-in for recognising one: while one open file
+    // holds it (an engine), no other can take it; once that one lets go (the engine ended), the next takes it. Two
+    // opens of one file are as separate as two processes to the kernel's lock.
+    #[tokio::test]
+    async fn the_workspace_lock_holds_against_a_live_engine() {
+        let s = scratch();
+        std::fs::create_dir_all(&s.state).unwrap();
+        let first = hold_workspace(&s.state)
+            .unwrap()
+            .expect("the first takes it");
+        assert!(
+            hold_workspace(&s.state).unwrap().is_none(),
+            "a second is refused"
+        );
+        assert!(
+            hold_workspace_within(&s.state, Duration::from_millis(300))
+                .await
+                .unwrap()
+                .is_none(),
+            "and stays refused while the first lives"
+        );
+        let me = i64::from(std::process::id());
+        assert!(
+            holds_workspace(&s.state, me),
+            "the holder is recognised by the lock"
+        );
+        assert!(!holds_workspace(&s.state, me + 1), "no other process is");
+        drop(first);
+        assert!(!holds_workspace(&s.state, me), "nor a holder that let go");
+        assert!(
+            hold_workspace(&s.state).unwrap().is_some(),
+            "taken once it is let go"
+        );
     }
 
     // One daemon per workspace: of two that start at once exactly one holds the lock; a live holder from this code

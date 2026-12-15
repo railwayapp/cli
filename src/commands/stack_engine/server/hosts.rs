@@ -518,9 +518,6 @@ impl run::RunHost for CtxHost<'_> {
     fn state_dir(&self) -> &Path {
         &self.0.paths.work
     }
-    fn has_machine_id(&self) -> bool {
-        self.0.machine.is_some()
-    }
     fn applied(&self) -> u64 {
         self.0.dev.applied.load(Ordering::SeqCst)
     }

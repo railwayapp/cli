@@ -38,11 +38,6 @@ const WHOLE_LEAST_MS: u64 = 2_000;
 /// The most the engine's stop may take of the prepare's time.
 const ENGINE_MOST_MS: u64 = 8_000;
 
-/// Whether this process is the platform's prepare.
-pub fn is_prepare() -> bool {
-    super::super::base::settings::get().prepare_stop
-}
-
 /// Each step's limit, and the whole prepare's (`None`: [`TEARDOWN_BUDGET_MS`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
@@ -172,10 +167,9 @@ fn secs1(ms: f64) -> String {
 
 /// SIGSTOP the status refresher and the daemon by their own files' pids. What was stopped, by name.
 pub fn quiet_own_writers(
-    root: &Path,
+    local: &Path,
     kill: &dyn Fn(i32, nix::sys::signal::Signal) -> bool,
 ) -> Vec<String> {
-    let local = root.join(".railway").join("local");
     let me = std::process::id() as i32;
     let pid_in = |file: PathBuf, read: &dyn Fn(&str) -> Option<i64>| -> Option<i32> {
         let text = std::fs::read_to_string(file).ok()?;
@@ -186,7 +180,7 @@ pub fn quiet_own_writers(
         text.split('\n').next()?.trim().parse().ok()
     });
     let daemon = pid_in(
-        crate::commands::stack_engine::base::paths::record_file(&local),
+        crate::commands::stack_engine::base::paths::record_file(local),
         &|text| {
             serde_json::from_str::<serde_json::Value>(text)
                 .ok()?
@@ -204,10 +198,10 @@ pub fn quiet_own_writers(
     stopped
 }
 
-/// Sends `signal` to `pid` only when it is this program's own `stack serve` process: a pid read from a file in the
-/// project may name any process of the person's.
-fn stop_if_engine(pid: i32, signal: nix::sys::signal::Signal) -> bool {
-    super::lifetime::looks_serve(i64::from(pid))
+/// Sends `signal` to `pid` only when it is the engine that holds this workspace's lock (`identity::holds_workspace`):
+/// a pid read from a file in the project may name any process of the person's.
+fn stop_if_engine(state_dir: &Path, pid: i32, signal: nix::sys::signal::Signal) -> bool {
+    super::identity::holds_workspace(state_dir, i64::from(pid))
         && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).is_ok()
 }
 
@@ -342,9 +336,11 @@ pub struct Deps {
     pub snapshot: Option<SnapshotFn>,
     /// The program run for the sync steps (`sync`).
     pub sync: Option<String>,
+    /// The engine's state directory (`None`: where this process's flags put it, `base::paths::state_dir`).
+    pub state_dir: Option<PathBuf>,
     /// Whether the machine may be stopped (`None`: `--may-stop-docker` on a dedicated machine). The quiet step and the
     /// engine's stop run only in one.
-    pub has_machine_id: Option<bool>,
+    pub may_stop_docker: Option<bool>,
     /// Whether the quiet step is asked for (`None`: `--quiet-writers`).
     pub quiet_writers: Option<bool>,
     /// Whether step 5 is asked for (`None`: `--stop-docker`).
@@ -504,12 +500,21 @@ impl<'a> Prepare<'a> {
         }
     }
 
-    /// Whether the prepare runs in a machine: it knows its machine's id, and the machine is one by its layout.
-    fn has_machine_id(&self) -> bool {
+    /// The engine's state directory, where its flags put it (`--state-in-project`).
+    fn state_dir(&self) -> PathBuf {
+        self.deps
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| super::super::base::paths::state_dir(self.root))
+    }
+
+    /// Whether the prepare may stop parts of the machine (its writers, its Docker): it knows its machine's id, and the
+    /// engine was started with `--may-stop-docker` on a dedicated machine.
+    fn may_stop_docker(&self) -> bool {
         self.record.machine_id.is_some()
             && self
                 .deps
-                .has_machine_id
+                .may_stop_docker
                 .unwrap_or_else(|| super::super::base::settings::get().stops_docker())
     }
 
@@ -547,7 +552,7 @@ impl<'a> Prepare<'a> {
     /// 1. The snapshot, in an index of its own.
     async fn snapshot(&mut self) {
         let began = Instant::now();
-        let state_dir = self.root.join(".railway").join("local").join("workspace");
+        let state_dir = self.state_dir().join("workspace");
         self.record.generation = std::fs::read_to_string(state_dir.join("workspace.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -643,12 +648,15 @@ impl<'a> Prepare<'a> {
 
     /// With `--quiet-writers`: the engine's own writers of the root are stopped before the sync. Only in a machine.
     fn quiet_own_writers(&mut self) {
-        if !(self.deps.quiet_writers.unwrap_or_else(seal_quiet_asked)) || !self.has_machine_id() {
+        if !(self.deps.quiet_writers.unwrap_or_else(seal_quiet_asked)) || !self.may_stop_docker() {
             return;
         }
         let quieted = match &self.deps.quiet_own_writers {
             Some(quiet) => quiet(self.root),
-            None => quiet_own_writers(self.root, &stop_if_engine),
+            None => {
+                let state = self.state_dir();
+                quiet_own_writers(&state, &|pid, signal| stop_if_engine(&state, pid, signal))
+            }
         };
         if !quieted.is_empty() {
             self.record.quieted = Some(quieted);
@@ -774,7 +782,7 @@ impl<'a> Prepare<'a> {
     /// Step 5, with `--stop-docker`: the engine stopped, last, and the disk synced once more.
     /// Only in a machine: Docker's engine on a person's machine is never stopped from here.
     async fn stop_engine(&mut self) {
-        if !(self.deps.stop_docker.unwrap_or_else(stop_engine_asked)) || !self.has_machine_id() {
+        if !(self.deps.stop_docker.unwrap_or_else(stop_engine_asked)) || !self.may_stop_docker() {
             return;
         }
         let left = self.left_ms(ENGINE_MOST_MS, 1000);
@@ -884,16 +892,48 @@ fn whole_failure(ran: Result<i32, ()>, said: &str, stderr: &str, left_ms: i64) -
 
 use super::super::git::sh_quote as quote;
 
-/// The flags this engine was started with that its prepare needs too: who the machine is, and leave to stop its
-/// Docker.
+/// The flags this engine was started with that its prepare needs too: who the machine is, whether it is dedicated,
+/// where the state and the caller's records are, leave to stop its Docker, and which of the prepare's own steps were
+/// asked for.
 fn settings_flags(machine_id: &str) -> String {
-    let settings = super::super::base::settings::get();
+    flags_of(&super::super::base::settings::get(), machine_id)
+}
+
+/// [`settings_flags`] for the settings given.
+fn flags_of(settings: &super::super::base::settings::Settings, machine_id: &str) -> String {
     let mut flags = String::new();
     if !machine_id.is_empty() {
         flags.push_str(&format!(" --machine-id {}", quote(machine_id)));
     }
+    if settings.dedicated {
+        flags.push_str(" --dedicated-machine");
+    }
+    if settings.state_in_project {
+        flags.push_str(" --state-in-project");
+    }
+    if let Some(dir) = &settings.records_dir {
+        flags.push_str(&format!(" --records-dir {}", quote(&dir.to_string_lossy())));
+    }
+    for file in &settings.snapshot_files {
+        flags.push_str(&format!(
+            " --snapshot-file {}",
+            quote(&file.to_string_lossy())
+        ));
+    }
+    for store in &settings.snapshot_stores {
+        flags.push_str(&format!(
+            " --snapshot-store {}",
+            quote(&store.to_string_lossy())
+        ));
+    }
     if settings.may_stop_docker {
         flags.push_str(" --may-stop-docker");
+    }
+    if settings.stop_docker {
+        flags.push_str(" --stop-docker");
+    }
+    if settings.quiet_writers {
+        flags.push_str(" --quiet-writers");
     }
     if let Some(secs) = settings.prepare_stop_deadline_secs {
         flags.push_str(&format!(" --deadline-secs {secs}"));
@@ -901,21 +941,22 @@ fn settings_flags(machine_id: &str) -> String {
     flags
 }
 
-/// The file the platform runs: this binary as the prepare, on the workspace at `root`. `sh`,
-/// because that is all the caller promises. The machine's id rides in the file.
+/// The file the machine runs: this binary as the prepare, on the workspace at `root`, with the engine's own flags
+/// ([`settings_flags`]) and any the caller adds when it runs the file (`"$@"`). `sh`, because that is all the caller
+/// promises. The machine's id rides in the file.
 pub fn pre_teardown_script(root: &Path, machine_id: &str, exe: &Path) -> String {
     [
         "#!/bin/sh".to_string(),
         "# Written by the Railway CLI (railway stack serve), to be run before this machine stops: the work in progress".into(),
         "# is committed, workload containers are removed, the disk is synced. Best effort; what was done is in".into(),
         "# the project's state, .railway/local/machine/teardown.json.".into(),
-        format!("exec {} stack serve --dir {} --prepare-stop{}", quote(&exe.to_string_lossy()), quote(&root.to_string_lossy()), settings_flags(machine_id)),
+        format!("exec {} stack serve --dir {} --prepare-stop{} \"$@\"", quote(&exe.to_string_lossy()), quote(&root.to_string_lossy()), settings_flags(machine_id)),
         String::new(),
     ]
     .join("\n")
 }
 
-/// Writes the platform's file for the workspace at `root` (and step 4's shell beside the
+/// Writes the machine's prepare-to-stop file for the workspace at `root` (and step 4's shell beside the
 /// record when given, rewritten only when it changed). False, changing nothing more, where it cannot.
 pub fn install_teardown_prepare(
     root: &Path,
@@ -942,15 +983,10 @@ pub fn install_teardown_prepare(
 }
 
 /// The shell step 4 runs in a machine: the client's own manifest shell for a capture of this
-/// machine, its workspace and its stores (the plan's mounts and Docker's volumes), written to this take's own file.
+/// machine, its workspace and its stores (the plan's mounts and each `--snapshot-store`), written to this take's own
+/// file.
 pub fn capture_whole_shell(root: &Path, slug: &str, machine_id: &str, mounts: &[String]) -> String {
-    let mut stores: Vec<String> = vec![];
-    for mount in mounts {
-        if !stores.contains(mount) {
-            stores.push(mount.clone());
-        }
-    }
-    stores.extend(super::super::git::docker_volumes());
+    let stores = super::super::git::take_stores(mounts.iter().cloned());
     let _ = slug;
     let vouched = super::super::git::vouched_for(root, "capture", &stores);
     let own = capture_manifest_file(root, machine_id);
@@ -1012,7 +1048,7 @@ pub async fn run_as_prepare(root: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     //! The teardown prepare never refuses and never hangs; its last step writes the capture's own manifest; it stops
-    //! the engine last; and the Docker-free half of the prepare as the platform runs it.
+    //! the engine last; and the Docker-free half of the prepare as a machine runs it.
     use super::super::testkit::{git, scratch};
     use super::*;
     use std::sync::Mutex;
@@ -1029,10 +1065,11 @@ mod tests {
         })
     }
 
-    fn base(_s: &super::super::testkit::Scratch) -> Deps {
+    fn base(s: &super::super::testkit::Scratch) -> Deps {
         Deps {
             remove_containers: Some(removed_ok()),
-            has_machine_id: Some(true),
+            state_dir: Some(s.root.join(".railway/local")),
+            may_stop_docker: Some(true),
             ..Default::default()
         }
     }
@@ -1147,7 +1184,7 @@ mod tests {
         drop(s);
     }
 
-    // The Docker-free half of "the teardown prepare, as the platform runs it": the work in progress is a commit the
+    // The Docker-free half of the teardown prepare, as a machine runs it: the work in progress is a commit the
     // capture holds (a secret-named file left out), parent HEAD, by an index of its own while the daemon's is
     // locked; the user's index and tree as they were; the record; installing again changes nothing.
     #[tokio::test]
@@ -1169,7 +1206,7 @@ mod tests {
             &s.root,
             Limits::default(),
             Deps {
-                machine_id: Some("sbx-1".into()),
+                machine_id: Some("machine-1".into()),
                 ..base(&s)
             },
         )
@@ -1216,7 +1253,7 @@ mod tests {
             ),
             (
                 true,
-                Some("sbx-1"),
+                Some("machine-1"),
                 Some("work-1"),
                 Some(7),
                 Some(vec![".env".to_string()])
@@ -1233,7 +1270,7 @@ mod tests {
             &s.root,
             &file,
             None,
-            "sbx-1",
+            "machine-1",
             Path::new("/usr/local/bin/railway")
         ));
         use std::os::unix::fs::PermissionsExt;
@@ -1247,7 +1284,7 @@ mod tests {
             &s.root,
             &file,
             None,
-            "sbx-1",
+            "machine-1",
             Path::new("/usr/local/bin/railway")
         ));
         assert_eq!(
@@ -1256,11 +1293,11 @@ mod tests {
         );
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
-            text.contains("--machine-id 'sbx-1'")
+            text.contains("--machine-id 'machine-1'")
                 && text.contains(&format!("--dir '{}'", s.root.display())),
             "{text}"
         );
-        assert!(!pre_teardown_script(&s.root, "", Path::new("/x")).contains("sbx-1"));
+        assert!(!pre_teardown_script(&s.root, "", Path::new("/x")).contains("machine-1"));
     }
 
     const LIMITS: Limits = Limits {
@@ -1283,7 +1320,7 @@ mod tests {
     impl Capture {
         fn new() -> Self {
             let s = scratch();
-            let manifest = capture_manifest_file(&s.root, "sbx-1");
+            let manifest = capture_manifest_file(&s.root, "machine-1");
             let old = saved_manifest_file(&s.root);
             let saves_own = PathBuf::from(format!("{}.save.0123456789ab", old.display()));
             let file = s.dir.join("etc/pre-teardown");
@@ -1298,21 +1335,21 @@ mod tests {
         /// The daemon's shell for the `whole` step.
         fn shell(&self, script: &str) -> bool {
             let exe = Path::new("/usr/local/bin/railway");
-            install_teardown_prepare(&self.s.root, &self.file, Some(script), "sbx-1", exe)
+            install_teardown_prepare(&self.s.root, &self.file, Some(script), "machine-1", exe)
         }
         /// A shell that writes this take's manifest and ends well.
         fn writes(&self) -> String {
             let m = self.manifest.display();
-            format!("echo \"save sbx-1 capture\" > '{m}'; echo waited_s=1; echo whole_ms=3\n")
+            format!("echo \"save machine-1 capture\" > '{m}'; echo waited_s=1; echo whole_ms=3\n")
         }
         /// Earlier manifests on the disk, then the prepare, told the machine.
         async fn run(&self, limits: Limits, deps: Deps) -> TeardownRecord {
             std::fs::create_dir_all(self.manifest.parent().unwrap()).unwrap();
             std::fs::write(&self.manifest, "save old capture\n").unwrap();
             std::fs::write(&self.old, "save old automatic\n").unwrap();
-            std::fs::write(&self.saves_own, "save sbx-1 automatic\n").unwrap();
+            std::fs::write(&self.saves_own, "save machine-1 automatic\n").unwrap();
             let deps = Deps {
-                machine_id: Some("sbx-1".into()),
+                machine_id: Some("machine-1".into()),
                 ..deps
             };
             teardown_prepare(&self.s.root, limits, deps).await
@@ -1335,12 +1372,15 @@ mod tests {
         assert!(c.shell(&c.writes()));
         assert!(teardown_whole_file(&c.s.root).exists());
         let installed = std::fs::read_to_string(&c.file).unwrap();
-        assert!(installed.contains("--machine-id 'sbx-1'"), "{installed}");
+        assert!(
+            installed.contains("--machine-id 'machine-1'"),
+            "{installed}"
+        );
         let whole = c.run(LIMITS, base(&c.s)).await;
         assert_eq!(
             (whole.machine_id.as_deref(), steps(&whole).join(" ")),
             (
-                Some("sbx-1"),
+                Some("machine-1"),
                 "snapshot:true containers:true sync:true whole:true".to_string()
             )
         );
@@ -1348,8 +1388,8 @@ mod tests {
         assert_eq!(
             (read(&c.manifest), read(&c.saves_own)),
             (
-                "save sbx-1 capture\n".into(),
-                "save sbx-1 automatic\n".into()
+                "save machine-1 capture\n".into(),
+                "save machine-1 automatic\n".into()
             )
         );
         assert!(!PathBuf::from(format!("{}.capture.unknown", c.old.display())).exists());
@@ -1400,7 +1440,7 @@ mod tests {
         let at = PathBuf::from(format!("{m}.at"));
         for script in [
             "echo \"whole=moving /work/app/x\"; exit 47\n".to_string(),
-            format!("echo \"save sbx-1 capture\" > '{m}'; exit 3\n"),
+            format!("echo \"save machine-1 capture\" > '{m}'; exit 3\n"),
             "echo waited_s=1\n".to_string(),
         ] {
             c.shell(&script);
@@ -1461,7 +1501,7 @@ mod tests {
         let with_stop =
             |stop: Arc<dyn Fn(Duration) -> Result<Said, LifecycleError> + Send + Sync>,
              asked: bool| Deps {
-                machine_id: Some("sbx-e".into()),
+                machine_id: Some("machine-e".into()),
                 stop_engine: Some(stop),
                 stop_docker: Some(asked),
                 ..base(&s)
@@ -1693,15 +1733,55 @@ mod tests {
         );
     }
 
+    // The prepare-to-stop script carries every setting the prepare acts on, so a step the engine was started for
+    // (stopping Docker, quieting its writers) can run through it, and the prepare finds the engine's state and records
+    // where the engine keeps them. The caller may add flags of its own when it runs the file.
+    #[test]
+    fn the_prepare_script_carries_every_setting_the_prepare_needs() {
+        let settings = super::super::super::base::settings::Settings {
+            dedicated: true,
+            state_in_project: true,
+            records_dir: Some(PathBuf::from("/records dir")),
+            snapshot_files: vec![PathBuf::from("/etc/app.conf")],
+            snapshot_stores: vec![PathBuf::from("/data")],
+            may_stop_docker: true,
+            stop_docker: true,
+            quiet_writers: true,
+            prepare_stop_deadline_secs: Some(20),
+            ..Default::default()
+        };
+        let flags = flags_of(&settings, "m-1");
+        for want in [
+            " --machine-id 'm-1'",
+            " --dedicated-machine",
+            " --state-in-project",
+            " --records-dir '/records dir'",
+            " --snapshot-file '/etc/app.conf'",
+            " --snapshot-store '/data'",
+            " --may-stop-docker",
+            " --stop-docker",
+            " --quiet-writers",
+            " --deadline-secs 20",
+        ] {
+            assert!(flags.contains(want), "{want} is not in {flags}");
+        }
+        assert_eq!(flags_of(&Default::default(), ""), "");
+        let script = pre_teardown_script(Path::new("/w/app"), "m-1", Path::new("/bin/railway"));
+        assert!(
+            script.trim_end().ends_with(r#" "$@""#),
+            "the caller's own flags are passed on: {script}"
+        );
+    }
+
     #[test]
     fn quiet_stops_the_refresher_and_the_daemon_by_their_files() {
         let s = scratch();
         let local = s.root.join(".railway/local");
         std::fs::create_dir_all(&local).unwrap();
-        std::fs::write(local.join("feed.pid"), "4242\nsbx\n").unwrap();
+        std::fs::write(local.join("feed.pid"), "4242\nmachine\n").unwrap();
         std::fs::write(local.join("engine.json"), r#"{"pid":4343}"#).unwrap();
         let sent = Mutex::new(vec![]);
-        let stopped = quiet_own_writers(&s.root, &|pid, signal| {
+        let stopped = quiet_own_writers(&local, &|pid, signal| {
             sent.lock().unwrap().push((pid, signal));
             true
         });
@@ -1724,7 +1804,21 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = i32::try_from(other.id()).unwrap();
-        assert!(!stop_if_engine(pid, nix::sys::signal::Signal::SIGSTOP));
+        // A workspace no engine holds, and one held by this test (another process than `pid`).
+        let state = tempfile::tempdir().unwrap();
+        assert!(!stop_if_engine(
+            state.path(),
+            pid,
+            nix::sys::signal::Signal::SIGSTOP
+        ));
+        let _held = super::super::identity::hold_workspace(state.path())
+            .unwrap()
+            .unwrap();
+        assert!(!stop_if_engine(
+            state.path(),
+            pid,
+            nix::sys::signal::Signal::SIGSTOP
+        ));
         let stat = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()

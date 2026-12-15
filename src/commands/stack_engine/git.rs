@@ -713,70 +713,36 @@ pub fn whole_file(project: &Path) -> String {
         .into_owned()
 }
 
-/// The name every manifest of `file`'s family begins with: `file` without its `.<kind>.<token>`.
-fn whole_of(file: &str) -> String {
-    for kind in [".save.", ".clone.", ".capture."] {
-        if let Some(at) = file.rfind(kind) {
-            return file[..at].to_string();
-        }
+/// The file name every take's manifest begins with ([`whole_file`]).
+const WHOLE_NAME: &str = "template-whole";
+
+/// The base every manifest of `file`'s family begins with, when `file` is one of the engine's own manifest names:
+/// `<dir>/template-whole` itself, or `<dir>/template-whole.<save|clone|capture>.<letters and digits>`. Only the file
+/// name is read, so nothing in the directories above it (a project under `site.save.d`) is taken for a suffix.
+/// `None`: `file` is not one of those names.
+fn whole_of(file: &str) -> Option<String> {
+    let (dir, name) = file.rsplit_once('/')?;
+    if name == WHOLE_NAME {
+        return Some(file.to_string());
     }
-    file.to_string()
+    let rest = name.strip_prefix(WHOLE_NAME)?.strip_prefix('.')?;
+    let (kind, token) = rest.split_once('.')?;
+    let known = ["save", "clone", "capture"].contains(&kind);
+    let clean = !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric());
+    (known && clean).then(|| format!("{dir}/{WHOLE_NAME}"))
 }
 
-/// Where Docker keeps its volumes on this machine, as Docker says (`docker info`, its root directory's `volumes`):
-/// asked once, 5 s at most. `None`: Docker did not say.
-pub fn docker_volumes() -> Option<String> {
-    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    ASKED
-        .get_or_init(|| {
-            let mut docker = super::base::launch::std_command("docker", &[], &[]);
-            docker.args(["info", "--format", "{{.DockerRootDir}}"]);
-            match super::base::launch::run_within(docker, Some(Duration::from_secs(5))) {
-                super::base::launch::Ended::Exited {
-                    status: 0, stdout, ..
-                } => {
-                    let root = stdout.trim();
-                    (root.starts_with('/') && !root.contains('\n'))
-                        .then(|| format!("{}/volumes", root.trim_end_matches('/')))
-                }
-                _ => None,
-            }
-        })
-        .clone()
-}
 /// The length of one look for a still disk under a seal, in seconds.
 pub const TAKE_STILL_S: f64 = 0.2;
 
-/// The user's home directory, as the operating system says it. `None`: there is none.
-fn home() -> Option<PathBuf> {
-    dirs::home_dir().filter(|h| h.is_absolute())
-}
-
-/// The login files of the user's home vouched as files, and each file the engine was started to vouch for too
-/// (`--snapshot-file`).
+/// The files outside the project every take also vouches for: only those the engine was started to vouch for
+/// (`--snapshot-file`). Nothing else outside the project is read.
 pub fn home_files(_project: &Path) -> Vec<String> {
-    let mut files: Vec<String> = home()
-        .map(|home| {
-            [".profile", ".bash_profile", ".bash_login"]
-                .iter()
-                .map(|name| home.join(name).to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    files.extend(
-        super::base::settings::get()
-            .snapshot_files
-            .iter()
-            .map(|f| f.to_string_lossy().into_owned()),
-    );
-    files
-}
-
-/// The live-writer class, named in the manifest as checked at start: the home's cache.
-pub fn home_live() -> Vec<String> {
-    home()
-        .map(|home| vec![home.join(".cache").to_string_lossy().into_owned()])
-        .unwrap_or_default()
+    super::base::settings::get()
+        .snapshot_files
+        .iter()
+        .map(|f| f.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// One take of this disk that seals.
@@ -896,7 +862,7 @@ fn whole_lib(file: &str) -> String {
 }
 
 /// JS `String(number)` for the look's length (`0.2`, `1`).
-/// Shell for a take, run last before the platform's capture: wait for the vouched trees
+/// Shell for a take, run last before the caller's capture: wait for the vouched trees
 /// and stores to stand still, mark, `sync`, write the manifest (first line `save <machine id> <kind>`), close it
 /// with its own SHA-256, `sync` again. Prints `waited_s=`, `<step>_ms=`, `whole_ms=`; `whole=moving <file>`
 /// and exit 47 when the disk never stood still within `wait_s`.
@@ -919,7 +885,9 @@ pub fn whole_write_shell(
     let still = js::number_string(still);
     let mut parts = vec![
         whole_lib(file),
-        r#"mkdir -p "$(dirname "$M")"; W0=$(date +%s)"#.to_string(),
+        // The manifest's directory and the two above it (`.railway/local/machine`) are never followed as links: one a
+        // repository planted would send the take's files outside the project.
+        r#"d=$(dirname "$M"); for x in "$d" "$(dirname "$d")" "$(dirname "$(dirname "$d")")"; do [ -L "$x" ] && { echo "whole=link $x"; exit 1; }; done; mkdir -p "$d"; W0=$(date +%s)"#.to_string(),
         format!(
             r#"while :; do touch "$M.mark"; sleep {still}; moved=$(for t in {all}; do wnew "$t" "$M.mark"; done | head -1); [ -z "$moved" ] && break; [ $(( $(date +%s) - W0 )) -ge {wait_s} ] && {{ rm -f "$M.mark"; echo "whole=moving $moved"; exit 47; }}; done"#
         ),
@@ -948,9 +916,6 @@ pub fn whole_write_shell(
             quoted(&vouched.stores)
         ));
     }
-    for path in home_live() {
-        parts.push(format!(r#"  echo "checked-at-start {path}""#));
-    }
     parts.extend([
         r#"  awk '$1 <= 2096128 { sub(/^[0-9]+ /, ""); print }' "$M.walk" | sort -rn | head -200 | cut -d' ' -f2- | whash; rm -f "$M.walk""#.to_string(),
         r#"  echo "hash_ms=$(wms $T)" >&3; T=$(wt)"#.to_string(),
@@ -965,10 +930,17 @@ pub fn whole_write_shell(
 
 /// The check both sides share.
 fn whole_test(file: &str) -> String {
-    let w = sh_word(&whole_of(file));
+    let base = whole_of(file);
+    let w = sh_word(base.as_deref().unwrap_or(file));
+    let others = match base {
+        Some(_) => format!(
+            r#"wothers() {{ o=$(ls {w} {w}.save.* {w}.clone.* {w}.capture.* 2>/dev/null | grep -vxF -- "$M" | grep -v '\.at$' | sed 's|.*/||' | head -3 | tr '\n' ' '); [ -z "$o" ] || printf '; another take is on it (%s), which vouches for nothing here' "${{o% }}"; }}"#
+        ),
+        None => "wothers() { :; }".to_string(),
+    };
     [
         whole_lib(file),
-        format!(r#"wothers() {{ o=$(ls {w} {w}.save.* {w}.clone.* {w}.capture.* 2>/dev/null | grep -vxF -- "$M" | grep -v '\.at$' | sed 's|.*/||' | head -3 | tr '\n' ' '); [ -z "$o" ] || printf '; another take is on it (%s), which vouches for nothing here' "${{o% }}"; }}"#),
+        others,
         "whole_closed() {".to_string(),
         format!(r#"  [ -s "$M" ] && [ -e "$M.at" ] || {{ if [ "$M" = {w} ]; then echo "it holds no manifest of a save"; else echo "the manifest of this take is not on the disk ($(basename "$M"))$(wothers)"; fi; return 1; }}"#),
         r#"  [ "$(tail -n 1 "$M")" = "end $(sed '$d' "$M" | $WSUM | cut -d' ' -f1)" ] || { echo "the save's manifest is itself cut short"; return 1; }"#.to_string(),
@@ -993,7 +965,7 @@ fn whole_test(file: &str) -> String {
     .join("\n")
 }
 
-/// Shell run in the SOURCE once the platform acknowledged the capture: `whole=ok`, or
+/// Shell run in the SOURCE once the caller acknowledged the capture: `whole=ok`, or
 /// `whole=<why>` and exit 48. The take's manifest and mark are removed whatever the answer.
 pub fn whole_after_shell(slug: &str, vouched: &Vouched, file: &str) -> String {
     let ran = if vouched.stores.is_empty() {
@@ -1011,11 +983,15 @@ pub fn whole_after_shell(slug: &str, vouched: &Vouched, file: &str) -> String {
 }
 
 /// Every take's manifest on the disk but this one's: a clone that is vouched for keeps none of
-/// its source's other takes, which vouch for nothing here.
+/// its source's other takes, which vouch for nothing here. Only the engine's own manifest names, beside `file`, are
+/// ever removed ([`whole_of`]): a `file` that is not one of them removes nothing.
 fn others_removed(file: &str) -> String {
-    let w = sh_word(&whole_of(file));
+    let Some(base) = whole_of(file) else {
+        return ":".to_string();
+    };
+    let w = sh_word(&base);
     format!(
-        r#"for o in {w} {w}.at {w}.save.* {w}.clone.* {w}.capture.*; do case "$o" in "$M"|"$M.at") ;; *) rm -f "$o" ;; esac; done"#
+        r#"for o in {w} {w}.at {w}.save.* {w}.clone.* {w}.capture.*; do case "$o" in "$M"|"$M.at") ;; *) [ -f "$o" ] && [ ! -L "$o" ] && rm -f "$o" ;; esac; done"#
     )
 }
 
@@ -1310,16 +1286,21 @@ pub async fn check_take(
     take_checked(&run_take_shell(&shell, Duration::from_secs(120)).await)
 }
 
-/// The stores a take vouches for when the asker names none: every mounted directory of the plan's volumes,
-/// then Docker's volume directory, as Docker says it ([`docker_volumes`]).
+/// The stores a take vouches for when the asker names none: every mounted directory of the plan's volumes, then
+/// each directory the engine was started to vouch for (`--snapshot-store`). Nothing else outside the project is
+/// walked: Docker's own volume directory only when a flag names it.
 pub fn take_stores(host_paths: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = Vec::new();
-    for path in host_paths {
+    let named = super::base::settings::get()
+        .snapshot_stores
+        .iter()
+        .map(|store| store.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    for path in host_paths.into_iter().chain(named) {
         if !seen.contains(&path) {
             seen.push(path);
         }
     }
-    seen.extend(docker_volumes());
     seen
 }
 
