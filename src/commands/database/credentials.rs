@@ -39,7 +39,7 @@ pub(crate) const NO_READ_ONLY_CREDENTIAL: &str = "This database has no read-only
 /// Show the read-only credential, add it, or regenerate its password
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway postgres credentials --service postgres --read-only\n  railway postgres credentials --service postgres --read-only --json\n  railway postgres credentials --service postgres --read-only --reset --yes\n\nAutomation notes:\n  Only the read-only credential is managed here for now, so --read-only is required. The database's own credentials are among its variables (`railway variable list`).\n  --reset restarts the database (a high-availability cluster one member at a time, after the command returns). Non-interactive runs must pass --yes.\n  `railway postgres credentials` prints a password. Avoid sharing command output."
+    after_help = "Examples:\n\n  railway postgres credentials --service postgres --read-only\n  railway postgres credentials --service postgres --read-only --json\n  railway postgres credentials --service postgres --read-only --reset --yes\n  railway connect postgres --read-only\n\nAutomation notes:\n  Only the read-only credential is managed here for now, so --read-only is required. The database's own credentials are among its variables (`railway variable list`).\n  --reset restarts the database (a high-availability cluster one member at a time, after the command returns). Non-interactive runs must pass --yes.\n  `railway postgres credentials` prints a password. Avoid sharing command output."
 )]
 pub struct Args {
     /// Use the read-only credential, which can read every table and change nothing. With --reset, add it or regenerate its password.

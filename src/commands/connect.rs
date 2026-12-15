@@ -6,6 +6,10 @@ use tokio::process::Command;
 use url::Url;
 use which::which;
 
+use crate::commands::database::credentials::{
+    NO_READ_ONLY_CREDENTIAL, READ_ONLY_DATABASE_PUBLIC_URL, READ_ONLY_DATABASE_URL,
+    ReadOnlyCredential,
+};
 use crate::commands::ssh::{
     PortForward, ensure_ssh_key, get_service_instance_id, spawn_native_ssh_forward,
 };
@@ -24,7 +28,7 @@ use super::*;
 /// Connect to a database's shell (psql for Postgres, mongosh for MongoDB, etc.)
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway connect postgres\n  railway connect redis --environment production\n  railway connect postgres --tunnel-only\n\nAutomation notes:\n  Non-interactive runs must pass the database service name.\n  The local database client must be installed before connecting.\n  --tunnel-only skips the client and just opens the tunnel, for pointing\n  external tools (TablePlus, DBeaver, pgAdmin, ...) at a private database."
+    after_help = "Examples:\n\n  railway connect postgres\n  railway connect redis --environment production\n  railway connect postgres --tunnel-only\n  railway connect postgres --read-only\n\nAutomation notes:\n  Non-interactive runs must pass the database service name.\n  The local database client must be installed before connecting.\n  --tunnel-only skips the client and just opens the tunnel, for pointing\n  external tools (TablePlus, DBeaver, pgAdmin, ...) at a private database."
 )]
 pub struct Args {
     /// The name of the database to connect to
@@ -57,6 +61,12 @@ pub struct Args {
     /// Local port to bind for the SSH tunnel (defaults to an ephemeral port).
     #[clap(short = 'P', long)]
     port: Option<u16>,
+
+    /// Connect with the database's read-only credential, which can read every
+    /// table and change nothing. PostgreSQL only for now; add the credential
+    /// with `railway postgres credentials --read-only --reset`.
+    #[clap(long)]
+    read_only: bool,
 }
 
 impl Display for ProjectProjectServicesEdgesNode {
@@ -152,6 +162,12 @@ pub async fn command(args: Args) -> Result<()> {
             })
     };
     if let Some(db_type) = database_type {
+        let variables = if args.read_only {
+            read_only_variables(&db_type, variables)?
+        } else {
+            variables
+        };
+
         let use_ssh = if args.no_ssh {
             false
         } else {
@@ -256,6 +272,57 @@ fn connection_url_keys(database_type: &DatabaseType) -> (&'static str, &'static 
         DatabaseType::MongoDB => ("MONGO_PUBLIC_URL", "MONGO_URL"),
         DatabaseType::MySQL => ("MYSQL_PUBLIC_URL", "MYSQL_URL"),
     }
+}
+
+/// The read-only credential's `(public, private)` connection-URL variable
+/// names, on the engines that have one: PostgreSQL only so far.
+fn read_only_connection_url_keys(
+    database_type: &DatabaseType,
+) -> Option<(&'static str, &'static str)> {
+    match database_type {
+        DatabaseType::PostgreSQL => Some((READ_ONLY_DATABASE_PUBLIC_URL, READ_ONLY_DATABASE_URL)),
+        DatabaseType::Redis | DatabaseType::MongoDB | DatabaseType::MySQL => None,
+    }
+}
+
+/// The variables `connect` reads when asked for the read-only credential: its
+/// URLs take the place of the database's own, so the public proxy, the SSH
+/// tunnel and `--tunnel-only` all log in with it, in the same order of
+/// preference. No URL of the database's own is left in place: a database
+/// without a read-only public URL is reached over SSH, never as the read and
+/// write user.
+fn read_only_variables(
+    database_type: &DatabaseType,
+    mut variables: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let Some((read_only_public_key, read_only_private_key)) =
+        read_only_connection_url_keys(database_type)
+    else {
+        bail!("The read-only credential is available for PostgreSQL only for now.");
+    };
+    if ReadOnlyCredential::from_variables(&variables).is_none() {
+        bail!(NO_READ_ONLY_CREDENTIAL);
+    }
+    if !variables.contains_key(read_only_public_key)
+        && !variables.contains_key(read_only_private_key)
+    {
+        return Err(
+            RailwayError::ConnectionVariableNotFound(read_only_private_key.to_string()).into(),
+        );
+    }
+
+    let (public_key, private_key) = connection_url_keys(database_type);
+    for (key, read_only_key) in [
+        (public_key, read_only_public_key),
+        (private_key, read_only_private_key),
+    ] {
+        match variables.remove(read_only_key) {
+            Some(url) => variables.insert(key.to_string(), url),
+            None => variables.remove(key),
+        };
+    }
+
+    Ok(variables)
 }
 
 fn default_remote_port(database_type: &DatabaseType) -> u16 {
@@ -651,6 +718,136 @@ mod test {
             "postgresql://postgres:secret@monorail.proxy.rlwy.net:55555/railway".to_string(),
         );
         assert!(has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+    }
+
+    fn postgres_variables(read_only: &[(&str, &str)]) -> BTreeMap<String, String> {
+        [
+            (
+                "DATABASE_PUBLIC_URL",
+                "postgresql://postgres:own@monorail.proxy.rlwy.net:55555/railway",
+            ),
+            (
+                "DATABASE_URL",
+                "postgresql://postgres:own@db.railway.internal:5432/railway",
+            ),
+        ]
+        .iter()
+        .chain(read_only)
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn read_only_url_keys_exist_for_postgres_only() {
+        assert_eq!(
+            read_only_connection_url_keys(&DatabaseType::PostgreSQL),
+            Some(("READ_ONLY_DATABASE_PUBLIC_URL", "READ_ONLY_DATABASE_URL"))
+        );
+        for database_type in [
+            DatabaseType::Redis,
+            DatabaseType::MongoDB,
+            DatabaseType::MySQL,
+        ] {
+            assert_eq!(read_only_connection_url_keys(&database_type), None);
+            assert_eq!(
+                read_only_variables(&database_type, BTreeMap::new())
+                    .unwrap_err()
+                    .to_string(),
+                "The read-only credential is available for PostgreSQL only for now."
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_prefers_the_public_url_as_the_own_credential_does() {
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READ_ONLY_PASSWORD", "s3cr3t"),
+                (
+                    "READ_ONLY_DATABASE_PUBLIC_URL",
+                    "postgresql://railway_readonly:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
+                ),
+                (
+                    "READ_ONLY_DATABASE_URL",
+                    "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        assert!(has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+        let (cmd, args, envs) = get_connect_command(&DatabaseType::PostgreSQL, &variables).unwrap();
+        assert_eq!(cmd, "psql");
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@monorail.proxy.rlwy.net:55555/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+
+        // --ssh and --tunnel-only read the private URL first, as they do for
+        // the database's own credential.
+        let (_cmd, args, envs, remote_port) =
+            get_ssh_connect_command(&DatabaseType::PostgreSQL, &variables, 49152).unwrap();
+        assert_eq!(remote_port, 5432);
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@127.0.0.1:49152/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
+    fn read_only_without_a_public_url_never_falls_back_to_the_own_credential() {
+        // The database has a public proxy, but the read-only credential has
+        // no public URL: the connection goes over SSH as the read-only user.
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READ_ONLY_PASSWORD", "s3cr3t"),
+                (
+                    "READ_ONLY_DATABASE_URL",
+                    "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        assert!(!has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+        assert!(
+            !variables
+                .values()
+                .any(|value| value.contains("postgres:own"))
+        );
+        let (_cmd, args, envs, _remote_port) =
+            get_ssh_connect_command(&DatabaseType::PostgreSQL, &variables, 49152).unwrap();
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@127.0.0.1:49152/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
+    fn read_only_on_a_database_without_the_credential_names_the_command_that_adds_it() {
+        let error = read_only_variables(&DatabaseType::PostgreSQL, postgres_variables(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no read-only credential"));
+        assert!(error.contains("`railway postgres credentials --read-only --reset`"));
+
+        // The password without either URL: the variable that is missing is named.
+        let error = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[("READ_ONLY_PASSWORD", "s3cr3t")]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            RailwayError::ConnectionVariableNotFound("READ_ONLY_DATABASE_URL".to_string())
+                .to_string()
+        );
     }
 
     #[test]
