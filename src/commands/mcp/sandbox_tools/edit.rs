@@ -1,12 +1,16 @@
-//! `edit-in-sandbox`: change files through the stack engine inside the
-//! sandbox.
+//! `edit-in-sandbox`: change files in a sandbox.
 //!
-//! The edit is the engine's own `PATCH /v1/files`, reached with
-//! `railway stack relay` (JSON lines on stdin and stdout) run over `/ws/exec`.
-//! The engine checks every operation before writing any (each against the
-//! hash a read gave), applies all or none, and records the caller's name
-//! (`?by=`). A sandbox where no engine answers refuses the edit: this tool
-//! never writes raw files.
+//! When the stack engine runs in the sandbox, the edit is the engine's own
+//! `PATCH /v1/files`, reached with `railway stack relay` (JSON lines on stdin
+//! and stdout) over `/ws/exec`. The engine checks every operation before
+//! writing any (each against the hash a read gave), applies all or none, and
+//! records the caller's name (`?by=`).
+//!
+//! When no engine runs there, the edit goes straight to the files over
+//! `/ws/files`, as the SDK writes them: every file is read and every check
+//! made first (hashes, old strings), then the changes are applied in order.
+//! That answer says `engine: false`: nothing records the caller, nothing
+//! reports a reload, and the check is not atomic with the write.
 
 use std::time::Duration;
 
@@ -25,6 +29,11 @@ use crate::controllers::shell_token::ShellScope;
 pub(super) const RELAY_COMMAND: &str = "printf '%s\\n' \"$PWD\"; exec railway stack relay --dir .";
 
 const DEFAULT_WAIT_SECS: i64 = 0;
+/// The most text (old and new strings, whole contents) one call carries:
+/// 16 MiB. The engine refuses a request body over 32 MiB, and JSON escaping
+/// can double text, so this keeps one call's relay line under that limit
+/// (and bounds what the proxy holds in memory for it).
+pub(super) const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
 const LINE_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) fn definition() -> Value {
@@ -99,7 +108,7 @@ pub(super) enum Edit {
 }
 
 impl Edit {
-    fn path(&self) -> &str {
+    pub(super) fn path(&self) -> &str {
         match self {
             Self::Replace { path, .. }
             | Self::Write { path, .. }
@@ -108,7 +117,7 @@ impl Edit {
         }
     }
 
-    fn op(&self) -> &'static str {
+    pub(super) fn op(&self) -> &'static str {
         match self {
             Self::Replace { .. } => "replace",
             Self::Write { .. } => "write",
@@ -117,13 +126,19 @@ impl Edit {
         }
     }
 
-    /// Replace and rename may leave the hash out: the engine is then given
-    /// the file's hash as it stands (a replace is guarded by its old string).
+    /// A replace may leave the hash out: the engine is then given the file's
+    /// hash as it stands (the old string still guards the replace).
     fn wants_current_hash(&self) -> bool {
-        matches!(
-            self,
-            Self::Replace { hash: None, .. } | Self::Rename { hash: None, .. }
-        )
+        matches!(self, Self::Replace { hash: None, .. })
+    }
+
+    /// The text this edit carries, in bytes.
+    fn text_bytes(&self) -> usize {
+        match self {
+            Self::Replace { old, new, .. } => old.len() + new.len(),
+            Self::Write { content, .. } => content.len(),
+            Self::Delete { .. } | Self::Rename { .. } => 0,
+        }
     }
 
     fn set_hash(&mut self, value: String) {
@@ -293,8 +308,26 @@ fn parse_edit(index: usize, value: &Value) -> Result<Edit, ToolError> {
                 .map_err(at)?
                 .unwrap_or_default();
             check_path("edits[].renameTo", &to).map_err(at)?;
-            let hash = hash_arg(&mut args).map_err(at)?;
-            Edit::Rename { path, to, hash }
+            // A rename has no old text to guard it: only the hash a read gave
+            // keeps it from moving a file changed since.
+            let hash = hash_arg(&mut args).map_err(at)?.ok_or_else(|| {
+                at(ToolError::new(
+                    "hash_required",
+                    "local",
+                    format!("Renaming {path} needs its hash from read-in-sandbox."),
+                )
+                .detail(json!({ "path": path }))
+                .next(next_call(
+                    READ_TOOL,
+                    json!({ "paths": [path] }),
+                    "read_file",
+                )))
+            })?;
+            Edit::Rename {
+                path,
+                to,
+                hash: Some(hash),
+            }
         }
         _ => {
             return Err(at(ToolError::arg(
@@ -321,6 +354,17 @@ pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
         Some(_) => return Err(invalid("edits", "must be a list")),
         None => return Err(invalid("edits", "is required")),
     };
+    let total: usize = edits.iter().map(Edit::text_bytes).sum();
+    if total > MAX_EDIT_BYTES {
+        return Err(ToolError::arg(
+            "edit_too_large",
+            format!(
+                "One call may carry at most {} MiB of text; split the edit or write large files another way.",
+                MAX_EDIT_BYTES / (1024 * 1024)
+            ),
+        )
+        .detail(json!({ "max": MAX_EDIT_BYTES, "given": total })));
+    }
     let caller = args.string("as", 40)?;
     if let Some(name) = &caller
         && !name
@@ -381,12 +425,12 @@ pub(super) fn edit_request(
     json!({ "id": id, "method": "PATCH", "path": path, "body": body })
 }
 
+/// The relay could not be reached or ended: no engine answers here.
 fn engine_unavailable(why: &str) -> ToolError {
     ToolError::new(
         "engine_unavailable",
         "engine",
-        "No stack engine answers in this sandbox, so nothing was changed. Edits go through the engine so each is \
-checked and recorded; this tool never writes files around it.",
+        "No stack engine answers in this sandbox.",
     )
     .detail(json!({ "why": short(why) }))
     .next(next_call(EXEC_TOOL, json!({}), "run_job"))
@@ -560,18 +604,59 @@ pub(super) async fn call<T: Tokens>(
             .map_err(super::unreachable_error)?;
         let result = edit_over(&mut session, &target, &mut parsed).await;
         session.finish(Duration::from_secs(2)).await;
-        result
+        match result? {
+            Through::Engine(answer) => Ok(answer),
+            Through::Files { root } => {
+                super::direct::edit(ctx, &target, &root, &parsed.edits).await
+            }
+        }
     })
     .await
+}
+
+/// How an edit went.
+enum Through {
+    /// The engine answered it.
+    Engine(Value),
+    /// No engine runs here: the files are to be edited directly, with
+    /// relative paths under `root`.
+    Files { root: String },
+}
+
+/// Whether an engine answers on the relay: `Ok(true)` when one does,
+/// `Ok(false)` when none runs (the relay is missing, or found no engine), an
+/// error when one runs and is not answering (editing around it would race
+/// it).
+async fn engine_answers(session: &mut LineSession) -> Result<bool, ToolError> {
+    let id = random_id("probe");
+    let line = json!({ "id": id, "method": "GET", "path": "/v1" });
+    if session.send_line(&line.to_string()).await.is_err() {
+        return Ok(false);
+    }
+    match answer_to(session, &id, LINE_WAIT).await {
+        Ok(reply) => {
+            let status = reply.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let said = reply["reply"]["error"].as_str().unwrap_or_default();
+            if (200..300).contains(&status) {
+                Ok(true)
+            } else if status == 503 && said.contains("no workspace daemon") {
+                Ok(false)
+            } else {
+                Err(non_success(&reply).unwrap_or_else(|| engine_unavailable(said)))
+            }
+        }
+        Err(e) if e.code == "engine_unavailable" => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn edit_over(
     session: &mut LineSession,
     target: &super::Target,
     parsed: &mut Parsed,
-) -> Result<Value, ToolError> {
-    // The first line is the working directory; anything else means the relay
-    // never started.
+) -> Result<Through, ToolError> {
+    // The first line is the working directory; anything else means the shell
+    // never ran the relay command.
     let root = match session.next_line(LINE_WAIT).await {
         Ok(LineEvent::Line(line)) if line.starts_with('/') => line,
         Ok(LineEvent::Line(line)) => return Err(engine_unavailable(&line)),
@@ -583,6 +668,9 @@ async fn edit_over(
         }
         Err(e) => return Err(engine_unavailable(&format!("{e:#}"))),
     };
+    if !engine_answers(session).await? {
+        return Ok(Through::Files { root });
+    }
     for edit in &mut parsed.edits {
         edit.relative_to(&root);
     }
@@ -646,7 +734,7 @@ async fn edit_over(
         LINE_WAIT + Duration::from_secs(parsed.wait_secs as u64),
     )
     .await?;
-    answer(target, &parsed.edits, &reply)
+    answer(target, &parsed.edits, &reply).map(Through::Engine)
 }
 
 /// The tool's answer from the relay's reply to the edit.
@@ -672,6 +760,7 @@ pub(super) fn answer(
     let applied = applied(edits, body.get("hashes").unwrap_or(&Value::Null));
     let mut out = json!({
         "sandbox": target.summary(),
+        "engine": true,
         "applied": applied,
         "generation": body.get("generation").cloned().unwrap_or(Value::Null),
     });

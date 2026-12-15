@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use crate::controllers::sandbox_exec::{self, CaptureEnd, CaptureOptions, Captured};
 use crate::controllers::shell_token::ShellScope;
 
+mod direct;
 mod edit;
 mod exec;
 mod read;
@@ -41,25 +42,12 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![exec::definition(), read::definition(), edit::definition()]
 }
 
-/// Hosted tools whose presence says the person's sandbox tools are switched on.
-/// The hosted gates decide who sees the sandbox set, and the local tools follow
-/// them: with none of these in the hosted listing, no local tool is listed.
-/// (Master's older `create-sandbox` is not served on the surface this proxy
-/// reaches, so seeing it here means the gated one.)
-pub(crate) const HOSTED_SANDBOX_TOOLS: [&str; 12] = [
-    "create-sandbox",
-    "sandbox-plan",
-    "sandbox-up",
-    "sandbox-status",
-    "sandbox-show",
-    "sandbox-check",
-    "sandbox-fork",
-    "sandbox-save",
-    "delete-sandboxes",
-    "sandbox-read",
-    "sandbox-edit",
-    "sandbox-run",
-];
+/// Hosted tools that exist only behind the hosted sandbox gates. The hosted
+/// gates decide who sees the sandbox set, and the local tools follow them: with
+/// none of these in the hosted listing, no local tool is listed. Names the
+/// hosted server also serves without the gate (`create-sandbox`,
+/// `list-sandboxes`) say nothing and are not used.
+pub(crate) const HOSTED_SANDBOX_TOOLS: [&str; 2] = ["sandbox-status", "sandbox-fork"];
 
 /// What merging the local tools into one hosted listing did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -71,40 +59,63 @@ pub(crate) struct Merged {
     pub shadowed: Vec<&'static str>,
 }
 
-/// Append the local tools to a `tools/list` result in place, when the hosted
-/// listing carries the hosted sandbox tools. A local tool whose name a hosted
-/// tool already uses is left out (the hosted one wins).
-pub(crate) fn merge_into_listing(msg: &mut Value) -> Merged {
-    let mut merged = Merged::default();
-    let Some(tools) = msg
-        .pointer_mut("/result/tools")
-        .and_then(Value::as_array_mut)
-    else {
-        return merged;
-    };
-    let hosted: Vec<String> = tools
-        .iter()
-        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    if !hosted
-        .iter()
-        .any(|h| HOSTED_SANDBOX_TOOLS.contains(&h.as_str()))
-    {
-        return merged;
-    }
-    for definition in definitions() {
-        let name = definition["name"].as_str().unwrap_or_default();
-        let Some(known) = TOOL_NAMES.iter().copied().find(|n| *n == name) else {
-            continue;
-        };
-        if hosted.iter().any(|h| h == name) {
-            merged.shadowed.push(known);
-        } else {
-            tools.push(definition);
-            merged.listed.push(known);
+/// One hosted `tools/list`, read page by page. The gate is decided over every
+/// page of the listing, and the local tools are appended once, to the last
+/// page (the one with no `nextCursor`).
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    /// Hosted tool names on the pages seen so far.
+    hosted: std::collections::HashSet<String>,
+}
+
+impl Listing {
+    /// Take one page of the listing, in place. `None` while more pages
+    /// follow; on the last page, what was appended to it. A page with a local
+    /// tool's name keeps the hosted one (the hosted tool wins).
+    pub fn page(&mut self, msg: &mut Value) -> Option<Merged> {
+        let tools = msg
+            .pointer_mut("/result/tools")
+            .and_then(Value::as_array_mut)?;
+        self.hosted.extend(
+            tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)),
+        );
+        let last = msg
+            .pointer("/result/nextCursor")
+            .is_none_or(|cursor| cursor.is_null());
+        if !last {
+            return None;
         }
+        let hosted = std::mem::take(&mut self.hosted);
+        let mut merged = Merged::default();
+        if !HOSTED_SANDBOX_TOOLS.iter().any(|g| hosted.contains(*g)) {
+            return Some(merged);
+        }
+        let tools = msg
+            .pointer_mut("/result/tools")
+            .and_then(Value::as_array_mut)?;
+        for definition in definitions() {
+            let name = definition["name"].as_str().unwrap_or_default();
+            let Some(known) = TOOL_NAMES.iter().copied().find(|n| *n == name) else {
+                continue;
+            };
+            if hosted.contains(name) {
+                merged.shadowed.push(known);
+            } else {
+                tools.push(definition);
+                merged.listed.push(known);
+            }
+        }
+        Some(merged)
     }
-    merged
+}
+
+/// Append the local tools to a one-page `tools/list` result in place (see
+/// [`Listing`]).
+#[cfg(test)]
+pub(crate) fn merge_into_listing(msg: &mut Value) -> Merged {
+    Listing::default().page(msg).unwrap_or_default()
 }
 
 /// The local tool a `tools/call` names, when it names one.
@@ -568,12 +579,13 @@ impl<T: Tokens> Ctx<'_, T> {
     async fn open_files(
         &self,
         target: &Target,
+        scope: ShellScope,
     ) -> Result<crate::controllers::sandbox_files::FilesConnection, ToolError> {
         let mut last = None;
         for _ in 0..2 {
             let jwt = self
                 .tokens
-                .token(target, ShellScope::FilesRead)
+                .token(target, scope)
                 .await
                 .map_err(token_error)?;
             match crate::controllers::sandbox_files::FilesConnection::connect(
@@ -584,7 +596,7 @@ impl<T: Tokens> Ctx<'_, T> {
             {
                 Ok(conn) => return Ok(conn),
                 Err(e) => {
-                    self.tokens.evict(target, ShellScope::FilesRead, &jwt).await;
+                    self.tokens.evict(target, scope, &jwt).await;
                     last = Some(e);
                 }
             }

@@ -254,6 +254,8 @@ struct SessionMeta {
     /// hosted sandbox tools were in it). Until then a call naming one is
     /// forwarded like any other.
     local_tools_listed: bool,
+    /// The hosted `tools/list` being read, page by page.
+    listing: sandbox_tools::Listing,
 }
 
 /// The project this invocation targets, used only to complete a tool call that
@@ -412,14 +414,16 @@ pub async fn serve_proxy() -> Result<()> {
         // the hosted listing has a tool of the same name.
         let local = routes_locally(&*state.session.lock().await, &msg);
         if let Some(name) = local {
-            {
-                let state = state.clone();
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    answer_local(&state, name, msg, &tx).await;
-                });
-                continue;
-            }
+            // Registered before the call is spawned, so a cancel that comes
+            // right behind it is never missed (or forwarded).
+            let call = register_local(&state, &msg);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if let Some(call) = call {
+                    answer_local(name, msg, call, &tx).await;
+                }
+            });
+            continue;
         }
         if method_of(&msg) == Some("notifications/cancelled") && cancel_local(&state, &msg) {
             continue;
@@ -1083,11 +1087,6 @@ fn sse_data(raw: &[u8]) -> Option<String> {
     Some(data_lines.join("\n"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn emit_sse_event(raw: &[u8], out: &Out) -> Option<JsonValue> {
-    emit_json_line(&sse_data(raw)?, out)
-}
-
 async fn relay_sse_event(state: &ProxyState, raw: &[u8], out: &Out, learn_tools: bool) {
     let Some(payload) = sse_data(raw) else {
         return;
@@ -1099,9 +1098,10 @@ async fn relay_sse_event(state: &ProxyState, raw: &[u8], out: &Out, learn_tools:
     }
 }
 
-/// Pass on a `tools/list` answer: learn the hosted tools' parameters, then
-/// append the local sandbox tools when the hosted listing carries the hosted
-/// sandbox tools (so the hosted gates decide who sees them).
+/// Pass on a `tools/list` answer: learn the hosted tools' parameters, then,
+/// on the listing's last page, append the local sandbox tools when the hosted
+/// listing carries the gated hosted sandbox tools (so the hosted gates decide
+/// who sees them).
 async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
     let Ok(mut parsed) = serde_json::from_str::<JsonValue>(payload) else {
         emit_json_line(payload, out);
@@ -1110,12 +1110,14 @@ async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
     if parsed.pointer("/result/tools").is_some() {
         let mut session = state.session.lock().await;
         record_tool_params(&mut session, &parsed);
-        let merged = sandbox_tools::merge_into_listing(&mut parsed);
-        session.local_tools_listed = !merged.listed.is_empty();
-        for name in merged.shadowed {
-            eprintln!(
-                "railway mcp proxy: the hosted {name} tool is used in place of the local one"
-            );
+        // Decided on the listing's last page, over all its pages.
+        if let Some(merged) = session.listing.page(&mut parsed) {
+            session.local_tools_listed = !merged.listed.is_empty();
+            for name in merged.shadowed {
+                eprintln!(
+                    "railway mcp proxy: the hosted {name} tool is used in place of the local one"
+                );
+            }
         }
     }
     let _ = out.send(parsed.to_string());
@@ -1202,24 +1204,70 @@ fn target_defaults(configs: &Configs) -> TargetDefaults {
     }
 }
 
-/// Answer a local sandbox tool's `tools/call` in-process.
-async fn answer_local(state: &ProxyState, name: &'static str, msg: JsonValue, out: &Out) {
-    let ids = ids_of(&msg);
-    let Some(id) = ids.first().cloned() else {
-        // A notification-shaped call expects no answer.
-        return;
-    };
-    if fresh_token(state).await.is_none() {
-        respond_unauthenticated(&msg, &ids, out);
-        return;
+/// A local call in flight: its cancel handle is in [`LocalState::inflight`]
+/// under its request id until the call ends, even if it panics.
+struct LocalCall {
+    state: Arc<ProxyState>,
+    key: String,
+    id: JsonValue,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl LocalCall {
+    /// Ends the call's registration. `false` when it was cancelled.
+    fn finish(&self) -> bool {
+        self.state
+            .local
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key)
+            .is_some()
     }
+}
+
+impl Drop for LocalCall {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Register a local call's cancel handle. `None` for a call with no id (it
+/// expects no answer and cannot be cancelled).
+fn register_local(state: &Arc<ProxyState>, msg: &JsonValue) -> Option<LocalCall> {
+    let id = ids_of(msg).into_iter().next()?;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let key = id.to_string();
     state
         .local
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_string(), cancel_tx);
+        .insert(key.clone(), cancel_tx);
+    Some(LocalCall {
+        state: state.clone(),
+        key,
+        id,
+        cancel: Some(cancel_rx),
+    })
+}
+
+/// Answer a local sandbox tool's `tools/call` in-process. A call cancelled
+/// before it starts does nothing; a cancelled call gets no answer.
+async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, out: &Out) {
+    let Some(mut cancel_rx) = call.cancel.take() else {
+        return;
+    };
+    if cancel_rx.try_recv().is_ok() {
+        return;
+    }
+    let state = call.state.clone();
+    let state = &*state;
+    if fresh_token(state).await.is_none() {
+        call.finish();
+        respond_unauthenticated(&msg, std::slice::from_ref(&call.id), out);
+        return;
+    }
     let defaults = target_defaults(&*state.configs.lock().await);
     let exec_endpoint = sandbox_exec::ws_exec_endpoint();
     let tokens = ProxyTokens(state);
@@ -1243,13 +1291,9 @@ async fn answer_local(state: &ProxyState, name: &'static str, msg: JsonValue, ou
         },
     )
     .await;
-    state
-        .local
-        .inflight
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id.to_string());
-    let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string());
+    if call.finish() {
+        let _ = out.send(json!({ "jsonrpc": "2.0", "id": call.id, "result": result }).to_string());
+    }
 }
 
 /// A `notifications/cancelled` for a local call stops it; it is not
@@ -1379,22 +1423,21 @@ mod tests {
     #[test]
     fn sse_event_extracts_data_payload() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        emit_sse_event(b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}", &tx);
+        let data = sse_data(b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}").unwrap();
+        emit_json_line(&data, &tx);
         assert_eq!(collect(&mut rx), vec![r#"{"id":1,"jsonrpc":"2.0"}"#]);
     }
 
     #[test]
     fn sse_event_joins_multiline_data() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        emit_sse_event(b"data: {\"a\":\ndata: 1}", &tx);
+        emit_json_line(&sse_data(b"data: {\"a\":\ndata: 1}").unwrap(), &tx);
         assert_eq!(collect(&mut rx), vec![r#"{"a":1}"#]);
     }
 
     #[test]
     fn sse_event_without_data_is_dropped() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        emit_sse_event(b"event: ping\nid: 4", &tx);
-        assert!(collect(&mut rx).is_empty());
+        assert_eq!(sse_data(b"event: ping\nid: 4"), None);
     }
 
     #[test]
@@ -2268,6 +2311,48 @@ mod session_health_tests {
         // Only the hosted tools' parameters are learned.
         assert!(session.tool_params.contains_key("sandbox-fork"));
         assert!(!session.tool_params.contains_key("exec-in-sandbox"));
+    }
+
+    #[tokio::test]
+    async fn an_early_cancel_stops_a_local_call_and_is_not_forwarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(state("http://127.0.0.1:9".into(), dir.path()));
+        let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "exec-in-sandbox", "arguments": { "command": "sleep 100" } } });
+        let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": 7 } });
+
+        // As the main loop does: registered before the spawned task runs, then
+        // the cancel arrives at once.
+        let registered = register_local(&state, &call).unwrap();
+        assert!(
+            cancel_local(&state, &cancel),
+            "the cancel is taken here, not forwarded"
+        );
+        // A cancel for anything else is still forwarded.
+        let other = json!({ "method": "notifications/cancelled", "params": { "requestId": 8 } });
+        assert!(!cancel_local(&state, &other));
+
+        // The call then starts nothing and answers nothing.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        answer_local("exec-in-sandbox", call, registered, &tx).await;
+        assert!(rx.try_recv().is_err());
+        assert!(state.local.inflight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ended_local_call_leaves_no_cancel_handle_even_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(state("http://127.0.0.1:9".into(), dir.path()));
+        let call = json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/call",
+            "params": { "name": "exec-in-sandbox" } });
+        let registered = register_local(&state, &call).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = registered;
+            panic!("the call failed");
+        }));
+        assert!(panicked.is_err());
+        assert!(state.local.inflight.lock().unwrap().is_empty());
     }
 
     fn session_error(state: &ProxyState) -> String {

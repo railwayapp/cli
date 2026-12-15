@@ -65,13 +65,47 @@ fn local_tools_are_listed_only_beside_the_hosted_sandbox_tools() {
         assert!(tool["annotations"].is_object());
     }
 
-    let mut via_create = listing(&["create-sandbox"]);
-    assert_eq!(merge_into_listing(&mut via_create).listed.len(), 3);
+    // Names the hosted server also serves without the gate open nothing.
+    let mut ungated = listing(&["create-sandbox", "list-sandboxes", "sandbox-run"]);
+    assert!(merge_into_listing(&mut ungated).listed.is_empty());
+    let mut via_status = listing(&["sandbox-status"]);
+    assert_eq!(merge_into_listing(&mut via_status).listed.len(), 3);
+}
+
+#[test]
+fn a_paged_listing_is_gated_over_all_its_pages_and_merged_once() {
+    let page = |names: &[&str], cursor: Option<&str>| {
+        let mut msg = listing(names);
+        if let Some(c) = cursor {
+            msg["result"]["nextCursor"] = json!(c);
+        }
+        msg
+    };
+    // The gated tool is on the first page; the local tools go on the last.
+    let mut pages = Listing::default();
+    let mut first = page(&["sandbox-fork", "list-projects"], Some("p2"));
+    assert_eq!(pages.page(&mut first), None);
+    assert_eq!(names(&first), vec!["sandbox-fork", "list-projects"]);
+    let mut last = page(&["list-services", EDIT_TOOL], None);
+    let merged = pages.page(&mut last).unwrap();
+    assert_eq!(merged.listed, vec![EXEC_TOOL, READ_TOOL]);
+    // A hosted name on any page wins.
+    assert_eq!(merged.shadowed, vec![EDIT_TOOL]);
+    assert_eq!(
+        names(&last),
+        vec!["list-services", EDIT_TOOL, EXEC_TOOL, READ_TOOL]
+    );
+
+    // The next listing starts afresh: without the gated tool, nothing.
+    let mut first = page(&["list-projects"], Some("p2"));
+    assert_eq!(pages.page(&mut first), None);
+    let mut last = page(&["list-services"], None);
+    assert!(pages.page(&mut last).unwrap().listed.is_empty());
 }
 
 #[test]
 fn a_hosted_tool_with_the_same_name_wins() {
-    let mut msg = listing(&["sandbox-run", READ_TOOL]);
+    let mut msg = listing(&["sandbox-status", READ_TOOL]);
     let merged = merge_into_listing(&mut msg);
     assert_eq!(merged.shadowed, vec![READ_TOOL]);
     assert_eq!(merged.listed, vec![EXEC_TOOL, EDIT_TOOL]);
@@ -200,7 +234,7 @@ fn exec_arguments_are_checked() {
     let code = |v: Value| parse(v).unwrap_err().code;
     assert_eq!(code(json!({})), "exclusive_arguments");
     assert_eq!(
-        code(json!({ "command": "ls", "handle": "run:s:agent-1" })),
+        code(json!({ "command": "ls", "handle": "run:s:agent-0123456789abcdef" })),
         "exclusive_arguments"
     );
     assert_eq!(
@@ -209,7 +243,7 @@ fn exec_arguments_are_checked() {
     );
     assert_eq!(code(json!({ "stop": true })), "handle_required");
     assert_eq!(
-        code(json!({ "handle": "run:s:agent-1", "cwd": "/x" })),
+        code(json!({ "handle": "run:s:agent-0123456789abcdef", "cwd": "/x" })),
         "exclusive_arguments"
     );
     assert_eq!(code(json!({ "command": "" })), "invalid_arguments");
@@ -242,39 +276,132 @@ fn exec_arguments_are_checked() {
 }
 
 #[test]
-fn handles_name_their_sandbox() {
-    let read = exec::parse(Some(&json!({ "handle": "run:sbx-1:agent-ab12" }))).unwrap();
+fn only_handles_this_tool_gave_are_taken() {
+    let read = exec::parse(Some(
+        &json!({ "handle": "run:sbx-1:agent-0123456789abcdef" }),
+    ))
+    .unwrap();
     assert_eq!(read.sandbox.as_deref(), Some("sbx-1"));
     assert_eq!(
         read.mode,
         exec::Mode::ReadBack {
-            session: "agent-ab12".into()
+            session: "agent-0123456789abcdef".into()
         }
     );
-    let stop = exec::parse(Some(&json!({ "handle": "agent-ab12", "stop": true }))).unwrap();
-    assert_eq!(stop.sandbox, None);
+    let stop = exec::parse(Some(
+        &json!({ "handle": "run:sbx-1:agent-0123456789abcdef", "stop": true }),
+    ))
+    .unwrap();
     assert!(matches!(stop.mode, exec::Mode::Stop { .. }));
     let other = exec::parse(Some(
-        &json!({ "sandbox": "sbx-2", "handle": "run:sbx-1:agent-ab12" }),
+        &json!({ "sandbox": "sbx-2", "handle": "run:sbx-1:agent-0123456789abcdef" }),
     ));
     assert_eq!(other.unwrap_err().code, "invalid_arguments");
-    for bad in ["run:sbx-1", "run::agent", "run:s:a b", "x;y"] {
+    // A bare session name, someone else's session, or anything malformed.
+    for bad in [
+        "agent-0123456789abcdef",
+        "run:sbx-1:my-session",
+        "run:sbx-1:agent-1",
+        "run:sbx-1",
+        "run::agent-0123456789abcdef",
+        "x;y",
+    ] {
         assert!(exec::parse_handle(bad).is_err(), "{bad}");
     }
-    assert_eq!(exec::handle_of("sbx-1", "agent-1"), "run:sbx-1:agent-1");
 }
 
 #[test]
 fn the_command_reaches_the_shell_quoted() {
     let hostile = "echo '$(rm -rf /)'; `id` \"$HOME\"";
     let env = BTreeMap::from([("TOKEN_NAME".to_string(), "a'b; reboot".to_string())]);
-    let built = exec::build_command(hostile, Some("/w/it's here"), &env, 30);
+    let built = exec::build_command(hostile, Some("/w/it's here"), &env, 30, 10);
     assert!(built.starts_with("cd -- '/w/it'\\''s here' || exit 1\n"));
     assert!(built.contains("export TOKEN_NAME='a'\\''b; reboot'\n"));
     let quoted = crate::util::shell::shell_quote(hostile);
-    assert!(built.contains(&format!(
-        "exec timeout -k 10 30 sh -c {quoted}; else exec sh -c {quoted}; fi"
-    )));
+    assert!(built.contains(&format!("setsid sh -c {quoted} </dev/null &")));
+    assert!(built.contains("( sleep 30; kill -USR1 $$ )"));
+}
+
+/// The wrapper run by a real shell: a stop reaches the command's whole process
+/// group, a child that ignores TERM included, and the time limit is told from
+/// a command's own exit 124. (Live check still to do on a sandbox: the same
+/// against the bridge's own signal delivery.)
+#[cfg(unix)]
+mod wrapper {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    fn alive(pid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    async fn start(command: &str, timeout: i64) -> (tokio::process::Child, i32) {
+        let script = exec::build_command(command, None, &BTreeMap::new(), timeout, 1);
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The command prints the pid of a grandchild that ignores TERM.
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid: i32 = lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (child, pid)
+    }
+
+    const STUBBORN: &str = "sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $!; wait";
+
+    #[tokio::test]
+    async fn a_stop_kills_the_whole_group_even_a_child_that_ignores_term() {
+        let (mut child, grandchild) = start(STUBBORN, 600).await;
+        assert!(alive(grandchild));
+        // What the bridge does on a stop: TERM to the process it started.
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the wrapper ended after the grace")
+            .unwrap();
+        assert_ne!(status.code(), Some(0));
+        // KILL follows the grace (1 s here).
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!alive(grandchild), "the grandchild survived the stop");
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_stops_the_group_and_says_so() {
+        let (child, grandchild) = start(STUBBORN, 1).await;
+        let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .expect("the time limit ended it")
+            .unwrap();
+        assert_eq!(out.status.code(), Some(124));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(exec::TIMED_OUT_LINE));
+        assert!(!alive(grandchild));
+
+        // A command that exits 124 by itself is not a time limit.
+        let script = exec::build_command("exit 124", None, &BTreeMap::new(), 600, 1);
+        let own = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(own.status.code(), Some(124));
+        assert!(!String::from_utf8_lossy(&own.stderr).contains(exec::TIMED_OUT_LINE));
+    }
 }
 
 // ---- read-in-sandbox ----------------------------------------------------------------------------------------
@@ -466,7 +593,7 @@ fn edit_arguments_are_checked() {
         { "path": "a.ts", "oldString": "x", "newString": "y", "replaceAll": true },
         { "path": "b.ts", "content": "" },
         { "path": "c.ts", "delete": true, "hash": "0123456789abcdef" },
-        { "path": "d.ts", "renameTo": "e.ts" }
+        { "path": "d.ts", "renameTo": "e.ts", "hash": "0123456789abcdef" }
     ] }))
     .unwrap();
     assert_eq!(parsed.edits.len(), 4);
@@ -479,6 +606,18 @@ fn edit_arguments_are_checked() {
         code(json!({ "edits": [{ "path": "a", "delete": true }] })),
         "hash_required"
     );
+    // A rename has no old text to guard it, so it needs the hash.
+    let rename = parse(json!({ "edits": [{ "path": "a", "renameTo": "b" }] })).unwrap_err();
+    assert_eq!(rename.code, "hash_required");
+    assert_eq!(rename.next[0]["tool"], READ_TOOL);
+    // One call carries at most 16 MiB of text.
+    let big = "x".repeat(9 * 1024 * 1024);
+    let too_large = parse(
+        json!({ "edits": [{ "path": "a", "content": big }, { "path": "b", "content": big }] }),
+    )
+    .unwrap_err();
+    assert_eq!(too_large.code, "edit_too_large");
+    assert_eq!(too_large.detail["max"], edit::MAX_EDIT_BYTES);
     assert_eq!(code(json!({ "edits": [{ "path": "a" }] })), "invalid_edit");
     assert_eq!(
         code(json!({ "edits": [{ "path": "a", "content": "x", "renameTo": "b" }] })),
@@ -596,6 +735,88 @@ fn engine_refusals_become_codes() {
     assert_eq!(ok["content"][0]["text"], "Edited 1 file; generation 4.");
 }
 
+#[test]
+fn direct_edits_are_all_checked_before_any_is_written() {
+    use super::direct::{Step, plan};
+    let edits = |v: Value| edit::parse(Some(&json!({ "edits": v }))).unwrap().edits;
+    let original = HashMap::from([
+        ("/w/a".to_string(), Some(b"x = 1\nx = 1\n".to_vec())),
+        ("/w/b".to_string(), Some(b"bee".to_vec())),
+        ("/w/new".to_string(), None),
+    ]);
+    let hash_b = content_hash(b"bee");
+    // A file made earlier in the call needs no hash after; the plan is in order.
+    let steps = plan(
+        &edits(json!([
+            { "path": "/w/new", "content": "one" },
+            { "path": "/w/new", "content": "two" },
+            { "path": "/w/a", "oldString": "x = 1", "newString": "x = 2", "replaceAll": true },
+            { "path": "/w/b", "renameTo": "/w/new2", "hash": hash_b }
+        ])),
+        &original,
+    )
+    .unwrap();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(
+        steps[2],
+        Step::Write {
+            path: "/w/a".into(),
+            bytes: b"x = 2\nx = 2\n".to_vec()
+        }
+    );
+    assert!(
+        matches!(&steps[3], Step::Rename { to, hash, .. } if to == "/w/new2" && *hash == hash_b)
+    );
+
+    let refused = |v: Value| plan(&edits(v), &original).unwrap_err();
+    assert_eq!(
+        refused(json!([{ "path": "/w/a", "oldString": "x = 1", "newString": "y" }])).code,
+        "many_matches"
+    );
+    assert_eq!(
+        refused(json!([{ "path": "/w/a", "oldString": "zzz", "newString": "y" }])).code,
+        "no_match"
+    );
+    assert_eq!(
+        refused(json!([{ "path": "/w/b", "content": "c" }])).code,
+        "hash_required"
+    );
+    assert_eq!(
+        refused(json!([{ "path": "/w/b", "content": "c", "hash": "0000000000000000" }])).code,
+        "hash_mismatch"
+    );
+    assert_eq!(
+        refused(json!([{ "path": "/w/new", "delete": true, "hash": "h" }])).code,
+        "file_not_found"
+    );
+    let taken = refused(json!([{ "path": "/w/b", "renameTo": "/w/a", "hash": hash_b }]));
+    assert_eq!(
+        (taken.code, taken.detail["path"].as_str()),
+        ("path_exists", Some("/w/a"))
+    );
+    // The second edit fails, so there is no plan at all: nothing is written.
+    let second = refused(json!([
+        { "path": "/w/new", "content": "fine" },
+        { "path": "/w/b", "content": "c", "hash": "0000000000000000" }
+    ]));
+    assert_eq!(second.detail["index"], 1);
+}
+
+#[test]
+fn an_edit_outside_the_workspace_reaches_the_engine_as_written() {
+    let parsed = edit::parse(Some(
+        &json!({ "edits": [{ "path": "../etc/x", "content": "y" }] }),
+    ))
+    .unwrap();
+    let request = edit::edit_request("k", &parsed.edits, None, 0);
+    assert_eq!(request["body"]["operations"][0]["path"], "../etc/x");
+    let refused = edit::refusal(
+        &json!({ "index": 0, "path": "../etc/x", "reason": "outside" }),
+        &parsed.edits,
+    );
+    assert_eq!(refused.code, "path_outside_workspace");
+}
+
 // ---- the protocol, against a stand-in tcp-proxy -------------------------------------------------------------
 
 mod protocol {
@@ -621,6 +842,8 @@ mod protocol {
         signals: Mutex<Vec<String>>,
         /// Whether an engine answers in the sandbox.
         engine: AtomicBool,
+        /// The sandbox's files, by absolute path.
+        files: Mutex<HashMap<String, Vec<u8>>>,
     }
 
     /// Stands in for Railway's API: hands out a fixed token, and records the
@@ -639,10 +862,16 @@ mod protocol {
         }
     }
 
-    fn files() -> HashMap<&'static str, Vec<u8>> {
+    fn files() -> HashMap<String, Vec<u8>> {
         HashMap::from([
-            ("/work/app/src/a.ts", b"one\ntwo\nthree\n".to_vec()),
-            ("/work/app/logo.png", vec![0x89, b'P', b'N', b'G', 0, 1, 2]),
+            (
+                "/work/app/src/a.ts".to_string(),
+                b"one\ntwo\nthree\n".to_vec(),
+            ),
+            (
+                "/work/app/logo.png".to_string(),
+                vec![0x89, b'P', b'N', b'G', 0, 1, 2],
+            ),
         ])
     }
 
@@ -667,6 +896,9 @@ mod protocol {
     fn engine_reply(line: &Value) -> Value {
         let id = line["id"].clone();
         match (line["method"].as_str(), line["path"].as_str()) {
+            (Some("GET"), Some("/v1")) => {
+                json!({ "id": id, "status": 200, "reply": { "api": "v1" } })
+            }
             (Some("POST"), Some("/v1/files/read")) => json!({ "id": id, "status": 200, "reply": {
                 "files": [{ "path": "src/a.ts", "content": "one\n", "hash": content_hash(b"one\ntwo\nthree\n"),
                             "lines": { "from": 1, "to": 1, "total": 3 } }]
@@ -753,10 +985,20 @@ mod protocol {
                     return;
                 }
             }
-        } else if command.contains("sleep") {
+        } else if command.contains("sleep 100") {
             out(&mut tx, 0x01, b"tick 1\n").await;
-            // Runs until the caller lets go.
-            while let Some(Ok(_)) = rx.next().await {}
+            // Runs until stopped, or until the caller lets go.
+            while let Some(Ok(message)) = rx.next().await {
+                if let WsMessage::Text(t) = message
+                    && let Ok(frame) = serde_json::from_str::<Value>(&t)
+                    && frame["type"] == "signal"
+                {
+                    let signal = frame["data"]["signal"].as_str().unwrap().to_string();
+                    seen.signals.lock().unwrap().push(signal);
+                    text(&mut tx, exit(143)).await;
+                    return;
+                }
+            }
         } else {
             out(&mut tx, 0x01, b"hi\n").await;
             out(&mut tx, 0x03, b"warn\n").await;
@@ -764,28 +1006,91 @@ mod protocol {
         }
     }
 
-    async fn serve_files(mut tx: Sink, mut rx: Source) {
-        let files = files();
-        while let Some(Ok(WsMessage::Text(t))) = rx.next().await {
+    async fn serve_files(mut tx: Sink, mut rx: Source, seen: Arc<Seen>) {
+        // A write in progress: its id, path, and the content so far.
+        let mut writing: Option<(u16, String, Vec<u8>)> = None;
+        while let Some(Ok(message)) = rx.next().await {
+            let t = match message {
+                WsMessage::Text(t) => t,
+                WsMessage::Binary(frame) => {
+                    let Some((id, kind, payload)) =
+                        crate::controllers::sandbox_files::decode_content_frame(&frame)
+                    else {
+                        continue;
+                    };
+                    if let Some((_, _, content)) = writing.as_mut().filter(|w| w.0 == id) {
+                        content.extend_from_slice(payload);
+                    }
+                    if kind == crate::controllers::sandbox_files::FRAME_WRITE_END
+                        && let Some((id, path, content)) = writing.take()
+                    {
+                        seen.files.lock().unwrap().insert(path, content);
+                        text(
+                            &mut tx,
+                            json!({ "type": "ok", "id": id.to_string(), "data": {} }),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
             let request: Value = serde_json::from_str(&t).unwrap();
             let id = request["id"].as_str().unwrap().to_string();
-            let path = request["data"]["path"].as_str().unwrap();
-            let Some(bytes) = files.get(path) else {
-                let missing = if path == "/work/app/src" {
-                    json!({ "type": "stat", "id": id, "data": { "name": "src", "size": 64, "isDir": true } })
-                } else {
-                    json!({ "type": "error", "id": id, "data": { "message": format!("stat {path}: no such file or directory") } })
-                };
-                text(&mut tx, missing).await;
-                continue;
-            };
-            match request["type"].as_str() {
-                Some("stat") => {
-                    text(&mut tx, json!({ "type": "stat", "id": id, "data": { "name": "f", "size": bytes.len(), "isDir": false } })).await;
+            let data = &request["data"];
+            let error = |message: String| json!({ "type": "error", "id": id, "data": { "message": message } });
+            let ok = json!({ "type": "ok", "id": id, "data": {} });
+            let kind = request["type"].as_str().unwrap_or_default();
+            match kind {
+                "write_start" => {
+                    let path = data["path"].as_str().unwrap().to_string();
+                    writing = Some((id.parse().unwrap(), path, Vec::new()));
+                    text(
+                        &mut tx,
+                        json!({ "type": "write_ready", "id": id, "data": {} }),
+                    )
+                    .await;
                 }
-                Some("read") => {
-                    let offset = request["data"]["offset"].as_u64().unwrap() as usize;
-                    let length = request["data"]["length"].as_u64().unwrap() as usize;
+                "mkdir" => text(&mut tx, ok).await,
+                "rm" => {
+                    let path = data["path"].as_str().unwrap();
+                    let removed = seen.files.lock().unwrap().remove(path);
+                    let reply = match removed {
+                        Some(_) => ok,
+                        None => error(format!("remove {path}: no such file or directory")),
+                    };
+                    text(&mut tx, reply).await;
+                }
+                "rename" => {
+                    let (from, to) = (data["old"].as_str().unwrap(), data["new"].as_str().unwrap());
+                    let moved = seen.files.lock().unwrap().remove(from);
+                    let reply = match moved {
+                        Some(bytes) => {
+                            seen.files.lock().unwrap().insert(to.to_string(), bytes);
+                            ok
+                        }
+                        None => error(format!("rename {from}: no such file or directory")),
+                    };
+                    text(&mut tx, reply).await;
+                }
+                "stat" | "read" => {
+                    let path = data["path"].as_str().unwrap();
+                    let bytes = seen.files.lock().unwrap().get(path).cloned();
+                    let Some(bytes) = bytes else {
+                        let reply = if path == "/work/app/src" {
+                            json!({ "type": "stat", "id": id, "data": { "name": "src", "size": 64, "isDir": true } })
+                        } else {
+                            error(format!("stat {path}: no such file or directory"))
+                        };
+                        text(&mut tx, reply).await;
+                        continue;
+                    };
+                    if kind == "stat" {
+                        text(&mut tx, json!({ "type": "stat", "id": id, "data": { "name": "f", "size": bytes.len(), "isDir": false } })).await;
+                        continue;
+                    }
+                    let offset = data["offset"].as_u64().unwrap() as usize;
+                    let length = data["length"].as_u64().unwrap() as usize;
                     let chunk = &bytes[offset.min(bytes.len())..(offset + length).min(bytes.len())];
                     let id: u16 = id.parse().unwrap();
                     // Two content frames, the last one marked.
@@ -848,7 +1153,7 @@ mod protocol {
                     seen.upgrades.lock().unwrap().push(asked.clone());
                     let (tx, rx) = ws.split();
                     if asked.0 == "/ws/files" {
-                        serve_files(tx, rx).await;
+                        serve_files(tx, rx, seen).await;
                     } else {
                         serve_exec(tx, rx, seen).await;
                     }
@@ -871,6 +1176,7 @@ mod protocol {
         async fn new() -> Self {
             let seen = Arc::new(Seen::default());
             seen.engine.store(true, Ordering::SeqCst);
+            *seen.files.lock().unwrap() = files();
             let exec_endpoint = stand_in(seen.clone()).await;
             Self {
                 seen,
@@ -889,6 +1195,16 @@ mod protocol {
         }
 
         async fn call(&self, name: &str, args: Value) -> Value {
+            self.call_with(name, args, std::future::pending()).await
+        }
+
+        /// A call whose `cancel` may resolve (the harness cancelled it).
+        async fn call_with(
+            &self,
+            name: &str,
+            args: Value,
+            cancel: impl std::future::Future<Output = ()> + Send,
+        ) -> Value {
             let ctx = Ctx {
                 tokens: &self.tokens,
                 files_endpoint: crate::controllers::sandbox_exec::files_endpoint_from(
@@ -900,13 +1216,7 @@ mod protocol {
             };
             tokio::time::timeout(
                 Duration::from_secs(30),
-                call(
-                    &ctx,
-                    name,
-                    Some(&args),
-                    &self.defaults,
-                    std::future::pending(),
-                ),
+                call(&ctx, name, Some(&args), &self.defaults, cancel),
             )
             .await
             .expect("the call answered")
@@ -1050,7 +1360,13 @@ mod protocol {
             json!([{ "path": "src/a.ts", "op": "replace", "hash": content_hash(b"one\n2\nthree\n") }])
         );
         let lines = h.seen.relay_lines.lock().unwrap().clone();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
+        // First: is an engine here?
+        assert_eq!(
+            (lines[0]["method"].as_str(), lines[0]["path"].as_str()),
+            (Some("GET"), Some("/v1"))
+        );
+        let lines = &lines[1..];
         // The current hash is read first, then the edit carries it, the path
         // made relative to the workspace, and the caller's name.
         assert_eq!(lines[0]["path"], "/v1/files/read");
@@ -1076,26 +1392,107 @@ mod protocol {
     }
 
     #[tokio::test]
-    async fn without_an_engine_an_edit_is_refused_and_nothing_is_written() {
+    async fn without_an_engine_edits_go_to_the_files_checked_first() {
         let h = Harness::new().await;
         h.seen.engine.store(false, Ordering::SeqCst);
+        let before = h.seen.files.lock().unwrap().clone();
+        let a_hash = content_hash(b"one\ntwo\nthree\n");
+
+        // All or none: the second edit's stale hash refuses the call, and the
+        // first edit is not applied either.
+        let stale = h
+            .call(
+                EDIT_TOOL,
+                json!({ "edits": [
+                { "path": "new.txt", "content": "made\n" },
+                { "path": "src/a.ts", "content": "x", "hash": "0000000000000000" }
+            ] }),
+            )
+            .await;
+        assert_eq!(code_of(&stale), "hash_mismatch");
+        assert_eq!(
+            stale["structuredContent"]["error"]["detail"]["path"],
+            "src/a.ts"
+        );
+        assert_eq!(
+            stale["structuredContent"]["error"]["next"][0]["args"]["paths"],
+            json!(["src/a.ts"])
+        );
+        assert_eq!(*h.seen.files.lock().unwrap(), before);
+        // Overwriting a file that exists needs its hash.
+        let unhashed = h
+            .call(
+                EDIT_TOOL,
+                json!({ "edits": [{ "path": "src/a.ts", "content": "x" }] }),
+            )
+            .await;
+        assert_eq!(code_of(&unhashed), "hash_required");
+
         let result = h
             .call(
                 EDIT_TOOL,
-                json!({ "edits": [{ "path": "a.ts", "content": "x" }] }),
+                json!({ "as": "reviewer", "edits": [
+                { "path": "src/a.ts", "oldString": "two", "newString": "2" },
+                { "path": "docs/new.md", "content": "hello\n" },
+                { "path": "/work/app/logo.png", "renameTo": "assets/logo.png",
+                  "hash": content_hash(&[0x89, b'P', b'N', b'G', 0, 1, 2]) }
+            ] }),
             )
             .await;
-        assert_eq!(code_of(&result), "engine_unavailable");
-        assert_eq!(result["structuredContent"]["error"]["source"], "engine");
-        assert!(h.seen.relay_lines.lock().unwrap().is_empty());
-        // Nothing reached the files bridge.
+        assert_eq!(result.get("isError"), None, "{result}");
+        let out = &result["structuredContent"];
+        assert_eq!(out["engine"], false);
+        assert_eq!(
+            out["applied"],
+            json!([
+                { "path": "src/a.ts", "op": "replace", "hash": content_hash(b"one\n2\nthree\n") },
+                { "path": "docs/new.md", "op": "write", "hash": content_hash(b"hello\n") },
+                { "path": "assets/logo.png", "op": "rename", "hash": content_hash(&[0x89, b'P', b'N', b'G', 0, 1, 2]) }
+            ])
+        );
+        let files = h.seen.files.lock().unwrap().clone();
+        assert_eq!(files["/work/app/src/a.ts"], b"one\n2\nthree\n");
+        assert_eq!(files["/work/app/docs/new.md"], b"hello\n");
+        assert!(files.contains_key("/work/app/assets/logo.png"));
+        assert!(!files.contains_key("/work/app/logo.png"));
+        assert_ne!(a_hash, content_hash(&files["/work/app/src/a.ts"]));
+
+        // Deleting needs the hash too, and the engine was never reached.
+        let deleted = h
+            .call(EDIT_TOOL, json!({ "edits": [{ "path": "docs/new.md", "delete": true, "hash": content_hash(b"hello\n") }] }))
+            .await;
+        assert_eq!(
+            deleted["structuredContent"]["applied"][0]["hash"],
+            Value::Null
+        );
         assert!(
-            h.seen
-                .upgrades
+            !h.seen
+                .files
                 .lock()
                 .unwrap()
-                .iter()
-                .all(|u| u.0 == "/ws/exec")
+                .contains_key("/work/app/docs/new.md")
         );
+        assert!(h.seen.relay_lines.lock().unwrap().is_empty());
+        assert!(
+            h.tokens
+                .0
+                .lock()
+                .unwrap()
+                .contains(&ShellScope::FilesReadWrite)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_comes_at_once_stops_the_command() {
+        let h = Harness::new().await;
+        let result = h
+            .call_with(
+                EXEC_TOOL,
+                json!({ "command": "sleep 100" }),
+                std::future::ready(()),
+            )
+            .await;
+        assert_eq!(result["structuredContent"]["state"], "stopped");
+        assert_eq!(*h.seen.signals.lock().unwrap(), vec!["TERM"]);
     }
 }

@@ -20,8 +20,14 @@ use crate::util::shell::shell_quote;
 pub(super) const OUTPUT_BYTES: usize = 32 * 1024;
 const DEFAULT_WAIT_SECS: i64 = 45;
 const DEFAULT_TIMEOUT_SECS: i64 = 600;
-/// GNU `timeout`'s exit status when the limit ran out.
+/// The wrapper's exit status when the command's time limit ran out.
 const TIMED_OUT_EXIT: i32 = 124;
+/// Seconds between TERM and KILL when the wrapper stops a command's process
+/// group.
+pub(super) const KILL_GRACE_SECS: u64 = 10;
+/// The line the wrapper writes to stderr when the time limit stops a command:
+/// with exit 124 it tells the tool's own limit from a command that exits 124.
+pub(super) const TIMED_OUT_LINE: &str = "railway: the command's time limit ran out; it was stopped";
 
 pub(super) fn definition() -> Value {
     json!({
@@ -86,28 +92,23 @@ pub(super) fn handle_of(sandbox_id: &str, session: &str) -> String {
     format!("run:{sandbox_id}:{session}")
 }
 
-fn session_ok(session: &str) -> bool {
-    !session.is_empty()
-        && session.len() <= 128
-        && session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+/// A session name this tool makes: `agent-` and 16 hex digits.
+fn issued_session(session: &str) -> bool {
+    session
+        .strip_prefix("agent-")
+        .is_some_and(|hex| hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// `(sandbox id, session)` from a handle; a bare session name is taken too.
-pub(super) fn parse_handle(handle: &str) -> Result<(Option<String>, String), ToolError> {
+/// `(sandbox id, session)` from a handle. Only handles this tool gave are
+/// taken, so it never reads back or stops a session someone else started.
+pub(super) fn parse_handle(handle: &str) -> Result<(String, String), ToolError> {
     let bad = || invalid("handle", "is not a handle this tool gave");
-    match handle.strip_prefix("run:") {
-        Some(rest) => {
-            let (sandbox, session) = rest.split_once(':').ok_or_else(bad)?;
-            if sandbox.is_empty() || !session_ok(session) {
-                return Err(bad());
-            }
-            Ok((Some(sandbox.to_string()), session.to_string()))
-        }
-        None if session_ok(handle) => Ok((None, handle.to_string())),
-        None => Err(bad()),
+    let rest = handle.strip_prefix("run:").ok_or_else(bad)?;
+    let (sandbox, session) = rest.split_once(':').ok_or_else(bad)?;
+    if sandbox.is_empty() || !issued_session(session) {
+        return Err(bad());
     }
+    Ok((sandbox.to_string(), session.to_string()))
 }
 
 fn env_name_ok(name: &str) -> bool {
@@ -181,17 +182,14 @@ pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
                 )
                 .detail(json!({ "fields": ["handle", "cwd", "env", "timeoutSec"] })));
             }
-            let (from_handle, session) = parse_handle(&handle)?;
-            match (&sandbox, from_handle) {
-                (Some(named), Some(from)) if *named != from => {
-                    return Err(invalid(
-                        "handle",
-                        "belongs to another sandbox than `sandbox`",
-                    ));
-                }
-                (None, Some(from)) => sandbox = Some(from),
-                _ => {}
+            let (from, session) = parse_handle(&handle)?;
+            if sandbox.as_ref().is_some_and(|named| *named != from) {
+                return Err(invalid(
+                    "handle",
+                    "belongs to another sandbox than `sandbox`",
+                ));
             }
+            sandbox = Some(from);
             if stop {
                 Mode::Stop { session }
             } else {
@@ -207,14 +205,24 @@ pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
     })
 }
 
-/// The shell text sent to the bridge: the directory, the variables, then the
-/// command under a time limit (when the sandbox has `timeout`). Every value
-/// the caller gave reaches the shell quoted.
+/// The shell text sent to the bridge. It sets the directory and the
+/// variables, sets its signal traps (before anything starts, so an early stop
+/// is not lost), then starts the command in a process group of its own (a new
+/// session with `setsid`, else the shell's job control) and stays as its
+/// parent:
+/// - a TERM, INT or HUP to it (a stop, a cancel) goes to the command's whole
+///   group, and KILL follows after `grace_secs` if anything is left;
+/// - the time limit stops the group the same way, writes [`TIMED_OUT_LINE`]
+///   to stderr and exits 124;
+/// - otherwise it exits with the command's status.
+///
+/// Every value the caller gave reaches the shell quoted.
 pub(super) fn build_command(
     command: &str,
     cwd: Option<&str>,
     env: &BTreeMap<String, String>,
     timeout_secs: i64,
+    grace_secs: u64,
 ) -> String {
     let mut script = String::new();
     if let Some(cwd) = cwd {
@@ -224,9 +232,25 @@ pub(super) fn build_command(
         script.push_str(&format!("export {name}={}\n", shell_quote(value)));
     }
     let quoted = shell_quote(command);
+    let timed_out = shell_quote(TIMED_OUT_LINE);
     script.push_str(&format!(
-        "if command -v timeout >/dev/null 2>&1; then exec timeout -k 10 {timeout_secs} sh -c {quoted}; \
-else exec sh -c {quoted}; fi"
+        r#"c=
+a=0
+t=0
+down() {{ [ -n "$c" ] || return 0; kill -"$1" -"$c" 2>/dev/null || kill -"$1" "$c" 2>/dev/null; }}
+stop() {{ a=1; down TERM; ( sleep {grace_secs}; down KILL ) >/dev/null 2>&1 & }}
+trap stop TERM INT HUP
+timeup() {{ t=1; echo {timed_out} >&2; stop; }}
+trap timeup USR1
+if command -v setsid >/dev/null 2>&1; then setsid sh -c {quoted} </dev/null & else set -m 2>/dev/null; sh -c {quoted} </dev/null & set +m 2>/dev/null; fi
+c=$!
+[ "$a" = 1 ] && stop
+( sleep {timeout_secs}; kill -USR1 $$ ) >/dev/null 2>&1 &
+w=$!
+while :; do wait "$c"; s=$?; kill -0 "$c" 2>/dev/null || break; done
+kill "$w" 2>/dev/null
+[ "$t" = 1 ] && exit {TIMED_OUT_EXIT}
+exit "$s""#
     ));
     script
 }
@@ -257,7 +281,13 @@ pub(super) async fn call<T: Tokens>(
             timeout_secs,
         } => (
             CaptureOptions {
-                command: Some(build_command(command, cwd.as_deref(), env, *timeout_secs)),
+                command: Some(build_command(
+                    command,
+                    cwd.as_deref(),
+                    env,
+                    *timeout_secs,
+                    KILL_GRACE_SECS,
+                )),
                 session: Some(new_session_name()),
                 resume_from_last_read: false,
                 wait: parsed.wait,
@@ -308,7 +338,11 @@ pub(super) fn answer(
         .as_deref()
         .map(|s| handle_of(&target.sandbox_id, s));
     let (state, exit_code) = match captured.end {
-        CaptureEnd::Exited(code) if code == TIMED_OUT_EXIT => ("timed_out", Some(code)),
+        CaptureEnd::Exited(code)
+            if code == TIMED_OUT_EXIT && captured.stderr.text().contains(TIMED_OUT_LINE) =>
+        {
+            ("timed_out", Some(code))
+        }
         CaptureEnd::Exited(code) => ("exited", Some(code)),
         CaptureEnd::Running => ("running", None),
         CaptureEnd::Stopped(code) => ("stopped", code),

@@ -287,7 +287,12 @@ async fn read_paths<T: Tokens>(
     } else {
         None
     };
-    let mut conn = ctx.open_files(target).await?;
+    let mut conn = ctx
+        .open_files(
+            target,
+            crate::controllers::shell_token::ShellScope::FilesRead,
+        )
+        .await?;
     let (mut files, mut binary, mut missing, mut skipped) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let lost = |e: anyhow::Error| {
