@@ -223,6 +223,11 @@ pub trait Publish: Send + Sync {
 pub trait Stack: Send + Sync + 'static {
     /// The network guard, before anything is built or started. An error refuses the bring-up.
     async fn ensure_guard(&self, plan: &LocalPlan) -> Result<GuardOutcome, String>;
+    /// Whether Docker has the plugins the apply runs (buildx, Compose), right after the guard. An error refuses the
+    /// bring-up in plain words. Default: ready.
+    async fn docker_ready(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Whether the image is here or can be pulled, for one service with no build.
     async fn check_image(&self, service: &LocalService) -> ImageCheck;
     /// The image reused when nothing its build reads changed, else built, for one service with a build.
@@ -874,6 +879,11 @@ impl Steps<'_> {
             Ok(guard) if guard.state == "open" => progress.note(format!("isolation OFF. {}. Writes from here can reach production.", guard.detail)),
             Ok(guard) if !guard.attached.is_empty() => progress.note(format!("ATTACHED to the environment's real {}; every other service of the environment is unreachable from here", guard.attached.join(", "))),
             Ok(_) => {}
+        }
+        // Docker's buildx and Compose plugins, before the first build or start runs them.
+        progress.step("docker");
+        if let Err(error) = stack.docker_ready().await {
+            return Err(progress.fail("docker", None, error, Vec::new()));
         }
         // The router serves the state feed: started before the builds (stack.rs), only once nothing above refused.
         stack.serve_early(&plan).await;

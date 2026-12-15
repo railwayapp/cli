@@ -313,6 +313,9 @@ pub struct StackOptions {
     /// Whether a build that is due first reads the machine's size and warns when it may not fit (machine.rs): on in
     /// the daemon, off in a test that scripts its commands.
     pub fit: bool,
+    /// Whether the apply first asks Docker for its buildx and Compose plugins ([`plugins_missing`]): on in the
+    /// daemon, off in a test that scripts its commands.
+    pub plugins: bool,
     /// How an edit reaches each service, written on the plan before it is rendered (the dev loop's, handed in by
     /// the server). `None`: nothing is written.
     pub annotate: Option<super::up::Annotate>,
@@ -366,6 +369,7 @@ impl StackOptions {
             guard_record: None,
             on_applied: None,
             fit: true,
+            plugins: true,
             annotate: None,
             publish: None,
         }
@@ -452,6 +456,22 @@ pub async fn router_serving(port: u32, timeout: Duration) -> Option<String> {
     .then(|| id.to_string())
 }
 
+/// What Docker lacks of the plugins the engine runs, in plain words, from the answers of `docker buildx version` and
+/// `docker compose version`; `None` when both answered. Pure.
+pub fn plugins_missing(buildx: &RunOut, compose: &RunOut) -> Option<String> {
+    if let Some(error) = buildx.error.as_ref().filter(|_| buildx.status != 0) {
+        return Some(format!("Docker could not be run: {error}"));
+    }
+    let mut said = Vec::new();
+    if buildx.status != 0 {
+        said.push("Docker's buildx plugin is missing; install docker-buildx-plugin.");
+    }
+    if compose.status != 0 {
+        said.push("Docker's Compose plugin is missing; install docker-compose-plugin.");
+    }
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 /// The last render's Compose services, in order, and its long-running keys.
 type LastRender = (IndexMap<String, Value>, Vec<String>);
 
@@ -468,6 +488,8 @@ pub struct DockerStack {
     before_known: std::sync::atomic::AtomicBool,
     host_arch: tokio::sync::OnceCell<String>,
     builder: tokio::sync::OnceCell<Vec<String>>,
+    /// Set once Docker was found with its buildx and Compose plugins: asked once a serve, and again only after a miss.
+    plugins: tokio::sync::OnceCell<()>,
     railpack: tokio::sync::OnceCell<Result<String, String>>,
     /// The router started before the builds: awaited before the first wave.
     early: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
@@ -499,6 +521,7 @@ impl DockerStack {
             before_known: std::sync::atomic::AtomicBool::new(true),
             host_arch: Default::default(),
             builder: Default::default(),
+            plugins: Default::default(),
             railpack: Default::default(),
             early: Default::default(),
             router_file: StdMutex::new(None),
@@ -981,6 +1004,26 @@ impl Stack for DockerStack {
             detail: state.detail,
             attached: state.attached,
         })
+    }
+
+    /// `docker buildx version` and `docker compose version`, side by side, until both answer: one ask a serve.
+    async fn docker_ready(&self) -> Result<(), String> {
+        if !self.options.plugins {
+            return Ok(());
+        }
+        self.plugins
+            .get_or_try_init(|| async {
+                let (buildx, compose) = tokio::join!(
+                    self.docker(strings(["buildx", "version"])),
+                    self.docker(strings(["compose", "version"]))
+                );
+                match plugins_missing(&buildx, &compose) {
+                    Some(missing) => Err(missing),
+                    None => Ok(()),
+                }
+            })
+            .await
+            .map(|_| ())
     }
 
     /// The deployed image of one service, probed. A service with no deployed image is not probed: Compose pulls it in

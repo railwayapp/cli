@@ -186,6 +186,7 @@ pub(crate) fn quick() -> StackOptions {
         guard_record: None,
         on_applied: None,
         fit: false,
+        plugins: false,
         annotate: Some(Arc::new(
             crate::commands::stack_engine::devmode::dev_plan::annotate_plan,
         )),
@@ -2836,4 +2837,107 @@ pub(crate) fn build_variables_and_context_excludes_answer_as_the_reference() {
     )("migrations/pending/x.sql"));
     assert!(!reuse::context_excludes(None, &[])("anything"));
     assert!(!reuse::context_excludes(Some(""), &[])("anything"));
+}
+
+// A Docker without its buildx or Compose plugin: the bring-up fails at its `docker` step, after the guard, in plain
+// words that name the plugin, with nothing built or started (not Docker's raw "unknown command"). With both, the
+// plugins are asked once a serve, never again by a later bring-up.
+#[tokio::test]
+pub(crate) async fn a_docker_without_buildx_or_compose_is_said_plainly_and_asked_once() {
+    struct Plugins {
+        docker: Fake,
+        missing: Vec<&'static str>,
+    }
+    #[async_trait]
+    impl Exec for Plugins {
+        async fn run(&self, cmd: Cmd) -> RunOut {
+            let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            if cmd.program == "docker"
+                && let [plugin, "version"] = a.as_slice()
+                && self.missing.contains(plugin)
+            {
+                self.docker.calls.lock().unwrap().push(cmd.line());
+                return no(&format!("docker: unknown command: docker {plugin}"));
+            }
+            self.docker.run(cmd).await
+        }
+    }
+    let asks_plugins = || StackOptions {
+        plugins: true,
+        ..quick()
+    };
+    let context = tempfile::tempdir().unwrap();
+    let plan = three(context.path());
+    for (missing, said) in [
+        (
+            vec!["buildx"],
+            "Docker's buildx plugin is missing; install docker-buildx-plugin.",
+        ),
+        (
+            vec!["compose"],
+            "Docker's Compose plugin is missing; install docker-compose-plugin.",
+        ),
+        (
+            vec!["buildx", "compose"],
+            "Docker's buildx plugin is missing; install docker-buildx-plugin. Docker's Compose plugin is missing; install docker-compose-plugin.",
+        ),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let exec = Arc::new(Plugins {
+            docker: Fake::for_plan(&plan),
+            missing,
+        });
+        let stack = Arc::new(DockerStack::with(
+            state.path(),
+            exec.clone(),
+            asks_plugins(),
+        ));
+        let job = bring_up(state.path(), stack, plan.clone()).await;
+        let failure = job.failure.expect("refused");
+        assert_eq!(
+            (failure.step.as_str(), failure.reason.as_str()),
+            ("docker", said)
+        );
+        let calls = exec.docker.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("docker buildx build") || c.contains(" up ")),
+            "nothing built or started: {calls:#?}"
+        );
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::for_plan(&plan));
+    let stack = Arc::new(DockerStack::with(
+        state.path(),
+        fake.clone(),
+        asks_plugins(),
+    ));
+    for _ in 0..2 {
+        let job = bring_up(state.path(), stack.clone(), plan.clone()).await;
+        assert_eq!(job.state, JobState::Done, "{job:?}");
+    }
+    let asked = |line: &str| fake.calls().iter().filter(|c| *c == line).count();
+    assert_eq!(
+        (
+            asked("docker buildx version"),
+            asked("docker compose version")
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+pub(crate) fn a_docker_that_cannot_be_run_is_not_called_a_missing_plugin() {
+    let gone = RunOut {
+        status: -1,
+        error: Some("No such file or directory (os error 2)".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        plugins_missing(&gone, &gone).as_deref(),
+        Some("Docker could not be run: No such file or directory (os error 2)")
+    );
+    assert_eq!(plugins_missing(&ok(""), &ok("")), None);
 }

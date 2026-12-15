@@ -489,6 +489,15 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
     let ctx = Ctx::new(paths);
     // `/plan/up` brings services up through the real Docker stack (stack.rs).
     hosts::install_for(&ctx);
+    // Docker's buildx and Compose plugins, asked once at start off the start's path: a miss is said here, and each
+    // bring-up refuses in the same words (stack.rs `docker_ready`).
+    tokio::spawn(async {
+        if let Some(stack) = super::up::installed_stack()
+            && let Err(missing) = stack.docker_ready().await
+        {
+            eprintln!("railway stack serve: {missing}");
+        }
+    });
     if let Ok((_, in_use)) = plan::take_plan(&ctx.paths.state, types::PlanHow::Start) {
         *ctx.plan_in_use.lock_anyway() = in_use;
     }
