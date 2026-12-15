@@ -1,5 +1,5 @@
-//! `edit-in-sandbox` where no engine runs: the files are changed over
-//! `/ws/files` with a `files:read files:write` token, as the SDK writes them.
+//! `edit-in-sandbox`: the files are changed over `/ws/files` with a
+//! `files:read files:write` token, as the SDK writes them.
 //!
 //! Check everything, then apply: every file an edit touches is read first and
 //! every edit is checked against what an earlier edit of the same call left
@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use super::edit::Edit;
 use super::read::{READ_LIMIT, is_binary};
 use super::{
-    Ctx, READ_TOOL, Target, Tier, Tokens, ToolError, absolute, content_hash, next_call, short,
-    success,
+    Ctx, READ_TOOL, Target, Tokens, ToolError, absolute, content_hash, next_call, short, success,
 };
 use crate::controllers::sandbox_files::{FilesConnection, FilesError};
 use crate::controllers::shell_token::ShellScope;
@@ -94,8 +93,8 @@ fn read_first(error: ToolError, path: &str) -> ToolError {
 }
 
 /// Check every edit against `original` (each touched file as it is now) and
-/// what earlier edits of the call leave; the steps to write when all hold. The
-/// rules are the engine's: changing a file that exists needs the hash a read
+/// what earlier edits of the call leave; the steps to write when all hold:
+/// changing a file that exists needs the hash a read
 /// gave, unless an earlier edit of this call made what it holds; a replace
 /// needs its old string once (or `replaceAll`); a rename needs a free target.
 pub(super) fn plan(
@@ -241,7 +240,7 @@ pub(super) fn plan(
                         format!("{nothing}: there is no file {path}."),
                     ));
                 };
-                seen(hash.as_ref(), &have)?;
+                seen(Some(hash), &have)?;
                 if to != &path && now.get(to).is_some_and(Option::is_some) {
                     return Err(refused(
                         "path_exists",
@@ -351,7 +350,7 @@ async fn apply(conn: &mut FilesConnection, step: &Step) -> Result<(), FilesError
     }
 }
 
-/// Edit the files directly (no engine). `edits` carry the caller's paths;
+/// Edit the files. `edits` carry the caller's paths;
 /// relative ones resolve under `root`.
 pub(super) async fn edit<T: Tokens>(
     ctx: &Ctx<'_, T>,
@@ -411,12 +410,7 @@ pub(super) async fn edit<T: Tokens>(
     let n = edits.len();
     let files = if n == 1 { "" } else { "s" };
     Ok(success(
-        match ctx.tier {
-            Tier::Gated => format!(
-                "Edited {n} file{files} directly (no engine runs here, so the change is not recorded and nothing reloads)."
-            ),
-            Tier::Open => format!("Edited {n} file{files}."),
-        },
+        format!("Edited {n} file{files}."),
         json!({ "sandbox": target.summary(), "engine": false, "applied": applied }),
     ))
 }

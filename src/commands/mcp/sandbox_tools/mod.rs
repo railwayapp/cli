@@ -9,12 +9,9 @@
 //!   command's whole process group the way its time limit does;
 //! - files are read over `/ws/files`, and listed or searched with one fixed
 //!   command over `/ws/exec`;
-//! - edits go through the stack engine inside the sandbox when one runs
-//!   there (its `PATCH /v1/files`, reached with `railway stack relay` over
-//!   `/ws/exec`), so each edit is checked against the hashes reads gave,
-//!   applied all or none, and recorded under the caller's name. With no
-//!   engine they go straight to the files over `/ws/files`, every check made
-//!   before anything is written, and the answer says `engine: false`.
+//! - edits go straight to the files over `/ws/files`, each checked against
+//!   the hashes reads gave and every check made before anything is written.
+//!   Whatever watches the files in the sandbox picks the change up.
 //!
 //! The proxy appends these definitions to the hosted `tools/list` and answers
 //! their `tools/call`s in-process; a hosted tool of the same name wins.
@@ -42,14 +39,9 @@ pub(crate) const READ_TOOL: &str = "read-in-sandbox";
 pub(crate) const EDIT_TOOL: &str = "edit-in-sandbox";
 pub(crate) const TOOL_NAMES: [&str; 3] = [EXEC_TOOL, READ_TOOL, EDIT_TOOL];
 
-/// The local tool definitions, as a `tools/list` result carries them, worded
-/// for `tier`.
-pub(crate) fn definitions(tier: Tier) -> Vec<Value> {
-    vec![
-        exec::definition(),
-        read::definition(),
-        edit::definition(tier),
-    ]
+/// The local tool definitions, as a `tools/list` result carries them.
+pub(crate) fn definitions() -> Vec<Value> {
+    vec![exec::definition(), read::definition(), edit::definition()]
 }
 
 /// The hosted tool the local tools are listed beside: `create-sandbox`, which
@@ -58,23 +50,6 @@ pub(crate) fn definitions(tier: Tier) -> Vec<Value> {
 /// listed; without it (signed out, or an older server) they are not.
 pub(crate) const LISTED_WITH: &str = "create-sandbox";
 
-/// Hosted tools that exist only behind the hosted sandbox gates. They decide
-/// only how the local tools are worded (see [`Tier`]), never whether they are
-/// listed.
-pub(crate) const GATED_SANDBOX_TOOLS: [&str; 2] = ["sandbox-status", "sandbox-fork"];
-
-/// What the hosted listing offers this person, and so what the local tools'
-/// text may name.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Tier {
-    /// Only the ungated hosted sandbox tools: no text names a gated tool or
-    /// the stack engine, which these sandboxes do not run.
-    #[default]
-    Open,
-    /// The gated hosted sandbox tools are listed too: the full text.
-    Gated,
-}
-
 /// What merging the local tools into one hosted listing did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Merged {
@@ -82,12 +57,10 @@ pub(crate) struct Merged {
     pub listed: Vec<&'static str>,
     /// Local tools left out because a hosted tool has the same name.
     pub shadowed: Vec<&'static str>,
-    /// How the listed tools are worded.
-    pub tier: Tier,
 }
 
-/// One hosted `tools/list`, read page by page. The gate is decided over every
-/// page of the listing, and the local tools are appended once, to the last
+/// One hosted `tools/list`, read page by page. Whether `create-sandbox` is
+/// listed is decided over every page of the listing, and the local tools are appended once, to the last
 /// page (the one with no `nextCursor`).
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
@@ -119,13 +92,10 @@ impl Listing {
         if !hosted.contains(LISTED_WITH) {
             return Some(merged);
         }
-        if GATED_SANDBOX_TOOLS.iter().any(|g| hosted.contains(*g)) {
-            merged.tier = Tier::Gated;
-        }
         let tools = msg
             .pointer_mut("/result/tools")
             .and_then(Value::as_array_mut)?;
-        for definition in definitions(merged.tier) {
+        for definition in definitions() {
             let name = definition["name"].as_str().unwrap_or_default();
             let Some(known) = TOOL_NAMES.iter().copied().find(|n| *n == name) else {
                 continue;
@@ -164,8 +134,8 @@ pub(crate) fn local_call_name(msg: &Value) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ToolError {
     pub code: &'static str,
-    /// `local` (the arguments or this machine), `platform` (token, bridge) or
-    /// `engine` (the stack engine in the sandbox).
+    /// `local` (the arguments or this machine) or `platform` (token,
+    /// bridge).
     pub source: &'static str,
     pub message: String,
     pub retryable: bool,
@@ -234,7 +204,7 @@ pub(crate) fn output_schema(successes: Vec<Value>) -> Value {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
-                    "source": { "enum": ["local", "platform", "engine"] },
+                    "source": { "enum": ["local", "platform"] },
                     "message": { "type": "string" },
                     "retryable": { "type": "boolean" },
                     "detail": { "type": "object" },
@@ -581,8 +551,6 @@ pub(crate) struct Ctx<'a, T: Tokens> {
     pub heartbeats: &'a Heartbeats,
     /// The runs started with a `key` in this process.
     pub run_keys: &'a RunKeys,
-    /// How the last listing worded the tools; answers are worded the same.
-    pub tier: Tier,
 }
 
 fn token_error(e: anyhow::Error) -> ToolError {
@@ -788,7 +756,7 @@ pub(crate) fn absolute(root: &str, path: &str) -> String {
     format!("{}/{}", root.trim_end_matches('/'), rel)
 }
 
-/// The engine's hash of a file's content: the first 16 hex digits of its
+/// A file's hash: the first 16 hex digits of its
 /// SHA-256. Reads give it so edits can name what they replace.
 pub(crate) fn content_hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
