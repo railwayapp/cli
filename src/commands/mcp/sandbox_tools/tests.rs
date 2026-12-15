@@ -156,9 +156,8 @@ fn the_local_tools_read_the_same_with_or_without_the_gated_tools() {
     assert_eq!(
         edit["description"],
         "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
-Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
-Every edit is checked before any is written, then the edits are written straight to the files. Relative paths are \
-under the sandbox's working directory. To run commands use exec-in-sandbox."
+Every edit is checked before any is written. Relative paths are under the sandbox's working directory. To run \
+commands use exec-in-sandbox."
     );
     let mut inputs: Vec<&String> = edit["inputSchema"]["properties"]
         .as_object()
@@ -291,13 +290,6 @@ fn the_target_comes_from_the_call_then_this_machine() {
             .code,
         "environment_required"
     );
-}
-
-#[test]
-fn content_hash_is_the_first_16_hex_digits_of_sha256() {
-    // The first 16 hex digits of SHA-256.
-    assert_eq!(content_hash(b""), "e3b0c44298fc1c14");
-    assert_eq!(content_hash(b"abc"), "ba7816bf8f01cfea");
 }
 
 #[test]
@@ -750,17 +742,11 @@ fn lines_are_cut_as_asked() {
 #[test]
 fn a_large_file_read_by_range_counts_lines_as_a_whole_read_does() {
     // The sandbox's answer for lines 2-3 of "l1\nl2\nl3\nl4" (no last newline).
-    let got = read::parse_range_output("#a7bcc066fe4c9a49 3 0 text\nl2\nl3\n", 11, Some(2));
+    let got = read::parse_range_output("#3 0 text\nl2\nl3\n", 11, Some(2));
     let whole = read::cut_lines("l1\nl2\nl3\nl4", Some(2), Some(3));
-    assert_eq!(
-        got,
-        Some(read::Ranged::Text {
-            hash: "a7bcc066fe4c9a49".into(),
-            cut: whole
-        })
-    );
-    let past = read::parse_range_output("#a7bcc066fe4c9a49 3 0 text\n", 11, Some(9));
-    let Some(read::Ranged::Text { cut, .. }) = past else {
+    assert_eq!(got, Some(read::Ranged::Text(whole)));
+    let past = read::parse_range_output("#3 0 text\n", 11, Some(9));
+    let Some(read::Ranged::Text(cut)) = past else {
         panic!("{past:?}")
     };
     assert_eq!((cut.from, cut.to, cut.total), (9, 8, 4));
@@ -910,8 +896,8 @@ fn edit_arguments_are_checked() {
     let parsed = parse(json!({ "edits": [
         { "path": "a.ts", "oldString": "x", "newString": "y", "replaceAll": true },
         { "path": "b.ts", "content": "" },
-        { "path": "c.ts", "delete": true, "hash": "0123456789abcdef" },
-        { "path": "d.ts", "renameTo": "e.ts", "hash": "0123456789abcdef" }
+        { "path": "c.ts", "delete": true },
+        { "path": "d.ts", "renameTo": "e.ts" }
     ] }))
     .unwrap();
     assert_eq!(parsed.edits.len(), 4);
@@ -919,14 +905,6 @@ fn edit_arguments_are_checked() {
     let code = |v: Value| parse(v).unwrap_err().code;
     assert_eq!(code(json!({ "edits": [] })), "invalid_arguments");
     assert_eq!(code(json!({})), "invalid_arguments");
-    assert_eq!(
-        code(json!({ "edits": [{ "path": "a", "delete": true }] })),
-        "hash_required"
-    );
-    // A rename has no old text to guard it, so it needs the hash.
-    let rename = parse(json!({ "edits": [{ "path": "a", "renameTo": "b" }] })).unwrap_err();
-    assert_eq!(rename.code, "hash_required");
-    assert_eq!(rename.next[0]["tool"], READ_TOOL);
     // One call carries at most 16 MiB of text.
     let big = "x".repeat(9 * 1024 * 1024);
     let too_large = parse(
@@ -949,10 +927,6 @@ fn edit_arguments_are_checked() {
         "invalid_arguments"
     );
     assert_eq!(
-        code(json!({ "edits": [{ "path": "a", "content": "x", "hash": "a b" }] })),
-        "invalid_arguments"
-    );
-    assert_eq!(
         code(json!({ "edits": [{ "path": "a", "content": "x" }], "as": "two words" })),
         "invalid_arguments"
     );
@@ -960,11 +934,6 @@ fn edit_arguments_are_checked() {
         code(json!({ "edits": [{ "path": "a", "content": "x" }], "key": "a/b" })),
         "invalid_arguments"
     );
-    let indexed = parse(
-        json!({ "edits": [{ "path": "a", "content": "x" }, { "path": "b", "delete": true }] }),
-    )
-    .unwrap_err();
-    assert_eq!(indexed.detail["index"], 1);
 }
 
 #[test]
@@ -976,14 +945,13 @@ fn direct_edits_are_all_checked_before_any_is_written() {
         ("/w/b".to_string(), Some(b"bee".to_vec())),
         ("/w/new".to_string(), None),
     ]);
-    let hash_b = content_hash(b"bee");
-    // A file made earlier in the call needs no hash after; the plan is in order.
+    // The plan is in order.
     let steps = plan(
         &edits(json!([
             { "path": "/w/new", "content": "one" },
             { "path": "/w/new", "content": "two" },
             { "path": "/w/a", "oldString": "x = 1", "newString": "x = 2", "replaceAll": true },
-            { "path": "/w/b", "renameTo": "/w/new2", "hash": hash_b }
+            { "path": "/w/b", "renameTo": "/w/new2" }
         ])),
         &original,
     )
@@ -996,9 +964,7 @@ fn direct_edits_are_all_checked_before_any_is_written() {
             bytes: b"x = 2\nx = 2\n".to_vec()
         }
     );
-    assert!(
-        matches!(&steps[3], Step::Rename { to, hash, .. } if to == "/w/new2" && *hash == hash_b)
-    );
+    assert!(matches!(&steps[3], Step::Rename { to, .. } if to == "/w/new2"));
 
     let refused = |v: Value| plan(&edits(v), &original).unwrap_err();
     assert_eq!(
@@ -1010,18 +976,10 @@ fn direct_edits_are_all_checked_before_any_is_written() {
         "no_match"
     );
     assert_eq!(
-        refused(json!([{ "path": "/w/b", "content": "c" }])).code,
-        "hash_required"
-    );
-    assert_eq!(
-        refused(json!([{ "path": "/w/b", "content": "c", "hash": "0000000000000000" }])).code,
-        "hash_mismatch"
-    );
-    assert_eq!(
-        refused(json!([{ "path": "/w/new", "delete": true, "hash": "h" }])).code,
+        refused(json!([{ "path": "/w/new", "delete": true }])).code,
         "file_not_found"
     );
-    let taken = refused(json!([{ "path": "/w/b", "renameTo": "/w/a", "hash": hash_b }]));
+    let taken = refused(json!([{ "path": "/w/b", "renameTo": "/w/a" }]));
     assert_eq!(
         (taken.code, taken.detail["path"].as_str()),
         ("path_exists", Some("/w/a"))
@@ -1029,7 +987,7 @@ fn direct_edits_are_all_checked_before_any_is_written() {
     // The second edit fails, so there is no plan at all: nothing is written.
     let second = refused(json!([
         { "path": "/w/new", "content": "fine" },
-        { "path": "/w/b", "content": "c", "hash": "0000000000000000" }
+        { "path": "/w/a", "oldString": "zzz", "newString": "y" }
     ]));
     assert_eq!(second.detail["index"], 1);
 }
@@ -1469,7 +1427,6 @@ mod protocol {
             .await;
         let out = &result["structuredContent"];
         assert_eq!(out["files"][0]["content"], "one\ntwo\nthree\n");
-        assert_eq!(out["files"][0]["hash"], content_hash(b"one\ntwo\nthree\n"));
         assert_eq!(out["files"][1]["content"], "two\n");
         assert_eq!(
             out["files"][1]["lines"],
@@ -1559,20 +1516,19 @@ mod protocol {
     async fn edits_go_to_the_files_checked_first() {
         let h = Harness::new().await;
         let before = h.seen.files.lock().unwrap().clone();
-        let a_hash = content_hash(b"one\ntwo\nthree\n");
 
-        // All or none: the second edit's stale hash refuses the call, and the
-        // first edit is not applied either.
+        // All or none: the second edit's missing old string refuses the call,
+        // and the first edit is not applied either.
         let stale = h
             .call(
                 EDIT_TOOL,
                 json!({ "edits": [
                 { "path": "new.txt", "content": "made\n" },
-                { "path": "src/a.ts", "content": "x", "hash": "0000000000000000" }
+                { "path": "src/a.ts", "oldString": "zzz", "newString": "y" }
             ] }),
             )
             .await;
-        assert_eq!(code_of(&stale), "hash_mismatch");
+        assert_eq!(code_of(&stale), "no_match");
         assert_eq!(
             stale["structuredContent"]["error"]["detail"]["path"],
             "src/a.ts"
@@ -1582,14 +1538,6 @@ mod protocol {
             json!(["src/a.ts"])
         );
         assert_eq!(*h.seen.files.lock().unwrap(), before);
-        // Overwriting a file that exists needs its hash.
-        let unhashed = h
-            .call(
-                EDIT_TOOL,
-                json!({ "edits": [{ "path": "src/a.ts", "content": "x" }] }),
-            )
-            .await;
-        assert_eq!(code_of(&unhashed), "hash_required");
 
         let result = h
             .call(
@@ -1597,8 +1545,7 @@ mod protocol {
                 json!({ "edits": [
                 { "path": "src/a.ts", "oldString": "two", "newString": "2" },
                 { "path": "docs/new.md", "content": "hello\n" },
-                { "path": "/work/app/logo.png", "renameTo": "assets/logo.png",
-                  "hash": content_hash(&[0x89, b'P', b'N', b'G', 0, 1, 2]) }
+                { "path": "/work/app/logo.png", "renameTo": "assets/logo.png" }
             ] }),
             )
             .await;
@@ -1612,9 +1559,9 @@ mod protocol {
         assert_eq!(
             out["applied"],
             json!([
-                { "path": "src/a.ts", "op": "replace", "hash": content_hash(b"one\n2\nthree\n") },
-                { "path": "docs/new.md", "op": "write", "hash": content_hash(b"hello\n") },
-                { "path": "assets/logo.png", "op": "rename", "hash": content_hash(&[0x89, b'P', b'N', b'G', 0, 1, 2]) }
+                { "path": "src/a.ts", "op": "replace" },
+                { "path": "docs/new.md", "op": "write" },
+                { "path": "assets/logo.png", "op": "rename" }
             ])
         );
         let files = h.seen.files.lock().unwrap().clone();
@@ -1622,16 +1569,12 @@ mod protocol {
         assert_eq!(files["/work/app/docs/new.md"], b"hello\n");
         assert!(files.contains_key("/work/app/assets/logo.png"));
         assert!(!files.contains_key("/work/app/logo.png"));
-        assert_ne!(a_hash, content_hash(&files["/work/app/src/a.ts"]));
 
-        // Deleting needs the hash too.
-        let deleted = h
-            .call(EDIT_TOOL, json!({ "edits": [{ "path": "docs/new.md", "delete": true, "hash": content_hash(b"hello\n") }] }))
-            .await;
-        assert_eq!(
-            deleted["structuredContent"]["applied"][0]["hash"],
-            Value::Null
-        );
+        h.call(
+            EDIT_TOOL,
+            json!({ "edits": [{ "path": "docs/new.md", "delete": true }] }),
+        )
+        .await;
         assert!(
             !h.seen
                 .files

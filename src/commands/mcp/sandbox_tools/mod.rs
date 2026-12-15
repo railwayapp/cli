@@ -9,8 +9,8 @@
 //!   command's whole process group the way its time limit does;
 //! - files are read over `/ws/files`, and listed or searched with one fixed
 //!   command over `/ws/exec`;
-//! - edits go straight to the files over `/ws/files`, each checked against
-//!   the hashes reads gave and every check made before anything is written.
+//! - edits go straight to the files over `/ws/files`, every check made
+//!   before anything is written.
 //!   Whatever watches the files in the sandbox picks the change up.
 //!
 //! The proxy appends these definitions to the hosted `tools/list` and answers
@@ -750,14 +750,6 @@ pub(crate) fn absolute(root: &str, path: &str) -> String {
         return root.to_string();
     }
     format!("{}/{}", root.trim_end_matches('/'), rel)
-}
-
-/// A file's hash: the first 16 hex digits of its
-/// SHA-256. Reads give it so edits can name what they replace.
-pub(crate) fn content_hash(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // ---- dispatch -----------------------------------------------------------------------------------------------
