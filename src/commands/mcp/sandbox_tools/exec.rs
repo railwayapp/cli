@@ -1,0 +1,370 @@
+//! `exec-in-sandbox`: run a shell command in the sandbox, read a long one back
+//! by handle, or stop it.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use rand::Rng;
+use serde_json::{Value, json};
+
+use super::{
+    Args, Ctx, EXEC_TOOL, TargetDefaults, Tokens, ToolError, check_path, exclusive, invalid,
+    next_call, resolve_target, success, target_args, unreachable_error,
+};
+use crate::controllers::sandbox_exec::{self, CaptureEnd, CaptureOptions, Captured};
+use crate::controllers::shell_token::ShellScope;
+use crate::util::shell::shell_quote;
+
+/// The end of a command's output an answer keeps.
+pub(super) const OUTPUT_BYTES: usize = 32 * 1024;
+const DEFAULT_WAIT_SECS: i64 = 45;
+const DEFAULT_TIMEOUT_SECS: i64 = 600;
+/// GNU `timeout`'s exit status when the limit ran out.
+const TIMED_OUT_EXIT: i32 = 124;
+
+pub(super) fn definition() -> Value {
+    json!({
+        "name": EXEC_TOOL,
+        "title": "Run a command in a sandbox",
+        "description": "Run a shell command in a sandbox (tests, git, scripts) and return its exit code and output \
+    (stdout and stderr together, the last 32 KB). A command that outlasts waitSec keeps running and is read back by \
+    `handle`; `stop: true` with the handle stops it. A non-zero exit is a result, not an error. For long output, \
+    redirect it to a file (`cmd > out.log 2>&1`) and read it by range with read-in-sandbox; to look at or search \
+    files use read-in-sandbox, and to change them use edit-in-sandbox. Runs on this machine straight to the sandbox.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sandbox": { "type": "string", "description": "The sandbox's id. Defaults to the active sandbox." },
+                "environmentId": { "type": "string", "description": "The sandbox's environment, when it is not known here." },
+                "command": { "type": "string", "maxLength": 64000, "description": "A shell command (sh -c)." },
+                "cwd": { "type": "string", "description": "Directory to run in. Defaults to the sandbox's working directory." },
+                "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Variables to set for the command." },
+                "timeoutSec": { "type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this long (default 600)." },
+                "handle": { "type": "string", "description": "A handle from an earlier call: read that command back." },
+                "stop": { "type": "boolean", "description": "With handle: stop that command (TERM, then KILL after 10 s)." },
+                "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "description": "How long to wait before answering with the command still running (default 45)." }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Run a command in a sandbox",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        }
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Mode {
+    Run {
+        command: String,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+        timeout_secs: i64,
+    },
+    ReadBack {
+        session: String,
+    },
+    Stop {
+        session: String,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Parsed {
+    pub sandbox: Option<String>,
+    pub environment: Option<String>,
+    pub mode: Mode,
+    pub wait: Duration,
+}
+
+/// A handle names its sandbox and the command's durable session.
+pub(super) fn handle_of(sandbox_id: &str, session: &str) -> String {
+    format!("run:{sandbox_id}:{session}")
+}
+
+fn session_ok(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 128
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// `(sandbox id, session)` from a handle; a bare session name is taken too.
+pub(super) fn parse_handle(handle: &str) -> Result<(Option<String>, String), ToolError> {
+    let bad = || invalid("handle", "is not a handle this tool gave");
+    match handle.strip_prefix("run:") {
+        Some(rest) => {
+            let (sandbox, session) = rest.split_once(':').ok_or_else(bad)?;
+            if sandbox.is_empty() || !session_ok(session) {
+                return Err(bad());
+            }
+            Ok((Some(sandbox.to_string()), session.to_string()))
+        }
+        None if session_ok(handle) => Ok((None, handle.to_string())),
+        None => Err(bad()),
+    }
+}
+
+fn env_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.len() <= 200
+}
+
+pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
+    let mut args = Args::of(arguments)?;
+    let (mut sandbox, environment) = target_args(&mut args)?;
+    let command = args.string("command", 64_000)?;
+    let handle = args.string("handle", 300)?;
+    let stop = args.flag("stop")?.unwrap_or(false);
+    let cwd = args.string("cwd", 4096)?;
+    if let Some(cwd) = &cwd {
+        check_path("cwd", cwd)?;
+    }
+    let env = match args.raw("env") {
+        None => BTreeMap::new(),
+        Some(Value::Object(map)) => {
+            if map.len() > 100 {
+                return Err(invalid("env", "has more than 100 variables"));
+            }
+            let mut env = BTreeMap::new();
+            for (name, value) in map {
+                if !env_name_ok(&name) {
+                    return Err(invalid(
+                        "env",
+                        &format!("has a name that is not a variable name: {name:?}"),
+                    ));
+                }
+                match value {
+                    Value::String(v) if !v.contains('\0') && v.len() <= 64_000 => {
+                        env.insert(name, v);
+                    }
+                    _ => return Err(invalid("env", &format!("{name} must be a string"))),
+                }
+            }
+            env
+        }
+        Some(_) => return Err(invalid("env", "must be an object of strings")),
+    };
+    let timeout = args.int("timeoutSec", 1, 3600)?;
+    let wait = args.int("waitSec", 0, 50)?.unwrap_or(DEFAULT_WAIT_SECS);
+    args.finish()?;
+
+    let mode = match (command, handle, stop) {
+        (Some(_), Some(_), _) | (None, None, false) => {
+            return Err(exclusive(&["command", "handle"]));
+        }
+        (Some(_), None, true) => return Err(exclusive(&["command", "stop"])),
+        (None, None, true) => {
+            return Err(ToolError::arg(
+                "handle_required",
+                "stop needs the command's handle.",
+            ));
+        }
+        (Some(command), None, false) => Mode::Run {
+            command,
+            cwd,
+            env,
+            timeout_secs: timeout.unwrap_or(DEFAULT_TIMEOUT_SECS),
+        },
+        (None, Some(handle), stop) => {
+            if cwd.is_some() || !env.is_empty() || timeout.is_some() {
+                return Err(ToolError::arg(
+                    "exclusive_arguments",
+                    "cwd, env and timeoutSec go with a command, not a handle.",
+                )
+                .detail(json!({ "fields": ["handle", "cwd", "env", "timeoutSec"] })));
+            }
+            let (from_handle, session) = parse_handle(&handle)?;
+            match (&sandbox, from_handle) {
+                (Some(named), Some(from)) if *named != from => {
+                    return Err(invalid(
+                        "handle",
+                        "belongs to another sandbox than `sandbox`",
+                    ));
+                }
+                (None, Some(from)) => sandbox = Some(from),
+                _ => {}
+            }
+            if stop {
+                Mode::Stop { session }
+            } else {
+                Mode::ReadBack { session }
+            }
+        }
+    };
+    Ok(Parsed {
+        sandbox,
+        environment,
+        mode,
+        wait: Duration::from_secs(wait as u64),
+    })
+}
+
+/// The shell text sent to the bridge: the directory, the variables, then the
+/// command under a time limit (when the sandbox has `timeout`). Every value
+/// the caller gave reaches the shell quoted.
+pub(super) fn build_command(
+    command: &str,
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeout_secs: i64,
+) -> String {
+    let mut script = String::new();
+    if let Some(cwd) = cwd {
+        script.push_str(&format!("cd -- {} || exit 1\n", shell_quote(cwd)));
+    }
+    for (name, value) in env {
+        script.push_str(&format!("export {name}={}\n", shell_quote(value)));
+    }
+    let quoted = shell_quote(command);
+    script.push_str(&format!(
+        "if command -v timeout >/dev/null 2>&1; then exec timeout -k 10 {timeout_secs} sh -c {quoted}; \
+else exec sh -c {quoted}; fi"
+    ));
+    script
+}
+
+fn new_session_name() -> String {
+    let bytes: [u8; 8] = rand::thread_rng().r#gen();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("agent-{hex}")
+}
+
+pub(super) async fn call<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    arguments: Option<&Value>,
+    defaults: &TargetDefaults,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<Value, ToolError> {
+    let parsed = parse(arguments)?;
+    let target = resolve_target(parsed.sandbox.clone(), parsed.environment.clone(), defaults)?;
+    let ws = ctx
+        .open(&target, ShellScope::Shell, &ctx.exec_endpoint)
+        .await?;
+    let started = Instant::now();
+    let (options, fresh) = match &parsed.mode {
+        Mode::Run {
+            command,
+            cwd,
+            env,
+            timeout_secs,
+        } => (
+            CaptureOptions {
+                command: Some(build_command(command, cwd.as_deref(), env, *timeout_secs)),
+                session: Some(new_session_name()),
+                resume_from_last_read: false,
+                wait: parsed.wait,
+                stop: false,
+                keep_bytes: OUTPUT_BYTES,
+            },
+            true,
+        ),
+        Mode::ReadBack { session } => (
+            CaptureOptions {
+                command: None,
+                session: Some(session.clone()),
+                resume_from_last_read: true,
+                wait: parsed.wait,
+                stop: false,
+                keep_bytes: OUTPUT_BYTES,
+            },
+            false,
+        ),
+        Mode::Stop { session } => (
+            CaptureOptions {
+                command: None,
+                session: Some(session.clone()),
+                resume_from_last_read: true,
+                wait: parsed.wait,
+                stop: true,
+                keep_bytes: OUTPUT_BYTES,
+            },
+            false,
+        ),
+    };
+    let captured = ctx
+        .alive(&target, sandbox_exec::capture(ws, options, cancel))
+        .await
+        .map_err(unreachable_error)?;
+    answer(&target, &captured, fresh, started.elapsed())
+}
+
+/// The answer for a capture that ended.
+pub(super) fn answer(
+    target: &super::Target,
+    captured: &Captured,
+    fresh: bool,
+    elapsed: Duration,
+) -> Result<Value, ToolError> {
+    let handle = captured
+        .session_name
+        .as_deref()
+        .map(|s| handle_of(&target.sandbox_id, s));
+    let (state, exit_code) = match captured.end {
+        CaptureEnd::Exited(code) if code == TIMED_OUT_EXIT => ("timed_out", Some(code)),
+        CaptureEnd::Exited(code) => ("exited", Some(code)),
+        CaptureEnd::Running => ("running", None),
+        CaptureEnd::Stopped(code) => ("stopped", code),
+        CaptureEnd::Closed if captured.durable => ("running", None),
+        CaptureEnd::Closed => {
+            return Err(ToolError::new(
+                "connection_lost",
+                "platform",
+                "The connection to the sandbox closed before the command ended.",
+            )
+            .retryable()
+            .detail(json!({ "handle": handle })));
+        }
+    };
+    let dropped = captured.output.dropped();
+    let mut out = json!({
+        "sandbox": target.summary(),
+        "handle": handle,
+        "state": state,
+        "exitCode": exit_code,
+        "output": captured.output.text(),
+        "truncated": dropped > 0,
+        "durationMs": (fresh && state != "running").then_some(elapsed.as_millis() as u64),
+        "next": [],
+    });
+    if dropped > 0 {
+        out["droppedBytes"] = json!(dropped);
+    }
+    let secs = format!("{:.1} s", elapsed.as_secs_f64());
+    let mut text = match state {
+        "exited" => format!("exit {} in {secs}.", exit_code.unwrap_or(0)),
+        "timed_out" => format!("Timed out after {secs} (the command's time limit ran out)."),
+        "stopped" => format!("Stopped ({}).", handle.as_deref().unwrap_or("no handle")),
+        _ => {
+            out["next"] = json!([next_call(
+                EXEC_TOOL,
+                json!({ "sandbox": target.sandbox_id, "handle": handle }),
+                "read_result",
+            )]);
+            format!(
+                "Still running after {secs} ({}). Read it back with this handle.",
+                handle.as_deref().unwrap_or("no handle")
+            )
+        }
+    };
+    if state == "running" && fresh && !captured.durable {
+        out["durable"] = json!(false);
+        text.push_str(
+            " The sandbox kept no session for it, so it may have stopped when the wait ended.",
+        );
+    }
+    if dropped > 0 {
+        text.push_str(&format!(
+            " Last {} KB shown, {dropped} bytes before it dropped: redirect to a file and read it by range.",
+            super::exec::OUTPUT_BYTES / 1024
+        ));
+    }
+    Ok(success(text, out))
+}
