@@ -4202,7 +4202,7 @@ pub(crate) mod tests {
                 run,
                 events: events.clone(),
                 held_file: Some(held_file.clone()),
-                owner: "sbx".into(),
+                owner: "machine".into(),
                 retry_ms: 30,
             },
         );
@@ -4220,7 +4220,7 @@ pub(crate) mod tests {
             serde_json::from_str(&std::fs::read_to_string(&held_file).unwrap()).unwrap();
         assert_eq!(
             record,
-            serde_json::json!({ "owner": "sbx", "held": ["p-api-1"] })
+            serde_json::json!({ "owner": "machine", "held": ["p-api-1"] })
         );
         assert!(!calls.lock().unwrap().iter().any(|c| c[0] == "start"));
         *allowed.lock().unwrap() = Allowed::Yes;

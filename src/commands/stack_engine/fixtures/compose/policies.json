@@ -289,7 +289,7 @@
             "origin": "railway"
           },
           "RAILWAY_PRIVATE_DOMAIN": {
-            "value": "nightly.railway.internal",
+            "value": "reports.railway.internal",
             "origin": "railway"
           },
           "PORT": {
@@ -297,7 +297,7 @@
             "origin": "railway"
           }
         },
-        "privateDomain": "nightly.railway.internal",
+        "privateDomain": "reports.railway.internal",
         "tcp": [],
         "volumes": [],
         "dependsOn": [],

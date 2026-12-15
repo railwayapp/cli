@@ -1789,7 +1789,7 @@ pub(crate) mod tests {
 
     // A stale edit is refused, never merged; several operations are all or none; no reader sees half a file.
     #[test]
-    fn w8_stale_refused_all_or_none() {
+    fn stale_writes_are_refused_all_or_none() {
         let (_tmp, root) = scratch();
         let base = sha(&root, "src/f0.ts");
         let first = serde_json::to_value(ed(
@@ -1996,7 +1996,7 @@ pub(crate) mod tests {
 
     // A reader in a loop never sees half a file while edits land.
     #[test]
-    fn w8_reader_never_sees_half_a_file() {
+    fn a_reader_never_sees_half_a_file() {
         let (_tmp, root) = scratch();
         let path = root.join("src/big.txt");
         let body = |round: usize| format!("{round:06}\n").repeat(20_000);

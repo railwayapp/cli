@@ -402,7 +402,7 @@ pub fn read_rebind(file: &Path, state_dir: &Path, project: &Path) -> Result<Obj>
     read_rebind_in(file, state_dir, project, machine_id.as_deref())
 }
 
-/// [`read_rebind`], with the machine the platform says this engine is in (`None`: none).
+/// [`read_rebind`], with the machine the caller says this engine is in (`None`: none).
 fn read_rebind_in(
     file: &Path,
     state_dir: &Path,
@@ -642,6 +642,6 @@ pub(crate) mod tests {
             format!("{refused}").contains("needs the engine started with --machine-id"),
             "{refused}"
         );
-        assert!(read_rebind_in(&file, &state_dir, &project, Some("sbx-1")).is_ok());
+        assert!(read_rebind_in(&file, &state_dir, &project, Some("machine-1")).is_ok());
     }
 }

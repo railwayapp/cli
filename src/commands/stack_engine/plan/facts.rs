@@ -1,6 +1,6 @@
 //! What a plan says a person gets, as short lines a test can compare: each service with its source, port,
 //! replicas, restart, public address, start order and volumes; each variable the planner resolved or could not
-//! (not the platform's own); the router's routes; what is off, blocked, attached, not emulated or warned of
+//! (not Railway's own); the router's routes; what is off, blocked, attached, not emulated or warned of
 //! (by subject, not wording). Plans are compared by these facts, never byte for byte.
 
 use serde_json::Value;

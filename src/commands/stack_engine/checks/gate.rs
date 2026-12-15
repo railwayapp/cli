@@ -1,5 +1,5 @@
 //! The production gate: what a check probes when services run their dev servers, and how the last check's answer
-//! is recorded (decisions checks-run-beside-the-dev-servers, set-follows-the-slice, verified-is-the-last-check).
+//! is recorded.
 //!
 //! - The production set: started for a check, ended when the plan changes, when a settle ends a set of an older
 //!   generation and at a seal, and its part of the production state.

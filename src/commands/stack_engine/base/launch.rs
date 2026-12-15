@@ -4,8 +4,8 @@
 //! ([`find_program`]); a relative entry (`.`, `bin`) is never searched, since it would resolve inside whatever
 //! directory the engine runs in, which can be a repository's. A path is started as given.
 //!
-//! ON A MACHINE it sees the machine's whole environment, plus the caller's pairs. A machine is the platform's own
-//! single-purpose machine: its environment is the platform's contract with the tools it installed there (git's
+//! ON A MACHINE it sees the machine's whole environment, plus the caller's pairs. A machine is its caller's own
+//! single-purpose machine: its environment is the caller's contract with the tools it installed there (git's
 //! credential helper reads its token from it), and no person's secrets live there to protect.
 //!
 //! OFF A MACHINE it sees a cleared environment, then only
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(kept, ["PATH", "LC_ALL", "DOCKER_HOST", "JAVA_HOME"]);
     }
 
-    // On a machine the machine's whole environment reaches a child: the platform's own tools (git's credential
+    // On a machine the machine's whole environment reaches a child: the caller's own tools (git's credential
     // helper) read what they need from it.
     #[test]
     fn with_pass_environment_a_child_gets_the_whole_environment() {

@@ -160,7 +160,7 @@ fn service_state(
 
 const CONTRACT_FEED_TEXT: &str = include_str!("../feed_fixtures/contract-feed.json");
 const CONTRACT_CONTAINERS: &str = include_str!("../feed_fixtures/contract-containers.json");
-const PANEL: &str = include_str!("../feed_fixtures/panel-demo-feed.json");
+const DASHBOARD: &str = include_str!("../feed_fixtures/dashboard-demo-feed.json");
 const SCENARIOS_TEXT: &str = include_str!("../feed_fixtures/runtime-scenarios.json");
 
 /// The fixtures' payments key, a test-mode Stripe-shaped key spelled in parts so no provider-shaped literal is in the
@@ -357,7 +357,7 @@ fn departures(fixture: &Json, written: &Json, at: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_panels_fixture_is_a_document_the_port_writes() {
+fn the_dashboards_fixture_is_a_document_the_engine_writes() {
     let (_tmp, dir) = state_dir();
     let saved: Record = serde_json::from_str(&contract_feed()).unwrap();
     let containers = containers_of(&Json::parse(CONTRACT_CONTAINERS).unwrap());
@@ -371,7 +371,7 @@ fn the_panels_fixture_is_a_document_the_port_writes() {
         now_ms(),
     );
     let written = Json::parse(&std::fs::read_to_string(dir.join(FULL_FEED_FILE)).unwrap()).unwrap();
-    let fixture = Json::parse(PANEL).unwrap();
+    let fixture = Json::parse(DASHBOARD).unwrap();
     let (w, f) = (written.as_obj().unwrap(), fixture.as_obj().unwrap());
     assert_eq!(
         (f.get("version"), f.get("kind")),
@@ -1149,7 +1149,7 @@ fn the_public_document_carries_no_secret_from_any_free_text_field() {
     assert!(!web.has("lastLines") && !web.has("somethingNew"));
 }
 
-// Every field a reader of the public document reads (the server's machine tools, the MCP app, the dashboard's panel
+// Every field a reader of the public document reads (the server's machine tools, the MCP app, the dashboard
 // without a token) is in it, with the same name and shape.
 #[test]
 fn the_public_document_keeps_every_field_its_readers_read() {

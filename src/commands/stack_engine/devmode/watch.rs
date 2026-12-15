@@ -565,7 +565,7 @@ mod tests {
     // write can be counted between its truncate and its data by a burst settling from the last round's late events,
     // which is one extra generation (see `follow_bursts`), not what this test measures.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn w2_a_a_flush_right_after_a_change_counts_it() {
+    async fn a_flush_right_after_a_change_counts_it() {
         let (_base, root, state) = scratch();
         let workspace = start(&root, &state, 20, None);
         workspace.flush().await;
@@ -586,7 +586,7 @@ mod tests {
 
     // A flush raises no generation, writes nothing into the repository, and what it writes is in no digest.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn w2_f_a_flush_raises_nothing_and_writes_nothing_in_the_repository() {
+    async fn a_flush_raises_nothing_and_writes_nothing_in_the_repository() {
         let (_base, root, state) = scratch();
         let workspace = start(&root, &state, 20, None);
         let first = workspace.flush().await;
@@ -612,7 +612,7 @@ mod tests {
     // rewrite of the same bytes, a commit, or a build's output (without git: no git is run by these tests; the
     // checkout's part is the many-files burst below).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn w2_one_generation_per_change_of_content() {
+    async fn one_generation_per_change_of_content() {
         let (_base, root, state) = scratch();
         let seen = Arc::new(Mutex::new(Vec::new()));
         // A quiet period well above a loaded CI runner's scheduling stalls: a pause that long between two of the

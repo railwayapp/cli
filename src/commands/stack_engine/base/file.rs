@@ -18,7 +18,7 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> 
     write_atomic(path, contents, PRIVATE)
 }
 
-/// Writes `contents` to `path` with `mode` (ignored where the platform has no Unix modes). Use [`PRIVATE`] unless
+/// Writes `contents` to `path` with `mode` (ignored where the system has no Unix modes). Use [`PRIVATE`] unless
 /// someone else must read or run the file. Directories are made as needed.
 pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>, mode: u32) -> io::Result<()> {
     let dir = match path.parent() {

@@ -1,5 +1,5 @@
 //! The state document's shape: what `publish` describes from the plan, what the refresher adds of what runs, and the
-//! public copy anyone may read. the server, the dashboard panel and the MCP app read these by key: a field's name and
+//! public copy anyone may read. the server, the dashboard and the MCP app read these by key: a field's name and
 //! value are the contract, its place in the object is not.
 
 use serde::{Deserialize, Serialize};

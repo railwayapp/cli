@@ -1081,7 +1081,7 @@ fn peer_addresses(service: &mut ProposedService, index: usize, names: &[String],
     }
 }
 
-/// The variables a service reads that nothing sets (but the platform's and the databases'), said.
+/// The variables a service reads that nothing sets (but Railway's and the databases'), said.
 fn unset_said(service: &ProposedService, reads: &[String], unknown: &mut Vec<String>) {
     let unset: Vec<&String> = reads
         .iter()

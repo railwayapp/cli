@@ -1,4 +1,4 @@
-//! The state feed: the documents the dashboard panel and the card read, as static files under the
+//! The state feed: the documents the dashboard and the card read, as static files under the
 //! state directory that the router (Caddy) serves; and the task that keeps them current.
 //!
 //! | Document | File under `S/` | Mode |
@@ -1527,7 +1527,7 @@ pub fn mask_free_text(text: &str) -> String {
 }
 
 /// The state document as anyone may read it: exactly the fields its readers read (the server's machine tools, the MCP
-/// app's views, the dashboard's panel without a token), so a field the full document gains later is private until a
+/// app's views, the dashboard without a token), so a field the full document gains later is private until a
 /// reader needs it. Free text a reader shows (a clone's `error`, an outage's `why`, a service's `source`, `image` and
 /// front page's `error`) is masked, and blanked of secrets by [`serialize_public`]; a service's `detail` only from a
 /// fixed vocabulary; its build by state alone; its references, check results and lines never with names, values or

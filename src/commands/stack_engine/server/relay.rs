@@ -698,14 +698,14 @@ mod tests {
         // The session's file: pid, then the machine.
         std::fs::write(
             state.join("alive.pid"),
-            format!("{}\nsbx-1\n", std::process::id()),
+            format!("{}\nmachine-1\n", std::process::id()),
         )
         .unwrap();
         let finder = Finder::Root(root.to_string_lossy().into_owned());
         let line = answer_line(
             r#"{"id":"k","method":"POST","path":"/empty"}"#,
             &finder,
-            "sbx-1",
+            "machine-1",
         )
         .await
         .unwrap();
@@ -714,7 +714,7 @@ mod tests {
         let line = answer_line(
             r#"{"id":"k","method":"POST","path":"/empty"}"#,
             &finder,
-            "sbx-2",
+            "machine-2",
         )
         .await
         .unwrap();

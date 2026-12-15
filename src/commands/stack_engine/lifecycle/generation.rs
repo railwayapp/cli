@@ -270,7 +270,10 @@ mod tests {
         crate::commands::stack_engine::base::file::testing::fix_temp_suffix(Some("blocked"));
         let blocked = s.state.join("manifest.json.tmp-blocked");
         std::fs::create_dir_all(&blocked).unwrap();
-        let core = make(options(&s, Some("sbx-first")), &Arc::new(Fake::default()));
+        let core = make(
+            options(&s, Some("machine-first")),
+            &Arc::new(Fake::default()),
+        );
         let said = core
             .state()
             .get("manifestUnnamed")
@@ -285,10 +288,13 @@ mod tests {
         std::fs::remove_dir_all(&blocked).unwrap();
         crate::commands::stack_engine::base::file::testing::fix_temp_suffix(None);
         core.settle(2, &Outcome::failed("x"));
-        assert_eq!(core.manifest().machine_id.as_deref(), Some("sbx-first"));
+        assert_eq!(core.manifest().machine_id.as_deref(), Some("machine-first"));
         assert!(core.state().get("manifestUnnamed").is_none());
         let fine = scratch();
-        let core = make(options(&fine, Some("sbx-fine")), &Arc::new(Fake::default()));
+        let core = make(
+            options(&fine, Some("machine-fine")),
+            &Arc::new(Fake::default()),
+        );
         assert!(core.state().get("manifestUnnamed").is_none());
     }
     use super::super::*;

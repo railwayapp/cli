@@ -1458,7 +1458,7 @@ pub(crate) mod tests {
 
     // A copied disk serves nothing and runs nothing until it is on its own branch behind a verified guard.
     #[tokio::test]
-    pub(crate) async fn w6_a_copied_disk_serves_nothing_until_ready() {
+    pub(crate) async fn a_copied_disk_serves_nothing_until_ready() {
         let s = scratch();
         let fake = Arc::new(Fake::default());
         std::fs::write(s.root.join("src/f0.ts"), "export const carried = 1;\n").unwrap();
@@ -1514,7 +1514,7 @@ pub(crate) mod tests {
 
     // HEAD moved after the seal: reported (naming the commit it is on now), not refused; a restore keeps the branch.
     #[tokio::test]
-    pub(crate) async fn w6_a_head_moved_after_the_seal_is_reported_not_refused() {
+    pub(crate) async fn a_head_moved_after_the_seal_is_reported_not_refused() {
         let m = scratch();
         let fake = Arc::new(Fake::default());
         sealed_base(&m, &fake).await;
@@ -1540,7 +1540,7 @@ pub(crate) mod tests {
     // A failed /rebind is answered 200 with ok false, and the clone's own /state says why (`rebindFailed`,
     // which the client reads); the clone record's reason names the failed step.
     #[tokio::test]
-    pub(crate) async fn w6_a_failed_rebind_is_answered_ok_false_and_kept_in_state() {
+    pub(crate) async fn a_failed_rebind_is_answered_ok_false_and_kept_in_state() {
         use crate::commands::stack_engine::lifecycle::rebind::ready_failed_reason;
         let v = scratch();
         unsealed_copy(&v);
@@ -1568,7 +1568,7 @@ pub(crate) mod tests {
 
     // The guard cannot be installed: failed at step 2, terminal (also to a successor), nothing started, refused.
     #[tokio::test]
-    pub(crate) async fn w6_a_guard_that_cannot_be_installed_fails_for_good() {
+    pub(crate) async fn a_guard_that_cannot_be_installed_fails_for_good() {
         let u = scratch();
         unsealed_copy(&u);
         let fake = Arc::new(Fake::default());
@@ -1606,7 +1606,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    pub(crate) async fn w6_a_corrupt_repository_fails_at_step_four() {
+    pub(crate) async fn a_corrupt_repository_fails_at_step_four() {
         let c = scratch();
         std::fs::write(c.root.join(".git/HEAD"), "this is not a ref\n").unwrap();
         unsealed_copy(&c);

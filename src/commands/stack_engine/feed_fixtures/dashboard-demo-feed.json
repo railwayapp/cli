@@ -35,7 +35,7 @@
         "healthy": 2
       },
       "healthcheck": "/health",
-      "publicUrl": "https://api-abc.up.railway-develop.app",
+      "publicUrl": "https://api-abc.up.example.app",
       "privateDomain": "api.railway.internal",
       "volumes": [],
       "dependsOn": [
@@ -199,6 +199,6 @@
       "state": "healthy"
     }
   ],
-  "canvasUrl": "https://canvas-abc.up.railway-develop.app",
+  "canvasUrl": "https://canvas-abc.up.example.app",
   "warnings": []
 }

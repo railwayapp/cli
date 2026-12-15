@@ -1545,7 +1545,7 @@ pub(crate) async fn a_pre_deploy_is_not_run_again_on_the_same_data_from_the_same
         state.path(),
         stack.clone(),
         plan.clone(),
-        Some("sbx-source"),
+        Some("machine-source"),
     )
     .await;
     assert_eq!(job.state, JobState::Done, "{job:?}");
@@ -1623,7 +1623,7 @@ pub(crate) async fn a_cron_service_is_created_and_scheduled_never_started_by_a_w
     nightly.healthcheck = None;
     nightly.tcp.clear();
     nightly.volumes.clear();
-    nightly.private_domain = "nightly.railway.internal".into();
+    nightly.private_domain = "reports.railway.internal".into();
     plan.services.push(nightly);
     let told: Arc<StdMutex<Vec<compose::CronJob>>> = Arc::default();
     let heard = told.clone();
@@ -1974,7 +1974,7 @@ pub(crate) async fn a_copy_s_start_installs_the_guard_first() {
             ..quick()
         },
     ));
-    let _ = bring_up_with(state.path(), stack, plan, Some("sbx-source")).await;
+    let _ = bring_up_with(state.path(), stack, plan, Some("machine-source")).await;
     let calls = kernel.calls.lock().unwrap().clone();
     assert_eq!(
         calls[..2],

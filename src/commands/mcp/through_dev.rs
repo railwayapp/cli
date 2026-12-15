@@ -40,7 +40,7 @@ pub const NOT_OPEN_CODE: i64 = -32001;
 /// JSON-RPC server-error code for "asked, but no answer came back".
 pub const NO_ANSWER_CODE: i64 = -32002;
 
-pub const NOT_OPEN: &str = "Railway's tools are not reachable from this machine right now. The person who owns it opens it for an agent again from outside, from Railway; then try again.";
+pub const NOT_OPEN: &str = "Railway's tools are not reachable from this machine right now: the local engine has no connection to Railway open. Try again once it has.";
 pub const GONE: &str = "The connection to Railway was lost while this request was in flight. It was sent again under the same request id (so it runs at most once) until the time allowed ran out, and no answer came back: whether it was carried out is not known; check before trying it again.";
 pub const TIMED_OUT: &str = "Railway did not answer in time. Whether the request was carried out is not known; check before trying it again.";
 pub const EMPTY: &str = "Railway sent back no answer to this request.";

@@ -9,8 +9,8 @@ use super::base::hash::sha256_hex;
 /// The Railpack release the engine builds with (the same as `stack::RAILPACK_VERSION`).
 pub const RAILPACK_VERSION: &str = "0.44.0";
 
-/// Railpack's release archives for v[`RAILPACK_VERSION`] and their sha256, from the release's `checksums.txt`
-/// (read 2026-12-09). The engine pins them rather than reading `checksums.txt` at download time, so a release that
+/// Railpack's release archives for v[`RAILPACK_VERSION`] and their sha256, from the release's `checksums.txt`.
+/// The engine pins them rather than reading `checksums.txt` at download time, so a release that
 /// changed under the same tag is refused.
 pub const RAILPACK_ASSETS: [(&str, &str, &str); 4] = [
     (

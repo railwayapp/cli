@@ -1615,7 +1615,7 @@ impl Planner<'_> {
         }
     }
 
-    /// What the service asks of the platform that is not run here: said, then ignored.
+    /// What the service asks of Railway that is not run here: said, then ignored.
     fn platform_notes(&mut self, resource: &Resource, deploy: &super::project::Deploy, key: &str) {
         let name = resource.name.as_str();
         for (feature, present) in [

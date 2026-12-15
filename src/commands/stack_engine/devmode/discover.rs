@@ -1,4 +1,4 @@
-//! Finding a service's dev command: what `launch` says of the service's own root (the platform's rules, answered in
+//! Finding a service's dev command: what `launch` says of the service's own root (Railway's build rules, answered in
 //! process by magicpack, detect.rs), and what launch does not say (the engine's own watch form of the declared start
 //! command, how a command reloads, the order of the candidates, and the form of an install that runs in a dev
 //! container).

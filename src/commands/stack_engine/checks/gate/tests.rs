@@ -98,7 +98,7 @@ impl Fake {
         fake
     }
     fn gated(dir: &std::path::Path) -> (Self, Arc<Gate>) {
-        let fake = Self::new(dir, "sbx");
+        let fake = Self::new(dir, "machine");
         *fake.dev.lock_anyway() = vec!["api".into()];
         let gate = Gate::new(Some(fake.set.clone() as Arc<dyn BesideOps>));
         (fake, gate)
@@ -974,7 +974,7 @@ async fn the_record_answers_a_repeated_check_until_something_could_have_changed(
 #[tokio::test]
 async fn verified_is_the_last_checks_answer_through_the_gate() {
     let dir = tempfile::tempdir().unwrap();
-    let mut fake = Fake::new(dir.path(), "sbx-source");
+    let mut fake = Fake::new(dir.path(), "machine-source");
     *fake.workload_changed.lock_anyway() = Some(Ok(None));
     let gate = Gate::new(None);
     let probes = |fake: &Fake| fake.probes.load(Ordering::SeqCst);
@@ -1124,8 +1124,8 @@ async fn verified_is_the_last_checks_answer_through_the_gate() {
     let record: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("verified.json")).unwrap())
             .unwrap();
-    assert_eq!(record["machineId"], json!("sbx-source"));
-    fake.store = Some(Arc::new(VerifiedStore::new(dir.path(), "sbx-copy")));
+    assert_eq!(record["machineId"], json!("machine-source"));
+    fake.store = Some(Arc::new(VerifiedStore::new(dir.path(), "machine-copy")));
     let said = state(&fake);
     assert_eq!(
         (
@@ -1136,7 +1136,7 @@ async fn verified_is_the_last_checks_answer_through_the_gate() {
     );
     assert_eq!(
         said["verifiedInSource"],
-        json!({ "machineId": "sbx-source", "at": record["at"], "generation": record["generation"], "head": "h1", "tree": "t1" })
+        json!({ "machineId": "machine-source", "at": record["at"], "generation": record["generation"], "head": "h1", "tree": "t1" })
     );
     assert!(fake.store().verified().is_none());
     let copy = Gate::new(None);
@@ -1153,7 +1153,7 @@ async fn verified_is_the_last_checks_answer_through_the_gate() {
 #[tokio::test]
 async fn the_records_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = Fake::new(dir.path(), "sbx-1");
+    let fake = Fake::new(dir.path(), "machine-1");
     fake.knows_workload.store(true, Ordering::SeqCst);
     *fake.workload.lock_anyway() = Some(vec!["aaa".into(), "bbb".into()]);
     *fake.workload_changed.lock_anyway() = Some(Ok(None));

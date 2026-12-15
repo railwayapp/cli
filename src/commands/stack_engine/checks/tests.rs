@@ -796,7 +796,7 @@ fn answer(value: Value) -> CheckAnswer {
 #[test]
 fn verified_file_shape_and_lost() {
     let (_t, root, state) = repo();
-    let store = VerifiedStore::new(&state, "sbx");
+    let store = VerifiedStore::new(&state, "machine");
     std::fs::write(root.join("b.txt"), "uncommitted\n").unwrap();
     let facts = git_facts(&root, None, &GitAsk::default());
     store.record_check(
@@ -812,7 +812,7 @@ fn verified_file_shape_and_lost() {
     // A copied disk carries this file to another engine: it reads the fields, not the bytes.
     let record: Value =
         serde_json::from_str(&std::fs::read_to_string(store.file()).unwrap()).unwrap();
-    let fields = json!({ "machineId": "sbx", "generation": 7, "head": &facts.head, "tree": &facts.tree, "clean": false,
+    let fields = json!({ "machineId": "machine", "generation": 7, "head": &facts.head, "tree": &facts.tree, "clean": false,
         "uncommitted": ["b.txt"], "at": "2026-12-08T00:00:00.000Z" });
     for (key, value) in fields.as_object().unwrap() {
         assert_eq!(&record[key], value, "{key}");
@@ -841,7 +841,7 @@ fn verified_file_shape_and_lost() {
         None,
         "t".into(),
     );
-    let broken = VerifiedStore::new(&state.join("missing-dir"), "sbx");
+    let broken = VerifiedStore::new(&state.join("missing-dir"), "machine");
     broken.record_check(
         &facts,
         9,
