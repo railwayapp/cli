@@ -101,9 +101,14 @@ fn ws_exec_endpoint_from(relay_host: &str, override_endpoint: Option<&str>) -> S
 /// a long-lived upgraded connection, and auth here travels in the subprotocol,
 /// not headers (same pattern as `subscription.rs`).
 pub async fn connect(jwt: &str) -> Result<WebSocket> {
-    let endpoint = ws_exec_endpoint();
+    connect_to(&ws_exec_endpoint(), jwt).await
+}
+
+/// Open a tcp-proxy bridge WebSocket (`/ws/exec` or `/ws/files`) at
+/// `endpoint`, carrying `jwt` as the last subprotocol.
+pub async fn connect_to(endpoint: &str, jwt: &str) -> Result<WebSocket> {
     let response = reqwest::Client::default()
-        .get(&endpoint)
+        .get(endpoint)
         .timeout(Duration::from_secs(15))
         .upgrade()
         .protocols([SHELL_SUBPROTOCOL.to_string(), jwt.to_string()])
@@ -112,6 +117,366 @@ pub async fn connect(jwt: &str) -> Result<WebSocket> {
         .with_context(|| format!("Failed to connect to {endpoint}"))?;
     response.error_for_status_ref()?;
     Ok(response.into_websocket().await?)
+}
+
+/// The `/ws/files` endpoint beside an `/ws/exec` one: the same host and port,
+/// the last path segment swapped (the SDK's `deriveFilesWsEndpoint`).
+pub fn files_endpoint_from(exec_endpoint: &str) -> String {
+    match exec_endpoint.strip_suffix("/ws/exec") {
+        Some(base) => format!("{base}/ws/files"),
+        None => match url::Url::parse(exec_endpoint) {
+            Ok(mut url) => {
+                url.set_path("/ws/files");
+                url.set_query(None);
+                url.to_string()
+            }
+            Err(_) => format!("{}/ws/files", exec_endpoint.trim_end_matches('/')),
+        },
+    }
+}
+
+/// The last `cap` bytes written to it, and how many were dropped before them.
+#[derive(Debug, Default)]
+pub struct Tail {
+    cap: usize,
+    bytes: std::collections::VecDeque<u8>,
+    dropped: u64,
+}
+
+impl Tail {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            ..Self::default()
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        self.bytes.extend(data);
+        let over = self.bytes.len().saturating_sub(self.cap);
+        if over > 0 {
+            self.bytes.drain(..over);
+            self.dropped += over as u64;
+        }
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The kept bytes as text. When the start was cut, the text starts at the
+    /// next whole character, so a split UTF-8 sequence never shows.
+    pub fn text(&self) -> String {
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        let start = if self.dropped > 0 {
+            bytes
+                .iter()
+                .position(|b| (*b as i8) >= -0x40)
+                .unwrap_or(bytes.len())
+        } else {
+            0
+        };
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
+    }
+}
+
+/// One command run for a caller that is not a terminal: nothing is printed,
+/// output is kept, and the call returns at a deadline with the command still
+/// running in its durable session.
+pub struct CaptureOptions {
+    /// The command; `None` reattaches to `session`.
+    pub command: Option<String>,
+    /// The durable session to run under (fresh) or reattach to.
+    pub session: Option<String>,
+    /// On reattach, start from the server's last-read cursor.
+    pub resume_from_last_read: bool,
+    /// Return after this long with the command still running.
+    pub wait: Duration,
+    /// Stop the command: TERM at once, KILL after [`STOP_GRACE`].
+    pub stop: bool,
+    /// Bytes of merged output to keep (the end is kept).
+    pub keep_bytes: usize,
+}
+
+/// How long a stopped command has between TERM and KILL.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long to wait for the exit after KILL before giving up on it.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureEnd {
+    /// The command exited with this code on its own.
+    Exited(i32),
+    /// The wait ended first; the command keeps running in its session.
+    Running,
+    /// A stop (asked, or a cancellation) ended it; the exit code when one came.
+    Stopped(Option<i32>),
+    /// The socket closed before an exit.
+    Closed,
+}
+
+pub struct Captured {
+    pub end: CaptureEnd,
+    /// The durable session: the server's name when it sent one, else the one
+    /// asked for.
+    pub session_name: Option<String>,
+    /// The server confirmed a durable session for this run.
+    pub durable: bool,
+    /// stdout and stderr, merged in arrival order.
+    pub output: Tail,
+    /// stdout alone, for callers that parse it.
+    pub stdout: Tail,
+    /// stderr alone.
+    pub stderr: Tail,
+}
+
+/// Run (or reattach to) one command without a terminal. `cancel` resolving
+/// turns the run into a stop, as `stop` does from the start.
+pub async fn capture(
+    ws: WebSocket,
+    opts: CaptureOptions,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<Captured> {
+    let (mut tx, mut rx) = ws.split();
+    let init = init_exec_payload(&ExecOptions {
+        command: opts.command.clone(),
+        session: opts.session.clone(),
+        resume_from_last_read: opts.resume_from_last_read,
+        timeout: None,
+        detach: false,
+        stdin_is_tty: true,
+    });
+    tx.send(Message::Text(init.to_string()))
+        .await
+        .context("Failed to start command")?;
+    tx.send(Message::Text(stdin_close_payload())).await?;
+
+    let mut captured = Captured {
+        end: CaptureEnd::Closed,
+        session_name: opts.session.clone(),
+        durable: false,
+        output: Tail::new(opts.keep_bytes),
+        stdout: Tail::new(opts.keep_bytes),
+        stderr: Tail::new(opts.keep_bytes.min(64 * 1024)),
+    };
+
+    let now = tokio::time::Instant::now();
+    // While stopping: when to send KILL, then when to give up.
+    let mut kill_at: Option<tokio::time::Instant> = None;
+    let mut give_up_at: Option<tokio::time::Instant> = None;
+    if opts.stop {
+        tx.send(Message::Text(signal_payload("TERM"))).await?;
+        kill_at = Some(now + STOP_GRACE);
+    }
+    let wait_until = now + opts.wait;
+    tokio::pin!(cancel);
+    let mut cancelled = false;
+
+    loop {
+        let stopping = kill_at.is_some() || give_up_at.is_some();
+        let timer = if let Some(at) = kill_at {
+            at
+        } else if let Some(at) = give_up_at {
+            at
+        } else {
+            wait_until
+        };
+        tokio::select! {
+            message = rx.next() => match message {
+                Some(Ok(Message::Binary(data))) => {
+                    if let Some((tag, payload)) = decode_binary_frame(&data) {
+                        match tag {
+                            STREAM_STDOUT => {
+                                captured.output.push(payload);
+                                captured.stdout.push(payload);
+                            }
+                            STREAM_STDERR => {
+                                captured.output.push(payload);
+                                captured.stderr.push(payload);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(frame) = serde_json::from_str::<WsFrame>(&text) else {
+                        continue;
+                    };
+                    match frame.kind.as_str() {
+                        "durable_session" => {
+                            if let Some(name) = frame.data["durable_session_name"].as_str() {
+                                captured.session_name = Some(name.to_string());
+                                captured.durable = true;
+                            }
+                        }
+                        "exit" => {
+                            let code = frame.data["exit_code"].as_i64().map(|c| c as i32);
+                            captured.end = if stopping {
+                                CaptureEnd::Stopped(code)
+                            } else {
+                                CaptureEnd::Exited(code.unwrap_or(0))
+                            };
+                            return Ok(captured);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Message::Close { .. })) | None => {
+                    captured.end = if stopping { CaptureEnd::Stopped(None) } else { CaptureEnd::Closed };
+                    return Ok(captured);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    if stopping {
+                        captured.end = CaptureEnd::Stopped(None);
+                        return Ok(captured);
+                    }
+                    return Err(e).context("exec stream failed");
+                }
+            },
+            _ = &mut cancel, if !cancelled && !stopping => {
+                cancelled = true;
+                let _ = tx.send(Message::Text(signal_payload("TERM"))).await;
+                kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+            }
+            _ = tokio::time::sleep_until(timer) => {
+                if kill_at.take().is_some() {
+                    let _ = tx.send(Message::Text(signal_payload("KILL"))).await;
+                    give_up_at = Some(tokio::time::Instant::now() + KILL_WAIT);
+                } else if give_up_at.is_some() {
+                    captured.end = CaptureEnd::Stopped(None);
+                    return Ok(captured);
+                } else {
+                    // Dropping the socket releases the stream; a durable
+                    // session keeps the command running.
+                    captured.end = CaptureEnd::Running;
+                    return Ok(captured);
+                }
+            }
+        }
+    }
+}
+
+/// A command that reads JSON lines on stdin and answers on stdout, driven one
+/// line at a time (a request, its answer, the next request).
+pub struct LineSession {
+    tx: futures::stream::SplitSink<WebSocket, Message>,
+    rx: futures::stream::SplitStream<WebSocket>,
+    pending: Vec<u8>,
+    stderr: Tail,
+    exit: Option<i32>,
+    closed: bool,
+}
+
+/// What came next from a [`LineSession`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineEvent {
+    Line(String),
+    /// The command exited (with this code) before another line.
+    Exited(i32),
+    /// The socket closed before another line.
+    Closed,
+}
+
+impl LineSession {
+    /// Start `command` with stdin left open.
+    pub async fn start(ws: WebSocket, command: &str) -> Result<Self> {
+        let (mut tx, rx) = ws.split();
+        let init = init_exec_payload(&ExecOptions {
+            command: Some(command.to_string()),
+            session: None,
+            resume_from_last_read: false,
+            timeout: None,
+            detach: false,
+            stdin_is_tty: false,
+        });
+        tx.send(Message::Text(init.to_string()))
+            .await
+            .context("Failed to start command")?;
+        Ok(Self {
+            tx,
+            rx,
+            pending: Vec::new(),
+            stderr: Tail::new(8 * 1024),
+            exit: None,
+            closed: false,
+        })
+    }
+
+    /// Write one line (a newline is added) to the command's stdin.
+    pub async fn send_line(&mut self, line: &str) -> Result<()> {
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.tx
+            .send(Message::Binary(encode_stdin_frame(&bytes).into()))
+            .await
+            .context("Failed to write to the command")
+    }
+
+    /// The next whole stdout line, waiting at most `wait`.
+    pub async fn next_line(&mut self, wait: Duration) -> Result<LineEvent> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(at) = self.pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=at).collect();
+                let text = String::from_utf8_lossy(&line[..line.len() - 1]);
+                return Ok(LineEvent::Line(text.trim_end_matches('\r').to_string()));
+            }
+            if let Some(code) = self.exit {
+                return Ok(LineEvent::Exited(code));
+            }
+            if self.closed {
+                return Ok(LineEvent::Closed);
+            }
+            let message = tokio::time::timeout_at(deadline, self.rx.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("no answer within {} s", wait.as_secs()))?;
+            match message {
+                Some(Ok(Message::Binary(data))) => {
+                    if let Some((tag, payload)) = decode_binary_frame(&data) {
+                        match tag {
+                            STREAM_STDOUT => self.pending.extend_from_slice(payload),
+                            STREAM_STDERR => self.stderr.push(payload),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(frame) = serde_json::from_str::<WsFrame>(&text)
+                        && frame.kind == "exit"
+                    {
+                        self.exit = Some(frame.data["exit_code"].as_i64().unwrap_or(0) as i32);
+                    }
+                }
+                Some(Ok(Message::Close { .. })) | None | Some(Err(_)) => self.closed = true,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// End stdin and let the command finish; best effort, bounded by `wait`.
+    pub async fn finish(mut self, wait: Duration) {
+        let _ = self.tx.send(Message::Text(stdin_close_payload())).await;
+        let deadline = tokio::time::Instant::now() + wait;
+        while self.exit.is_none() && !self.closed {
+            match tokio::time::timeout_at(deadline, self.next_line(wait)).await {
+                Ok(Ok(LineEvent::Line(_))) => {}
+                _ => break,
+            }
+        }
+        let _ = self
+            .tx
+            .send(Message::Close {
+                code: CloseCode::Normal,
+                reason: String::new(),
+            })
+            .await;
+    }
+
+    /// What the command wrote to stderr so far (its end).
+    pub fn stderr_text(&self) -> String {
+        self.stderr.text()
+    }
 }
 
 fn encode_stdin_frame(bytes: &[u8]) -> Vec<u8> {
