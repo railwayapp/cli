@@ -82,9 +82,6 @@ struct LocalState {
     roots: std::sync::Mutex<HashMap<String, String>>,
     /// When each sandbox was last kept alive by a local call.
     heartbeats: sandbox_tools::Heartbeats,
-    /// `exec-in-sandbox` runs started with a `key`, so a resend answers with
-    /// the first run.
-    run_keys: sandbox_tools::RunKeys,
     /// Local calls in flight, by request id: firing one cancels its call.
     inflight: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
@@ -257,8 +254,6 @@ struct SessionMeta {
     /// hosted `create-sandbox` was in it). Until then a call naming one is
     /// forwarded like any other.
     local_tools_listed: bool,
-    /// How that listing worded the local tools; their answers match it.
-    local_tier: sandbox_tools::Tier,
     /// The hosted `tools/list` being read, page by page.
     listing: sandbox_tools::Listing,
 }
@@ -1105,8 +1100,7 @@ async fn relay_sse_event(state: &ProxyState, raw: &[u8], out: &Out, learn_tools:
 
 /// Pass on a `tools/list` answer: learn the hosted tools' parameters, then,
 /// on the listing's last page, append the local sandbox tools when the hosted
-/// listing carries `create-sandbox` (every signed-in person), worded for
-/// whether it carries the gated hosted sandbox tools too.
+/// listing carries `create-sandbox` (every signed-in person).
 async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
     let Ok(mut parsed) = serde_json::from_str::<JsonValue>(payload) else {
         emit_json_line(payload, out);
@@ -1118,7 +1112,6 @@ async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
         // Decided on the listing's last page, over all its pages.
         if let Some(merged) = session.listing.page(&mut parsed) {
             session.local_tools_listed = !merged.listed.is_empty();
-            session.local_tier = merged.tier;
             for name in merged.shadowed {
                 eprintln!(
                     "railway mcp proxy: the hosted {name} tool is used in place of the local one"
@@ -1285,7 +1278,6 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         return;
     }
     let defaults = target_defaults(&*state.configs.lock().await);
-    let tier = state.session.lock().await.local_tier;
     let exec_endpoint = sandbox_exec::ws_exec_endpoint();
     let tokens = ProxyTokens(state);
     let ctx = sandbox_tools::Ctx {
@@ -1294,8 +1286,6 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         exec_endpoint,
         roots: &state.local.roots,
         heartbeats: &state.local.heartbeats,
-        run_keys: &state.local.run_keys,
-        tier,
     };
     let work = sandbox_tools::call(
         &ctx,
@@ -2379,14 +2369,10 @@ mod session_health_tests {
         assert_eq!(listed(&mut rx).len(), 2);
         assert!(!state.session.lock().await.local_tools_listed);
 
-        // Master's ungated tools: listed, worded for them.
+        // Master's ungated tools: listed.
         relay_listing(&state, &listing(&["list-services", "create-sandbox"]), &tx).await;
         assert_eq!(listed(&mut rx).len(), 5);
-        {
-            let session = state.session.lock().await;
-            assert!(session.local_tools_listed);
-            assert_eq!(session.local_tier, sandbox_tools::Tier::Open);
-        }
+        assert!(state.session.lock().await.local_tools_listed);
 
         relay_listing(
             &state,
@@ -2397,7 +2383,6 @@ mod session_health_tests {
         assert_eq!(listed(&mut rx).len(), 6);
         let session = state.session.lock().await;
         assert!(session.local_tools_listed);
-        assert_eq!(session.local_tier, sandbox_tools::Tier::Gated);
         // Only the hosted tools' parameters are learned.
         assert!(session.tool_params.contains_key("sandbox-fork"));
         assert!(!session.tool_params.contains_key("exec-in-sandbox"));

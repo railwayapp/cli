@@ -1,9 +1,10 @@
-//! `edit-in-sandbox` where no engine runs: the files are changed over
-//! `/ws/files` with a `files:read files:write` token, as the SDK writes them.
+//! `edit-in-sandbox`: the files are changed over `/ws/files` with a
+//! `files:read files:write` token, as the SDK writes them.
 //!
 //! Check everything, then apply: every file an edit touches is read first and
 //! every edit is checked against what an earlier edit of the same call left
-//! (the hash a read gave, the old string, a rename's free target). Only when
+//! (the old string, a file to change that exists, a rename's free target).
+//! Only when
 //! all hold are the changes written, in order. The check is not atomic with
 //! the writes (the files bridge has no conditional write), and a write that
 //! fails part-way says what was and was not applied.
@@ -14,10 +15,7 @@ use serde_json::{Value, json};
 
 use super::edit::Edit;
 use super::read::{READ_LIMIT, is_binary};
-use super::{
-    Ctx, READ_TOOL, Target, Tier, Tokens, ToolError, absolute, content_hash, next_call, short,
-    success,
-};
+use super::{Ctx, READ_TOOL, Target, Tokens, ToolError, absolute, next_call, short, success};
 use crate::controllers::sandbox_files::{FilesConnection, FilesError};
 use crate::controllers::shell_token::ShellScope;
 
@@ -27,19 +25,9 @@ type Content = Option<Vec<u8>>;
 /// One change to write, once every check has passed.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Step {
-    Write {
-        path: String,
-        bytes: Vec<u8>,
-    },
-    Remove {
-        path: String,
-    },
-    /// `hash` is the moved file's (its content does not change).
-    Rename {
-        from: String,
-        to: String,
-        hash: String,
-    },
+    Write { path: String, bytes: Vec<u8> },
+    Remove { path: String },
+    Rename { from: String, to: String },
 }
 
 /// The edits with absolute paths (relative ones under `root`).
@@ -94,65 +82,31 @@ fn read_first(error: ToolError, path: &str) -> ToolError {
 }
 
 /// Check every edit against `original` (each touched file as it is now) and
-/// what earlier edits of the call leave; the steps to write when all hold. The
-/// rules are the engine's: changing a file that exists needs the hash a read
-/// gave, unless an earlier edit of this call made what it holds; a replace
-/// needs its old string once (or `replaceAll`); a rename needs a free target.
+/// what earlier edits of the call leave; the steps to write when all hold: a
+/// replace needs its file and its old string once (or `replaceAll`); a delete
+/// or a rename needs its file; a rename needs a free target.
 pub(super) fn plan(
     edits: &[Edit],
     original: &HashMap<String, Content>,
 ) -> Result<Vec<Step>, ToolError> {
     let mut now: HashMap<String, Content> = original.clone();
-    // Paths whose content an earlier edit of this call made.
-    let mut made: Vec<String> = Vec::new();
     let mut steps = Vec::new();
     let nothing = "Nothing was changed (all or none)";
     for (index, edit) in edits.iter().enumerate() {
         let path = edit.path().to_string();
         let have = now.get(&path).cloned().flatten();
-        let seen = |hash: Option<&String>, have: &Vec<u8>| -> Result<(), ToolError> {
-            if made.contains(&path) {
-                return Ok(());
-            }
-            match hash {
-                None => Err(read_first(
-                    refused(
-                        "hash_required",
-                        index,
-                        &path,
-                        format!(
-                            "{nothing}: {path} exists, so changing it needs its hash from read-in-sandbox."
-                        ),
-                    ),
-                    &path,
-                )),
-                Some(h) if *h != content_hash(have) => Err(read_first(
-                    refused(
-                        "hash_mismatch",
-                        index,
-                        &path,
-                        format!("{nothing}: {path} changed since the read that hash came from."),
-                    ),
-                    &path,
-                )),
-                Some(_) => Ok(()),
-            }
+        let missing = || {
+            refused(
+                "file_not_found",
+                index,
+                &path,
+                format!("{nothing}: there is no file {path}."),
+            )
         };
         match edit {
-            Edit::Replace {
-                old,
-                new,
-                all,
-                hash,
-                ..
-            } => {
+            Edit::Replace { old, new, all, .. } => {
                 let Some(have) = have else {
-                    return Err(refused(
-                        "file_not_found",
-                        index,
-                        &path,
-                        format!("{nothing}: there is no file {path}."),
-                    ));
+                    return Err(missing());
                 };
                 if is_binary(&have) {
                     return Err(refused(
@@ -161,10 +115,6 @@ pub(super) fn plan(
                         &path,
                         format!("{nothing}: {path} is binary."),
                     ));
-                }
-                // A replace without a hash is guarded by its old string.
-                if hash.is_some() {
-                    seen(hash.as_ref(), &have)?;
                 }
                 let text = String::from_utf8_lossy(&have).into_owned();
                 let count = text.matches(old.as_str()).count();
@@ -203,45 +153,24 @@ pub(super) fn plan(
                 };
                 let bytes = replaced.into_bytes();
                 now.insert(path.clone(), Some(bytes.clone()));
-                steps.push(Step::Write {
-                    path: path.clone(),
-                    bytes,
-                });
+                steps.push(Step::Write { path, bytes });
             }
-            Edit::Write { content, hash, .. } => {
-                if let Some(have) = &have {
-                    seen(hash.as_ref(), have)?;
-                }
+            Edit::Write { content, .. } => {
                 let bytes = content.clone().into_bytes();
                 now.insert(path.clone(), Some(bytes.clone()));
-                steps.push(Step::Write {
-                    path: path.clone(),
-                    bytes,
-                });
+                steps.push(Step::Write { path, bytes });
             }
-            Edit::Delete { hash, .. } => {
-                let Some(have) = have else {
-                    return Err(refused(
-                        "file_not_found",
-                        index,
-                        &path,
-                        format!("{nothing}: there is no file {path}."),
-                    ));
-                };
-                seen(Some(hash), &have)?;
+            Edit::Delete { .. } => {
+                if have.is_none() {
+                    return Err(missing());
+                }
                 now.insert(path.clone(), None);
-                steps.push(Step::Remove { path: path.clone() });
+                steps.push(Step::Remove { path });
             }
-            Edit::Rename { to, hash, .. } => {
+            Edit::Rename { to, .. } => {
                 let Some(have) = have else {
-                    return Err(refused(
-                        "file_not_found",
-                        index,
-                        &path,
-                        format!("{nothing}: there is no file {path}."),
-                    ));
+                    return Err(missing());
                 };
-                seen(hash.as_ref(), &have)?;
                 if to != &path && now.get(to).is_some_and(Option::is_some) {
                     return Err(refused(
                         "path_exists",
@@ -250,18 +179,14 @@ pub(super) fn plan(
                         format!("{nothing}: a file is already at {to}."),
                     ));
                 }
-                let hash = content_hash(&have);
                 now.insert(path.clone(), None);
                 now.insert(to.clone(), Some(have));
-                made.push(to.clone());
                 steps.push(Step::Rename {
-                    from: path.clone(),
+                    from: path,
                     to: to.clone(),
-                    hash,
                 });
             }
         }
-        made.push(path);
     }
     Ok(steps)
 }
@@ -339,7 +264,7 @@ async fn apply(conn: &mut FilesConnection, step: &Step) -> Result<(), FilesError
     match step {
         Step::Write { path, bytes } => conn.write(path, bytes).await,
         Step::Remove { path } => conn.remove(path).await,
-        Step::Rename { from, to, .. } => match conn.rename(from, to).await {
+        Step::Rename { from, to } => match conn.rename(from, to).await {
             // A missing target directory: make it and try once more.
             Err(FilesError::NotFound(_)) if to.rfind('/').is_some_and(|at| at > 0) => {
                 let parent = &to[..to.rfind('/').unwrap_or(0)];
@@ -351,7 +276,7 @@ async fn apply(conn: &mut FilesConnection, step: &Step) -> Result<(), FilesError
     }
 }
 
-/// Edit the files directly (no engine). `edits` carry the caller's paths;
+/// Edit the files. `edits` carry the caller's paths;
 /// relative ones resolve under `root`.
 pub(super) async fn edit<T: Tokens>(
     ctx: &Ctx<'_, T>,
@@ -399,24 +324,17 @@ pub(super) async fn edit<T: Tokens>(
                 json!({ "applied": applied, "failed": edit.path(), "notApplied": not_applied }),
             ));
         }
-        let (path, hash) = match (step, edit) {
-            (Step::Write { bytes, .. }, _) => (edit.path().to_string(), json!(content_hash(bytes))),
-            (Step::Remove { .. }, _) => (edit.path().to_string(), Value::Null),
-            (Step::Rename { hash, .. }, Edit::Rename { to, .. }) => (to.clone(), json!(hash)),
-            (Step::Rename { hash, .. }, _) => (edit.path().to_string(), json!(hash)),
+        let path = match edit {
+            Edit::Rename { to, .. } => to.as_str(),
+            other => other.path(),
         };
-        applied.push(json!({ "path": path, "op": edit.op(), "hash": hash }));
+        applied.push(json!({ "path": path, "op": edit.op() }));
     }
     conn.close().await;
     let n = edits.len();
     let files = if n == 1 { "" } else { "s" };
     Ok(success(
-        match ctx.tier {
-            Tier::Gated => format!(
-                "Edited {n} file{files} directly (no engine runs here, so the change is not recorded and nothing reloads)."
-            ),
-            Tier::Open => format!("Edited {n} file{files}."),
-        },
-        json!({ "sandbox": target.summary(), "engine": false, "applied": applied }),
+        format!("Edited {n} file{files}."),
+        json!({ "sandbox": target.summary(), "applied": applied }),
     ))
 }
