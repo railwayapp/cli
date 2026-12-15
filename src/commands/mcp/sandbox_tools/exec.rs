@@ -1,7 +1,7 @@
 //! `exec-in-sandbox`: run a shell command in the sandbox, read a long one back
 //! by handle, or stop it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,161 @@ pub(super) const KILL_GRACE_SECS: u64 = 10;
 /// The line the wrapper writes to stderr when the time limit stops a command:
 /// with exit 124 it tells the tool's own limit from a command that exits 124.
 pub(super) const TIMED_OUT_LINE: &str = "railway: the command's time limit ran out; it was stopped";
+/// The longest `key`.
+const KEY_MAX: usize = 128;
+/// The most keys one `railway mcp` process remembers; the oldest goes first.
+pub(super) const KEPT_KEYS: usize = 256;
+
+/// The runs started with a `key`, for this process: a resend with the same
+/// sandbox and key answers with the first run instead of running again.
+#[derive(Default)]
+pub(crate) struct RunKeys {
+    book: std::sync::Mutex<KeyBook>,
+}
+
+#[derive(Default)]
+struct KeyBook {
+    runs: HashMap<(String, String), KeyedRun>,
+    /// Keys oldest first, for eviction.
+    order: VecDeque<(String, String)>,
+}
+
+struct KeyedRun {
+    /// What was run: a hash of the command and how it was run.
+    fingerprint: String,
+    session: String,
+    /// A call is starting or reading this run now.
+    busy: bool,
+    /// The answer once the run ended (its output already cut to the tail).
+    answer: Option<Value>,
+}
+
+/// What a call with a key is to do.
+enum Claim {
+    /// A new key: run the command under this session.
+    Fresh(String),
+    /// A run whose call ended without its result: look it up in the sandbox,
+    /// and run it if it never started there.
+    Owned(String),
+    /// Another call is starting or reading this run: only read it back.
+    Watch(String),
+    /// The run ended: its answer.
+    Done(Value),
+    /// The key was used for another command; the handle of that run.
+    Conflict(String),
+}
+
+/// A hash of what a run does, so a key can be checked against its first use
+/// without keeping the command.
+fn fingerprint(
+    command: &str,
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeout_secs: i64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let text = json!([command, cwd, env, timeout_secs]).to_string();
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl RunKeys {
+    fn book(&self) -> std::sync::MutexGuard<'_, KeyBook> {
+        self.book.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn claim(&self, sandbox: &str, key: &str, fingerprint: &str) -> Claim {
+        let mut book = self.book();
+        let id = (sandbox.to_string(), key.to_string());
+        if let Some(run) = book.runs.get_mut(&id) {
+            if run.fingerprint != fingerprint {
+                return Claim::Conflict(handle_of(sandbox, &run.session));
+            }
+            if let Some(answer) = &run.answer {
+                return Claim::Done(answer.clone());
+            }
+            if run.busy {
+                return Claim::Watch(run.session.clone());
+            }
+            run.busy = true;
+            return Claim::Owned(run.session.clone());
+        }
+        while book.order.len() >= KEPT_KEYS {
+            if let Some(oldest) = book.order.pop_front() {
+                book.runs.remove(&oldest);
+            }
+        }
+        let session = new_session_name();
+        book.runs.insert(
+            id.clone(),
+            KeyedRun {
+                fingerprint: fingerprint.to_string(),
+                session: session.clone(),
+                busy: true,
+                answer: None,
+            },
+        );
+        book.order.push_back(id);
+        Claim::Fresh(session)
+    }
+
+    /// Run it again under a new session: the sandbox has no run of the old
+    /// one.
+    fn restart(&self, sandbox: &str, key: &str) -> String {
+        let session = new_session_name();
+        if let Some(run) = self.book().runs.get_mut(&(sandbox.into(), key.into())) {
+            run.session = session.clone();
+        }
+        session
+    }
+
+    /// Keep an answer for the key's run once it says the run ended.
+    fn record(&self, sandbox: &str, key: &str, session: &str, answer: &Value) {
+        if answer.get("isError") == Some(&json!(true))
+            || answer["structuredContent"]["state"] == "running"
+        {
+            return;
+        }
+        if let Some(run) = self.book().runs.get_mut(&(sandbox.into(), key.into()))
+            && run.session == session
+            && run.answer.is_none()
+        {
+            run.answer = Some(answer.clone());
+        }
+    }
+
+    /// The call that held the run let go of it.
+    fn release(&self, sandbox: &str, key: &str) {
+        if let Some(run) = self.book().runs.get_mut(&(sandbox.into(), key.into())) {
+            run.busy = false;
+        }
+    }
+}
+
+/// Lets go of a keyed run when the call holding it ends, however it ends.
+struct Held<'a> {
+    keys: &'a RunKeys,
+    sandbox: &'a str,
+    key: &'a str,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.keys.release(self.sandbox, self.key);
+    }
+}
+
+fn key_conflict(key: &str, handle: &str) -> ToolError {
+    ToolError::arg(
+        "key_conflict",
+        format!(
+            "The key `{key}` was already used for a different command in this sandbox; use a new key."
+        ),
+    )
+    .detail(json!({ "key": key, "handle": handle }))
+}
 
 pub(super) fn definition() -> Value {
     json!({
@@ -50,7 +205,8 @@ pub(super) fn definition() -> Value {
                 "timeoutSec": { "type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this long (default 600)." },
                 "handle": { "type": "string", "description": "A handle from an earlier call: read that command back." },
                 "stop": { "type": "boolean", "description": "With handle: stop that command (TERM, then KILL after 10 s)." },
-                "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "description": "How long to wait before answering with the command still running (default 45)." }
+                "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "description": "How long to wait before answering with the command still running (default 45)." },
+                "key": { "type": "string", "maxLength": KEY_MAX, "pattern": "^[A-Za-z0-9_-]+$", "description": "Pass `key` to make a resend safe: the same key returns the first run instead of running again." }
             },
             "additionalProperties": false
         },
@@ -87,6 +243,8 @@ pub(super) enum Mode {
         cwd: Option<String>,
         env: BTreeMap<String, String>,
         timeout_secs: i64,
+        /// A resend with this key answers with the first run.
+        key: Option<String>,
     },
     ReadBack {
         session: String,
@@ -172,8 +330,23 @@ pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
     };
     let timeout = args.int("timeoutSec", 1, 3600)?;
     let wait = args.int("waitSec", 0, 50)?.unwrap_or(DEFAULT_WAIT_SECS);
+    let key = args.string("key", KEY_MAX)?;
+    if let Some(key) = &key
+        && !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(invalid("key", "must be letters, digits, `_` or `-`"));
+    }
     args.finish()?;
 
+    if key.is_some() && command.is_none() && handle.is_some() {
+        return Err(ToolError::arg(
+            "exclusive_arguments",
+            "key goes with a command, not a handle.",
+        )
+        .detail(json!({ "fields": ["handle", "key"] })));
+    }
     let mode = match (command, handle, stop) {
         (Some(_), Some(_), _) | (None, None, false) => {
             return Err(exclusive(&["command", "handle"]));
@@ -190,6 +363,7 @@ pub(super) fn parse(arguments: Option<&Value>) -> Result<Parsed, ToolError> {
             cwd,
             env,
             timeout_secs: timeout.unwrap_or(DEFAULT_TIMEOUT_SECS),
+            key,
         },
         (None, Some(handle), stop) => {
             if cwd.is_some() || !env.is_empty() || timeout.is_some() {
@@ -536,8 +710,21 @@ async fn read_back_answer<T: Tokens>(
     wait: Duration,
     started: Instant,
 ) -> Result<Value, ToolError> {
+    let state = run_state(ctx, target, session).await?;
+    read_back_in(ctx, target, session, wait, started, state).await
+}
+
+/// A read-back of a run whose records said `state`.
+async fn read_back_in<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+    wait: Duration,
+    started: Instant,
+    state: RunState,
+) -> Result<Value, ToolError> {
     let handle = handle_of(&target.sandbox_id, session);
-    match run_state(ctx, target, session).await? {
+    match state {
         RunState::Unknown => Err(unknown_run(&handle)),
         RunState::Exited { code, timed_out } => {
             exited_answer(ctx, target, session, wait, code, timed_out, started).await
@@ -681,46 +868,147 @@ pub(super) async fn call<T: Tokens>(
             cwd,
             env,
             timeout_secs,
+            key,
         } => {
-            let session = new_session_name();
-            let run = async {
-                let ws = ctx
-                    .open(&target, ShellScope::Shell, &ctx.exec_endpoint)
-                    .await?;
-                sandbox_exec::capture(
-                    ws,
-                    CaptureOptions {
-                        command: Some(build_command(
-                            &command,
-                            cwd.as_deref(),
-                            &env,
-                            timeout_secs,
-                            KILL_GRACE_SECS,
-                            &session,
-                            RUNS_DIR,
-                        )),
-                        session: Some(session.clone()),
-                        resume_from_last_read: false,
-                        wait: parsed.wait,
-                        kill_at_wait: false,
-                        hold_until_durable: true,
-                        keep_bytes: OUTPUT_BYTES,
-                    },
+            let Some(key) = key else {
+                let session = new_session_name();
+                return run_command(
+                    ctx,
+                    &target,
+                    &session,
+                    &command,
+                    cwd.as_deref(),
+                    &env,
+                    timeout_secs,
+                    parsed.wait,
+                    started,
+                    cancel,
                 )
-                .await
-                .map_err(unreachable_error)
+                .await;
             };
-            // A cancel stops the command the way `stop` does, whenever it
-            // comes: before the command started, or while it runs.
-            let cancelled = tokio::select! {
-                captured = ctx.alive(&target, run) => Err(captured),
-                () = cancel => Ok(()),
+            let keys = ctx.run_keys;
+            let id = &target.sandbox_id;
+            let print = fingerprint(&command, cwd.as_deref(), &env, timeout_secs);
+            let claim = keys.claim(id, &key, &print);
+            // A call that starts or looks up the run holds it until it ends.
+            let _held = matches!(claim, Claim::Fresh(_) | Claim::Owned(_)).then_some(Held {
+                keys,
+                sandbox: id,
+                key: &key,
+            });
+            let session = match claim {
+                Claim::Conflict(handle) => return Err(key_conflict(&key, &handle)),
+                Claim::Done(answer) => return Ok(answer),
+                Claim::Watch(session) => {
+                    // Another call holds the run: read it back, never start it.
+                    let answer = ctx
+                        .alive(&target, async {
+                            match run_state(ctx, &target, &session).await? {
+                                RunState::Unknown => Err(ToolError::new(
+                                    "run_starting",
+                                    "local",
+                                    "The first call with this key is still starting the command; try again in a moment.",
+                                )
+                                .retryable()
+                                .detail(json!({ "key": key }))),
+                                state => {
+                                    read_back_in(ctx, &target, &session, parsed.wait, started, state)
+                                        .await
+                                }
+                            }
+                        })
+                        .await?;
+                    keys.record(id, &key, &session, &answer);
+                    return Ok(answer);
+                }
+                Claim::Fresh(session) => session,
+                Claim::Owned(session) => {
+                    let state = ctx
+                        .alive(&target, run_state(ctx, &target, &session))
+                        .await?;
+                    if state != RunState::Unknown {
+                        let answer = ctx
+                            .alive(
+                                &target,
+                                read_back_in(ctx, &target, &session, parsed.wait, started, state),
+                            )
+                            .await?;
+                        keys.record(id, &key, &session, &answer);
+                        return Ok(answer);
+                    }
+                    // The earlier call never started it in the sandbox.
+                    keys.restart(id, &key)
+                }
             };
-            match cancelled {
-                Err(captured) => answer(&target, &captured?, true, false, false, started.elapsed()),
-                Ok(()) => stop_and_answer(ctx, &target, &session, false, started).await,
-            }
+            let answer = run_command(
+                ctx,
+                &target,
+                &session,
+                &command,
+                cwd.as_deref(),
+                &env,
+                timeout_secs,
+                parsed.wait,
+                started,
+                cancel,
+            )
+            .await?;
+            keys.record(id, &key, &session, &answer);
+            Ok(answer)
         }
+    }
+}
+
+/// Run a command under `session` and answer for it. A cancel stops it the way
+/// `stop` does, whenever it comes: before the command started, or while it
+/// runs.
+#[allow(clippy::too_many_arguments)]
+async fn run_command<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    session: &str,
+    command: &str,
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeout_secs: i64,
+    wait: Duration,
+    started: Instant,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<Value, ToolError> {
+    let run = async {
+        let ws = ctx
+            .open(target, ShellScope::Shell, &ctx.exec_endpoint)
+            .await?;
+        sandbox_exec::capture(
+            ws,
+            CaptureOptions {
+                command: Some(build_command(
+                    command,
+                    cwd,
+                    env,
+                    timeout_secs,
+                    KILL_GRACE_SECS,
+                    session,
+                    RUNS_DIR,
+                )),
+                session: Some(session.to_string()),
+                resume_from_last_read: false,
+                wait,
+                kill_at_wait: false,
+                hold_until_durable: true,
+                keep_bytes: OUTPUT_BYTES,
+            },
+        )
+        .await
+        .map_err(unreachable_error)
+    };
+    let cancelled = tokio::select! {
+        captured = ctx.alive(target, run) => Err(captured),
+        () = cancel => Ok(()),
+    };
+    match cancelled {
+        Err(captured) => answer(target, &captured?, true, false, false, started.elapsed()),
+        Ok(()) => stop_and_answer(ctx, target, session, false, started).await,
     }
 }
 

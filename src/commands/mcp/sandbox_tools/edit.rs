@@ -52,20 +52,16 @@ const OPEN_DESCRIPTION: &str = "Change files in a sandbox: replace an exact stri
     Every edit is checked before any is written, then the edits are written straight to the files. Relative paths are \
     under the sandbox's working directory. To run commands use exec-in-sandbox.";
 
-/// `as`, `key` and `waitSec` where no engine records or reloads anything.
-const OPEN_UNUSED: &str = "Not used: edits are written straight to the files.";
+/// Inputs only an engine uses. Where the person has no gated sandbox tools
+/// they are not listed, and a call that gives one is refused.
+pub(super) const ENGINE_INPUTS: [&str; 3] = ["as", "key", "waitSec"];
 
 pub(super) fn definition(tier: Tier) -> Value {
     let gated = tier == Tier::Gated;
-    let (description, caller, key, wait) = if gated {
-        (
-            GATED_DESCRIPTION,
-            "Your name, recorded with the change.",
-            "Repeat-safe key: the same key answers the first edit and never applies twice.",
-            "Wait up to this long for the change to go live (default 0).",
-        )
+    let description = if gated {
+        GATED_DESCRIPTION
     } else {
-        (OPEN_DESCRIPTION, OPEN_UNUSED, OPEN_UNUSED, OPEN_UNUSED)
+        OPEN_DESCRIPTION
     };
     let edit = json!({
         "type": "object",
@@ -82,20 +78,23 @@ pub(super) fn definition(tier: Tier) -> Value {
         "required": ["path"],
         "additionalProperties": false
     });
+    let mut properties = json!({
+        "sandbox": { "type": "string", "description": "The sandbox's id. Defaults to the active sandbox." },
+        "environmentId": { "type": "string", "description": "The sandbox's environment, when it is not known here." },
+        "edits": { "type": "array", "minItems": 1, "maxItems": 100, "items": edit }
+    });
+    if gated {
+        properties["as"] = json!({ "type": "string", "pattern": "^[A-Za-z0-9._-]{1,40}$", "description": "Your name, recorded with the change." });
+        properties["key"] = json!({ "type": "string", "description": "Repeat-safe key: the same key answers the first edit and never applies twice." });
+        properties["waitSec"] = json!({ "type": "integer", "minimum": 0, "maximum": 50, "description": "Wait up to this long for the change to go live (default 0)." });
+    }
     json!({
         "name": EDIT_TOOL,
         "title": "Edit files in a sandbox",
         "description": description,
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "sandbox": { "type": "string", "description": "The sandbox's id. Defaults to the active sandbox." },
-                "environmentId": { "type": "string", "description": "The sandbox's environment, when it is not known here." },
-                "edits": { "type": "array", "minItems": 1, "maxItems": 100, "items": edit },
-                "as": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,40}$", "description": caller },
-                "key": { "type": "string", "description": key },
-                "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "description": wait }
-            },
+            "properties": properties,
             "required": ["edits"],
             "additionalProperties": false
         },
@@ -656,6 +655,19 @@ pub(super) async fn call<T: Tokens>(
     arguments: Option<&Value>,
     defaults: &TargetDefaults,
 ) -> Result<Value, ToolError> {
+    if ctx.tier == Tier::Open
+        && let Some(field) = ENGINE_INPUTS.into_iter().find(|k| {
+            arguments
+                .and_then(|a| a.get(k))
+                .is_some_and(|v| !v.is_null())
+        })
+    {
+        return Err(ToolError::arg(
+            "invalid_arguments",
+            format!("Unknown argument `{field}`: edits here are written straight to the files."),
+        )
+        .detail(json!({ "field": field })));
+    }
     let mut parsed = parse(arguments)?;
     let target = resolve_target(parsed.sandbox.clone(), parsed.environment.clone(), defaults)?;
     ctx.alive(&target, async {

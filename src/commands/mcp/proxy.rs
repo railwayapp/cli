@@ -82,6 +82,9 @@ struct LocalState {
     roots: std::sync::Mutex<HashMap<String, String>>,
     /// When each sandbox was last kept alive by a local call.
     heartbeats: sandbox_tools::Heartbeats,
+    /// `exec-in-sandbox` runs started with a `key`, so a resend answers with
+    /// the first run.
+    run_keys: sandbox_tools::RunKeys,
     /// Local calls in flight, by request id: firing one cancels its call.
     inflight: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
@@ -1291,6 +1294,7 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         exec_endpoint,
         roots: &state.local.roots,
         heartbeats: &state.local.heartbeats,
+        run_keys: &state.local.run_keys,
         tier,
     };
     let work = sandbox_tools::call(
