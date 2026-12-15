@@ -23,10 +23,19 @@ use super::{
 };
 use crate::controllers::sandbox_exec::{LineEvent, LineSession};
 use crate::controllers::shell_token::ShellScope;
+use crate::util::shell::shell_quote;
 
 /// Prints the working directory (relative paths resolve under it), then
-/// hands stdin and stdout to the engine of the project there.
-pub(super) const RELAY_COMMAND: &str = "printf '%s\\n' \"$PWD\"; exec railway stack relay --dir .";
+/// hands stdin and stdout to the engine of the project there. The engine in a
+/// sandbox is started with its state in the project and the sandbox's id as
+/// its machine (`railway stack serve --state-in-project --machine-id <id>`);
+/// the relay must say the same, or it finds no engine.
+pub(super) fn relay_command(sandbox_id: &str) -> String {
+    format!(
+        "printf '%s\\n' \"$PWD\"; exec railway stack relay --dir . --state-in-project --machine-id {}",
+        shell_quote(sandbox_id)
+    )
+}
 
 const DEFAULT_WAIT_SECS: i64 = 0;
 /// The most text (old and new strings, whole contents) one call carries:
@@ -674,7 +683,7 @@ pub(super) async fn call<T: Tokens>(
         let ws = ctx
             .open(&target, ShellScope::Shell, &ctx.exec_endpoint)
             .await?;
-        let mut session = LineSession::start(ws, RELAY_COMMAND)
+        let mut session = LineSession::start(ws, &relay_command(&target.sandbox_id))
             .await
             .map_err(super::unreachable_error)?;
         let result = edit_over(&mut session, &target, &mut parsed).await;
