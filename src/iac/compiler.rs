@@ -339,6 +339,61 @@ fn unknown_field(key: &str, address: &str) -> Diagnostic {
     }
 }
 
+/// Deploy values the server accepts in a plan and refuses in the apply. The
+/// plan stops on them instead, under the name the file gives the field.
+pub fn refused_deploy_value_diagnostics(graph: &RailwayGraph) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let below_one = |config: &Value| {
+        config
+            .get("numReplicas")
+            .and_then(Value::as_f64)
+            .is_some_and(|replicas| replicas < 1.0)
+    };
+    for resource in &graph.resources {
+        let Some(deploy) = resource.get("deploy") else {
+            continue;
+        };
+        let address = resource_addr(resource);
+        let mut refuse = |field: String, message: String| {
+            diagnostics.push(Diagnostic {
+                severity: "error".into(),
+                path: format!("resources.{address}.{field}"),
+                message,
+            });
+        };
+        let commands = deploy
+            .get("preDeployCommand")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if commands > 1 {
+            refuse(
+                "preDeploy".into(),
+                format!(
+                    "{address} has {commands} pre-deploy commands; Railway runs one. Join them into one command, such as \"npm run migrate && npm run seed\". A service deployed from a Dockerfile or an image runs it without a shell: wrap it in sh -c \"...\" there."
+                ),
+            );
+        }
+        if below_one(deploy) {
+            refuse(
+                "replicas".into(),
+                format!("{address} has fewer than 1 replica. A service runs at least one."),
+            );
+        }
+        let regions = deploy.get("multiRegionConfig").and_then(Value::as_object);
+        for (region, config) in regions.into_iter().flatten() {
+            if below_one(config) {
+                refuse(
+                    format!("replicas.{region}"),
+                    format!(
+                        "{address} has fewer than 1 replica in {region}. A region the service runs in has at least one; remove the region's line to leave it."
+                    ),
+                );
+            }
+        }
+    }
+    diagnostics
+}
+
 fn flatten_resources(value: Option<&Value>) -> Vec<Value> {
     let Some(value) = value else {
         return Vec::new();

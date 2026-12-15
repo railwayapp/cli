@@ -4,7 +4,7 @@ use super::change_set::{DiffOptions, RAILWAY_CHANGE_SET_VERSION, diff_graphs, re
 use super::compiler::{
     CompileOptions, EnvironmentConfigToGraphOptions, IAC_PROJECT_FIELDS, IAC_RESOURCE_FIELDS,
     environment_config_to_graph, graph_to_environment_config, project_definition_to_graph,
-    unknown_field_diagnostics,
+    refused_deploy_value_diagnostics, unknown_field_diagnostics,
 };
 use super::eval::{
     EvalContext, IAC_FEATURES, PrContext, evaluate_file, evaluate_file_with_context,
@@ -3785,6 +3785,45 @@ fn eval_context_advertises_iac_features() {
             "pr-context",
             "environment-owned-branch"
         ])
+    );
+}
+
+#[test]
+fn the_plan_stops_on_deploy_values_the_apply_refuses() {
+    let refused = |deploy: Value| {
+        refused_deploy_value_diagnostics(&graph_from(vec![service(
+            "api",
+            json!({ "deploy": deploy }),
+        )]))
+        .into_iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.severity, "error");
+            diagnostic.path
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        refused(json!({ "preDeployCommand": ["npm run migrate", "npm run seed"] })),
+        ["resources.service.api.preDeploy"]
+    );
+    assert_eq!(
+        refused(json!({ "numReplicas": 0 })),
+        ["resources.service.api.replicas"]
+    );
+    assert_eq!(
+        refused(json!({ "multiRegionConfig": {
+            "us-west2": { "numReplicas": 0 },
+            "europe-west4-drams3a": { "numReplicas": 2 }
+        } })),
+        ["resources.service.api.replicas.us-west2"]
+    );
+    assert!(
+        refused(json!({
+            "preDeployCommand": ["npm run migrate && npm run seed"],
+            "numReplicas": 1,
+            "multiRegionConfig": { "us-west2": { "numReplicas": 1 }, "europe-west4-drams3a": {} }
+        }))
+        .is_empty()
     );
 }
 
