@@ -396,6 +396,13 @@ pub async fn run(
             add_staged_overrides(&mut changes, &staged_changes);
             change_set.changes = changes;
         }
+        // The server knows what the local diff cannot: a name another service
+        // holds, an engine with no template. Its errors stop the plan here,
+        // where they were dropped and the apply failed on them instead.
+        all_diagnostics.extend(preview_diagnostics(&previewed));
+        ok = all_diagnostics
+            .iter()
+            .all(|d| d.get("severity").and_then(Value::as_str) != Some("error"));
         preview = Some(previewed);
     }
 
@@ -841,6 +848,34 @@ async fn preview_change_set(
     Ok(data.result)
 }
 
+/// The diagnostics of a server preview, in the shape the plan prints. One
+/// without a path is placed on the resource it names.
+fn preview_diagnostics(previewed: &Value) -> Vec<Value> {
+    previewed
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|diagnostic| {
+            let message = diagnostic.get("message").and_then(Value::as_str)?;
+            let path = diagnostic
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    let address = diagnostic.get("address").and_then(Value::as_str)?;
+                    Some(format!("resources.{address}"))
+                })
+                .unwrap_or_default();
+            Some(json!({
+                "severity": diagnostic.get("severity").and_then(Value::as_str).unwrap_or("error"),
+                "path": path,
+                "message": message,
+            }))
+        })
+        .collect()
+}
+
 pub(crate) async fn fetch_config_etag(
     configs: &Configs,
     environment_id: &str,
@@ -1058,6 +1093,44 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d["code"] == "APPLY_FAILED" && d["severity"] == "error")
+    }
+
+    #[test]
+    fn a_server_preview_diagnostic_is_kept_on_the_resource_it_names() {
+        let previewed = json!({
+            "changeSet": { "changes": [] },
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "code": "DATABASE_NAME_CONFLICT",
+                    "address": "database.db",
+                    "message": "A service named \"db\" already exists in this project and is not a postgres database."
+                },
+                {
+                    "severity": "error",
+                    "code": "CHANGE_SET_INVALID_VALUE",
+                    "address": "database.db",
+                    "path": "resources.database.db.volume.backupSchedules.0",
+                    "message": "Invalid option"
+                }
+            ]
+        });
+        assert_eq!(
+            preview_diagnostics(&previewed),
+            vec![
+                json!({
+                    "severity": "error",
+                    "path": "resources.database.db",
+                    "message": "A service named \"db\" already exists in this project and is not a postgres database."
+                }),
+                json!({
+                    "severity": "error",
+                    "path": "resources.database.db.volume.backupSchedules.0",
+                    "message": "Invalid option"
+                }),
+            ]
+        );
+        assert!(preview_diagnostics(&json!({ "changeSet": { "changes": [] } })).is_empty());
     }
 
     #[test]
