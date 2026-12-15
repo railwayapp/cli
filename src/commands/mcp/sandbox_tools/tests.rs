@@ -370,26 +370,6 @@ fn exec_arguments_are_checked() {
         "invalid_arguments"
     );
     assert_eq!(code(json!("ls")), "invalid_arguments");
-    // `key`: up to 128 letters, digits, `_` or `-`, with a command only.
-    let keyed = parse(json!({ "command": "ls", "key": "build_1-A" })).unwrap();
-    assert!(matches!(keyed.mode, exec::Mode::Run { key: Some(ref k), .. } if k == "build_1-A"));
-    assert!(parse(json!({ "command": "ls", "key": "k".repeat(128) })).is_ok());
-    for bad in [
-        json!("k".repeat(129)),
-        json!("a.b"),
-        json!("a b"),
-        json!(""),
-        json!(7),
-    ] {
-        assert_eq!(
-            code(json!({ "command": "ls", "key": bad })),
-            "invalid_arguments"
-        );
-    }
-    assert_eq!(
-        code(json!({ "handle": "run:s:agent-0123456789abcdef", "key": "k" })),
-        "exclusive_arguments"
-    );
 }
 
 #[test]
@@ -1396,7 +1376,6 @@ mod protocol {
         exec_endpoint: String,
         defaults: TargetDefaults,
         heartbeats: Heartbeats,
-        run_keys: RunKeys,
     }
 
     impl Harness {
@@ -1417,7 +1396,6 @@ mod protocol {
                     ..TargetDefaults::default()
                 },
                 heartbeats: Heartbeats::default(),
-                run_keys: RunKeys::default(),
             }
         }
 
@@ -1440,7 +1418,6 @@ mod protocol {
                 exec_endpoint: self.exec_endpoint.clone(),
                 roots: &self.roots,
                 heartbeats: &self.heartbeats,
-                run_keys: &self.run_keys,
             };
             tokio::time::timeout(
                 Duration::from_secs(30),
@@ -1701,88 +1678,6 @@ mod protocol {
             .iter()
             .filter(|c| c.contains(needle))
             .count()
-    }
-
-    #[tokio::test]
-    async fn the_same_key_runs_once() {
-        let h = Harness::new().await;
-        for _ in 0..3 {
-            let result = h
-                .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-1" }))
-                .await;
-            assert_eq!(result.get("isError"), None, "{result}");
-        }
-        assert_eq!(starts(&h, "make test"), 1);
-        // A key is per sandbox: the same key elsewhere is a run of its own.
-        let elsewhere = h
-            .call(
-                EXEC_TOOL,
-                json!({ "command": "make test", "key": "k-1", "sandbox": "sbx-2", "environmentId": "env-1" }),
-            )
-            .await;
-        assert_eq!(elsewhere["structuredContent"]["sandbox"]["id"], "sbx-2");
-        assert_eq!(starts(&h, "make test"), 2);
-    }
-
-    #[tokio::test]
-    async fn a_resent_running_command_returns_its_handle() {
-        let h = Harness::new().await;
-        let first = h
-            .call(
-                EXEC_TOOL,
-                json!({ "command": "sleep 100", "waitSec": 0, "key": "long" }),
-            )
-            .await;
-        assert_eq!(first["structuredContent"]["state"], "running", "{first}");
-        let again = h
-            .call(
-                EXEC_TOOL,
-                json!({ "command": "sleep 100", "waitSec": 0, "key": "long" }),
-            )
-            .await;
-        assert_eq!(again["structuredContent"]["state"], "running", "{again}");
-        assert_eq!(
-            again["structuredContent"]["handle"],
-            first["structuredContent"]["handle"]
-        );
-        assert_eq!(starts(&h, "sleep 100"), 1);
-    }
-
-    #[tokio::test]
-    async fn a_resent_finished_command_returns_the_same_result() {
-        let h = Harness::new().await;
-        let first = h
-            .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-2" }))
-            .await;
-        assert_eq!(first["structuredContent"]["exitCode"], 3, "{first}");
-        let again = h
-            .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-2" }))
-            .await;
-        assert_eq!(again, first);
-        assert_eq!(again["structuredContent"]["output"], "hi\nwarn\n");
-        assert_eq!(starts(&h, "make test"), 1);
-    }
-
-    #[tokio::test]
-    async fn the_same_key_with_another_command_is_an_error() {
-        let h = Harness::new().await;
-        let first = h
-            .call(EXEC_TOOL, json!({ "command": "make test", "key": "k-3" }))
-            .await;
-        let other = h
-            .call(EXEC_TOOL, json!({ "command": "make lint", "key": "k-3" }))
-            .await;
-        assert_eq!(code_of(&other), "key_conflict");
-        let error = &other["structuredContent"]["error"];
-        assert!(
-            error["message"].as_str().unwrap().contains("`k-3`"),
-            "{error}"
-        );
-        assert_eq!(
-            error["detail"]["handle"],
-            first["structuredContent"]["handle"]
-        );
-        assert_eq!(starts(&h, "make lint"), 0);
     }
 
     #[tokio::test]

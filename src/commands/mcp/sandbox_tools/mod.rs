@@ -32,8 +32,6 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use exec::RunKeys;
-
 pub(crate) const EXEC_TOOL: &str = "exec-in-sandbox";
 pub(crate) const READ_TOOL: &str = "read-in-sandbox";
 pub(crate) const EDIT_TOOL: &str = "edit-in-sandbox";
@@ -549,8 +547,6 @@ pub(crate) struct Ctx<'a, T: Tokens> {
     /// under it).
     pub roots: &'a std::sync::Mutex<HashMap<String, String>>,
     pub heartbeats: &'a Heartbeats,
-    /// The runs started with a `key` in this process.
-    pub run_keys: &'a RunKeys,
 }
 
 fn token_error(e: anyhow::Error) -> ToolError {
