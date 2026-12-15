@@ -336,6 +336,10 @@ pub fn diff_graphs_following(
         diff_volume_attachments(previous, resource, &mut changes, &mut diagnostics);
     }
 
+    for resource in &options.desired.resources {
+        reject_replicas_with_volume(resource, options.desired, &mut diagnostics);
+    }
+
     let current_paired: HashMap<String, (String, String)> = options
         .current
         .resources
@@ -3010,5 +3014,45 @@ fn normalize_image_tag(image: &str) -> String {
         format!("{}:{}", &caps[1], &caps[2])
     } else {
         image.to_string()
+    }
+}
+
+/// Railway refuses to deploy more than one replica of a service with a volume.
+fn reject_replicas_with_volume(
+    resource: &Value,
+    desired: &RailwayGraph,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if resource_type(resource) != "service" {
+        return;
+    }
+    let address = resource_addr(resource);
+    let deploy = resource.get("deploy").unwrap_or(&Value::Null);
+    let replicas: u64 = match deploy.get("multiRegionConfig").and_then(Value::as_object) {
+        Some(regions) => regions
+            .values()
+            .filter_map(|region| region.get("numReplicas").and_then(Value::as_u64))
+            .sum(),
+        None => deploy
+            .get("numReplicas")
+            .and_then(Value::as_u64)
+            .unwrap_or(1),
+    };
+    if replicas <= 1 {
+        return;
+    }
+    let mounted = desired
+        .edges
+        .iter()
+        .any(|edge| edge.kind == "mount" && edge.from == address);
+    if mounted {
+        diagnostics.push(Diagnostic {
+            severity: "error".into(),
+            path: format!("resources.{address}.deploy"),
+            message: format!(
+                "{} has a volume and {replicas} replicas. Railway runs a service with a volume as a single replica; drop to one replica, or move the data off the volume (a bucket or a database) first.",
+                resource_name(resource)
+            ),
+        });
     }
 }
