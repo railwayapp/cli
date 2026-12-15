@@ -411,6 +411,6 @@ pub(super) async fn edit<T: Tokens>(
     let files = if n == 1 { "" } else { "s" };
     Ok(success(
         format!("Edited {n} file{files}."),
-        json!({ "sandbox": target.summary(), "engine": false, "applied": applied }),
+        json!({ "sandbox": target.summary(), "applied": applied }),
     ))
 }

@@ -55,7 +55,6 @@ pub(super) fn definition() -> Value {
             "type": "object",
             "properties": {
                 "sandbox": super::sandbox_schema(),
-                "engine": { "type": "boolean" },
                 "applied": {
                     "type": "array",
                     "items": {
@@ -69,7 +68,7 @@ pub(super) fn definition() -> Value {
                     }
                 }
             },
-            "required": ["sandbox", "engine", "applied"]
+            "required": ["sandbox", "applied"]
         })]),
         "annotations": {
             "title": "Edit files in a sandbox",

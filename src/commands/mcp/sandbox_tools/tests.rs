@@ -123,7 +123,7 @@ fn local_tools_are_listed_beside_create_sandbox() {
 }
 
 #[test]
-fn no_description_names_a_gated_tool_or_the_engine() {
+fn no_description_names_a_gated_tool() {
     for hosted in [
         &["create-sandbox", "list-sandboxes"][..],
         &["create-sandbox", "sandbox-fork", "sandbox-status"][..],
@@ -294,7 +294,7 @@ fn the_target_comes_from_the_call_then_this_machine() {
 }
 
 #[test]
-fn content_hash_is_the_engines() {
+fn content_hash_is_the_first_16_hex_digits_of_sha256() {
     // The first 16 hex digits of SHA-256.
     assert_eq!(content_hash(b""), "e3b0c44298fc1c14");
     assert_eq!(content_hash(b"abc"), "ba7816bf8f01cfea");
@@ -1627,7 +1627,10 @@ mod protocol {
             .await;
         assert_eq!(result.get("isError"), None, "{result}");
         let out = &result["structuredContent"];
-        assert_eq!(out["engine"], false);
+        assert_eq!(
+            out.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["applied", "sandbox"]
+        );
         assert_eq!(result["content"][0]["text"], "Edited 3 files.");
         assert_eq!(
             out["applied"],
