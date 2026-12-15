@@ -15,6 +15,7 @@ use crate::config::{Configs, StoredSandbox, StoredSandboxTemplate};
 use crate::controllers::environment::get_matched_environment;
 use crate::controllers::project::get_project;
 use crate::controllers::sandbox_exec::{self, ExecOutcome};
+use crate::controllers::shell_token::{ShellScope, mint_shell_token};
 use crate::controllers::variables::Variable;
 use crate::gql::{mutations, queries};
 use crate::util::progress::{create_shimmer_spinner, create_spinner, fail_spinner};
@@ -1861,6 +1862,7 @@ async fn exec(
             configs.get_backboard(),
             &environment_id,
             &sandbox_id,
+            ShellScope::Shell,
         )
         .await,
     )
@@ -1971,30 +1973,6 @@ async fn exec(
 
 fn reattach_hint(sandbox_id: &str, session_name: &str) -> String {
     format!("Reattach with: railway sandbox exec --id {sandbox_id} --session {session_name}")
-}
-
-async fn mint_shell_token(
-    client: &reqwest::Client,
-    backboard: String,
-    environment_id: &str,
-    sandbox_id: &str,
-) -> Result<String> {
-    let res = post_graphql::<mutations::GenerateShellToken, _>(
-        client,
-        backboard,
-        mutations::generate_shell_token::Variables {
-            input: mutations::generate_shell_token::ShellTokenInput {
-                environment_id: environment_id.to_string(),
-                instance_id: sandbox_id.to_string(),
-                kind: Some("sandbox".to_string()),
-                port: None,
-                scope: "shell".to_string(),
-                service_id: None,
-            },
-        },
-    )
-    .await?;
-    Ok(res.generate_shell_token)
 }
 
 async fn destroy(
