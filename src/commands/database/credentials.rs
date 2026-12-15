@@ -5,23 +5,39 @@
 //! database service's own variables (the `READ_ONLY_` ones), so showing it is
 //! a variable read. Adding it and regenerating its password are one API call,
 //! and both restart the database.
+//!
+//! A command that needs the credential on a database without it offers to
+//! add it there and then, and goes on once the database is back
+//! ([`add_read_only_credential`]): `connect --read-only` uses it too.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use is_terminal::IsTerminal;
+use reqwest::Client;
 use serde::Serialize;
 
 use crate::{
     client::post_graphql,
+    config::Configs,
     controllers::{
         database_engines::DatabaseEngine,
         project::{ServiceContext, resolve_service_context},
         variables::get_service_variables,
     },
-    gql::mutations,
-    util::two_factor::validate_two_factor_if_enabled,
+    gql::{
+        mutations,
+        queries::{self, deployments::DeploymentStatus},
+    },
+    util::{
+        progress::{create_spinner_if, fail_spinner, success_spinner},
+        prompt::prompt_confirm_with_default,
+        two_factor::validate_two_factor_if_enabled,
+    },
 };
 
 use super::confirm_or_bail;
@@ -34,29 +50,56 @@ pub(crate) const READ_ONLY_DATABASE_PUBLIC_URL: &str = "READ_ONLY_DATABASE_PUBLI
 /// The name the database gives the user when `READ_ONLY_USER` is not set.
 const READ_ONLY_DEFAULT_USER: &str = "railway_readonly";
 
-pub(crate) const NO_READ_ONLY_CREDENTIAL: &str = "This database has no read-only credential. `railway postgres credentials --read-only --reset` adds it.";
+/// Where nobody can be asked: the way to say yes ahead of time.
+pub(crate) const NO_READ_ONLY_CREDENTIAL: &str = "This database has no read-only credential. Pass --yes to add it, which restarts the database once.";
+
+const ADD_PROMPT: &str = "This database has no read-only credential. Add it now? The database restarts once, and its own credentials stay as they are.";
+
+/// Long enough for a cluster to restart every member with room to spare.
+const SET_UP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const SET_UP_POLL: Duration = Duration::from_secs(3);
 
 /// Show the read-only credential, add it, or regenerate its password
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway postgres credentials --service postgres --read-only\n  railway postgres credentials --service postgres --read-only --json\n  railway postgres credentials --service postgres --read-only --reset --yes\n  railway connect postgres --read-only\n\nAutomation notes:\n  Only the read-only credential is managed here for now, so --read-only is required. The database's own credentials are among its variables (`railway variable list`).\n  --reset restarts the database (a high-availability cluster one member at a time, after the command returns). Non-interactive runs must pass --yes.\n  `railway postgres credentials` prints a password. Avoid sharing command output."
+    after_help = "Examples:\n\n  railway postgres credentials --service postgres --read-only\n  railway postgres credentials --service postgres --read-only --yes --json\n  railway postgres credentials --service postgres --read-only --reset --yes\n  railway connect postgres --read-only\n\nAutomation notes:\n  Only the read-only credential is managed here for now, so --read-only is required. The database's own credentials are among its variables (`railway variable list`).\n  On a database without the credential this offers to add it, waits for the database to be back and shows it. Adding it restarts the database (a high-availability cluster one member at a time). Non-interactive runs must pass --yes.\n  --reset gives the credential a new password and restarts the database the same way. Non-interactive runs must pass --yes.\n  `railway postgres credentials` prints a password. Avoid sharing command output."
 )]
 pub struct Args {
-    /// Use the read-only credential, which can read every table and change nothing. With --reset, add it or regenerate its password.
+    /// Use the read-only credential, which can read every table and change nothing. A database without it is offered one.
     #[clap(long)]
     read_only: bool,
 
-    /// Add the credential, or regenerate its password. Restarts the database.
+    /// Regenerate the credential's password. Restarts the database.
     #[clap(long)]
     reset: bool,
 
-    /// Skip confirmation dialog when resetting the credential
-    #[clap(short = 'y', long = "yes", requires = "reset")]
+    /// Skip the confirmation before adding the credential or resetting it
+    #[clap(short = 'y', long = "yes", requires = "read_only")]
     yes: bool,
 
-    /// 2FA code for verification when resetting the credential
-    #[clap(long = "2fa-code", requires = "reset")]
+    /// 2FA code for verification when adding the credential or resetting it
+    #[clap(long = "2fa-code", requires = "read_only")]
     two_factor_code: Option<String>,
+}
+
+/// The database a credential command works on.
+pub(crate) struct Database<'a> {
+    pub client: &'a Client,
+    pub configs: &'a Configs,
+    pub project_id: &'a str,
+    pub environment_id: &'a str,
+    pub service_id: &'a str,
+    /// The engine's key, as the API takes it.
+    pub database_type: &'a str,
+}
+
+/// What lets a command add the credential on its way: `--yes` in place of
+/// the question, and the 2FA code a run without a terminal cannot be asked
+/// for.
+#[derive(Debug, Default)]
+pub(crate) struct Consent {
+    pub yes: bool,
+    pub two_factor_code: Option<String>,
 }
 
 /// The read-only credential as the database's variables hold it.
@@ -168,11 +211,32 @@ pub async fn command(
 
     let ctx = resolve_service_context(project, service, environment).await?;
     let credential = fetch_read_only_credential(&ctx).await?;
+    let database = Database {
+        client: &ctx.client,
+        configs: &ctx.configs,
+        project_id: &ctx.project_id,
+        environment_id: &ctx.environment_id,
+        service_id: &ctx.service_id,
+        database_type: engine.key,
+    };
 
     if !args.reset {
-        let Some(credential) = credential else {
-            bail!(NO_READ_ONLY_CREDENTIAL);
+        if let Some(credential) = credential {
+            return print_credential(&credential, json);
+        }
+        let consent = Consent {
+            yes: args.yes,
+            two_factor_code: args.two_factor_code,
         };
+        if !add_read_only_credential(&database, consent).await? {
+            if !json {
+                println!("No read-only credential added.");
+            }
+            return Ok(());
+        }
+        let credential = fetch_read_only_credential(&ctx)
+            .await?
+            .context("The read-only credential was added, but it could not be read back. Run `railway postgres credentials --read-only` to see it.")?;
         return print_credential(&credential, json);
     }
 
@@ -189,33 +253,7 @@ pub async fn command(
         return Ok(());
     }
 
-    validate_two_factor_if_enabled(
-        &ctx.client,
-        &ctx.configs,
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        args.two_factor_code,
-    )
-    .await?;
-
-    // The API says why when it refuses (another engine, an old PostgreSQL),
-    // so its sentence reaches the user as it is.
-    let response = post_graphql::<mutations::DatabasePasswordReset, _>(
-        &ctx.client,
-        ctx.configs.get_backboard(),
-        mutations::database_password_reset::Variables {
-            input: mutations::database_password_reset::DatabasePasswordResetInput {
-                database_type: engine.key.to_string(),
-                environment_id: ctx.environment_id.clone(),
-                service_id: ctx.service_id.clone(),
-                read_only: Some(true),
-            },
-        },
-    )
-    .await?;
-    let rolling = response
-        .database_password_reset
-        .rotation_in_progress
-        .unwrap_or(false);
+    let rolling = request_read_only_reset(&database, args.two_factor_code).await?;
 
     if !json {
         for line in reset.done_lines(&ctx.service_name, rolling) {
@@ -243,6 +281,217 @@ pub async fn command(
             "The read-only credential was reset, but it could not be read back. Run `railway postgres credentials --read-only` to see it.",
         )?;
     print_credential(&credential, json)
+}
+
+/// Asks the API to add the credential or give it a new password, whichever
+/// the database needs, after the 2FA check an account with 2FA goes through.
+/// True when the work goes on after the answer: a cluster restarting its
+/// members one at a time.
+async fn request_read_only_reset(
+    database: &Database<'_>,
+    two_factor_code: Option<String>,
+) -> Result<bool> {
+    validate_two_factor_if_enabled(
+        database.client,
+        database.configs,
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        two_factor_code,
+    )
+    .await?;
+
+    // The API says why when it refuses (another engine, an old PostgreSQL),
+    // so its sentence reaches the user as it is.
+    let response = post_graphql::<mutations::DatabasePasswordReset, _>(
+        database.client,
+        database.configs.get_backboard(),
+        mutations::database_password_reset::Variables {
+            input: mutations::database_password_reset::DatabasePasswordResetInput {
+                database_type: database.database_type.to_string(),
+                environment_id: database.environment_id.to_string(),
+                service_id: database.service_id.to_string(),
+                read_only: Some(true),
+            },
+        },
+    )
+    .await?;
+    Ok(response
+        .database_password_reset
+        .rotation_in_progress
+        .unwrap_or(false))
+}
+
+/// Adds the read-only credential to a database that has none, for a command
+/// that needs it to go on, and returns once the database is back with it.
+/// False when the user said no; nothing was changed then.
+///
+/// Adding it restarts the database, so it is asked first. `--yes` answers
+/// ahead of time, and a run without a terminal that did not pass it fails
+/// with the way to do so.
+pub(crate) async fn add_read_only_credential(
+    database: &Database<'_>,
+    consent: Consent,
+) -> Result<bool> {
+    if !consent.yes {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            bail!(NO_READ_ONLY_CREDENTIAL);
+        }
+        if !prompt_confirm_with_default(ADD_PROMPT, false)? {
+            return Ok(false);
+        }
+    }
+
+    // What the restart is told apart from: the deployment running now.
+    let before = latest_deployment(database).await?.map(|(id, _)| id);
+    let rolling = request_read_only_reset(database, consent.two_factor_code).await?;
+
+    let mut spinner = create_spinner_if(
+        std::io::stderr().is_terminal(),
+        SetUp::Waiting(None).label(rolling),
+    );
+    let deadline = Instant::now() + SET_UP_TIMEOUT;
+    loop {
+        let state = if rolling {
+            cluster_set_up(rotation_progress(database).await?)
+        } else {
+            standalone_set_up(before.as_deref(), latest_deployment(database).await?)
+        };
+        match state {
+            SetUp::Done => {
+                if let Some(spinner) = spinner.as_mut() {
+                    success_spinner(spinner, "Read-only credential added".to_string());
+                }
+                return Ok(true);
+            }
+            SetUp::Failed(reason) => {
+                if let Some(spinner) = spinner.as_mut() {
+                    fail_spinner(
+                        spinner,
+                        "The read-only credential was not set up".to_string(),
+                    );
+                }
+                bail!(
+                    "The read-only credential was written, but the database did not come back with it: {reason}. Check the service's deployments."
+                );
+            }
+            waiting @ SetUp::Waiting(_) => {
+                if let Some(spinner) = spinner.as_ref() {
+                    spinner.set_message(waiting.label(rolling));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            if let Some(spinner) = spinner.as_mut() {
+                fail_spinner(spinner, "Still restarting".to_string());
+            }
+            bail!(
+                "The read-only credential was added, but the database is still restarting. Run the command again once it is back."
+            );
+        }
+        tokio::time::sleep(SET_UP_POLL).await;
+    }
+}
+
+/// Where a database that was just given the credential is on its way back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SetUp {
+    /// Still restarting; on a cluster, the member being restarted when known.
+    Waiting(Option<String>),
+    Done,
+    Failed(String),
+}
+
+impl SetUp {
+    fn label(&self, rolling: bool) -> String {
+        match (self, rolling) {
+            (Self::Waiting(Some(member)), _) => {
+                format!("Restarting the cluster's members one at a time ({member})...")
+            }
+            (_, true) => "Restarting the cluster's members one at a time...".to_string(),
+            (_, false) => "Restarting the database to set up the credential...".to_string(),
+        }
+    }
+}
+
+/// A standalone database is back once the deployment the change started is
+/// running: one that is not `before`, the one that ran when it was asked.
+fn standalone_set_up(before: Option<&str>, latest: Option<(String, DeploymentStatus)>) -> SetUp {
+    let Some((id, status)) = latest else {
+        return SetUp::Waiting(None);
+    };
+    if before == Some(id.as_str()) {
+        return SetUp::Waiting(None);
+    }
+    match status {
+        DeploymentStatus::SUCCESS => SetUp::Done,
+        DeploymentStatus::FAILED
+        | DeploymentStatus::CRASHED
+        | DeploymentStatus::REMOVED
+        | DeploymentStatus::SKIPPED => {
+            SetUp::Failed(format!("its new deployment ended as {status:?}"))
+        }
+        _ => SetUp::Waiting(None),
+    }
+}
+
+/// A cluster is back once the run the API started reports DONE, which it does
+/// after logging in as the read-only user. No progress yet reads as waiting:
+/// the run may not have reported its first step.
+fn cluster_set_up(progress: Option<(String, Option<String>, Option<String>)>) -> SetUp {
+    let Some((phase, member, error)) = progress else {
+        return SetUp::Waiting(None);
+    };
+    match phase.as_str() {
+        "DONE" => SetUp::Done,
+        "FAILED" => {
+            SetUp::Failed(error.unwrap_or_else(|| "the cluster's restart failed".to_string()))
+        }
+        _ => SetUp::Waiting(member),
+    }
+}
+
+/// The newest deployment of the database, and how it stands.
+async fn latest_deployment(database: &Database<'_>) -> Result<Option<(String, DeploymentStatus)>> {
+    let response = post_graphql::<queries::Deployments, _>(
+        database.client,
+        database.configs.get_backboard(),
+        queries::deployments::Variables {
+            input: queries::deployments::DeploymentListInput {
+                service_id: Some(database.service_id.to_string()),
+                environment_id: Some(database.environment_id.to_string()),
+                project_id: Some(database.project_id.to_string()),
+                status: None,
+                include_deleted: None,
+            },
+            first: Some(1),
+        },
+    )
+    .await?;
+    Ok(response
+        .deployments
+        .edges
+        .into_iter()
+        .next()
+        .map(|edge| (edge.node.id, edge.node.status)))
+}
+
+/// Phase, member being restarted and error of the run that adds the
+/// credential to a cluster.
+async fn rotation_progress(
+    database: &Database<'_>,
+) -> Result<Option<(String, Option<String>, Option<String>)>> {
+    let response = post_graphql::<queries::DatabasePasswordRotationProgress, _>(
+        database.client,
+        database.configs.get_backboard(),
+        queries::database_password_rotation_progress::Variables {
+            environment_id: database.environment_id.to_string(),
+            service_id: database.service_id.to_string(),
+            read_only: Some(true),
+        },
+    )
+    .await?;
+    Ok(response
+        .database_password_rotation_progress
+        .map(|progress| (progress.phase, progress.member_service_name, progress.error)))
 }
 
 async fn fetch_read_only_credential(ctx: &ServiceContext) -> Result<Option<ReadOnlyCredential>> {
@@ -293,8 +542,90 @@ mod tests {
         assert!(reset.read_only && reset.reset && reset.yes);
         assert_eq!(reset.two_factor_code.as_deref(), Some("123456"));
 
-        assert!(args(&["--read-only", "--yes"]).is_err());
-        assert!(args(&["--read-only", "--2fa-code", "123456"]).is_err());
+        // Showing it may have to add it first, which is what these answer.
+        let add = args(&["--read-only", "--yes", "--2fa-code", "123456"]).unwrap();
+        assert!(add.read_only && !add.reset && add.yes);
+        assert_eq!(add.two_factor_code.as_deref(), Some("123456"));
+
+        assert!(args(&["--yes"]).is_err());
+        assert!(args(&["--2fa-code", "123456"]).is_err());
+    }
+
+    #[test]
+    fn nobody_to_ask_is_told_how_to_say_yes() {
+        assert!(NO_READ_ONLY_CREDENTIAL.contains("--yes"));
+        assert!(NO_READ_ONLY_CREDENTIAL.contains("restarts the database"));
+        assert!(ADD_PROMPT.contains("restarts once"));
+        assert!(ADD_PROMPT.contains("own credentials stay"));
+    }
+
+    #[test]
+    fn a_standalone_database_is_back_once_its_new_deployment_runs() {
+        let latest = |id: &str, status| Some((id.to_string(), status));
+
+        // The deployment that ran when the credential was asked for.
+        assert_eq!(
+            standalone_set_up(Some("old"), latest("old", DeploymentStatus::SUCCESS)),
+            SetUp::Waiting(None)
+        );
+        assert_eq!(standalone_set_up(Some("old"), None), SetUp::Waiting(None));
+        for status in [
+            DeploymentStatus::INITIALIZING,
+            DeploymentStatus::BUILDING,
+            DeploymentStatus::DEPLOYING,
+            DeploymentStatus::QUEUED,
+            DeploymentStatus::WAITING,
+        ] {
+            assert_eq!(
+                standalone_set_up(Some("old"), latest("new", status)),
+                SetUp::Waiting(None)
+            );
+        }
+        assert_eq!(
+            standalone_set_up(Some("old"), latest("new", DeploymentStatus::SUCCESS)),
+            SetUp::Done
+        );
+        // A database that had no deployment to tell the new one from.
+        assert_eq!(
+            standalone_set_up(None, latest("new", DeploymentStatus::SUCCESS)),
+            SetUp::Done
+        );
+        for status in [DeploymentStatus::FAILED, DeploymentStatus::CRASHED] {
+            assert!(matches!(
+                standalone_set_up(Some("old"), latest("new", status)),
+                SetUp::Failed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_cluster_is_back_once_its_run_reports_done() {
+        let progress = |phase: &str, member: Option<&str>, error: Option<&str>| {
+            Some((
+                phase.to_string(),
+                member.map(str::to_string),
+                error.map(str::to_string),
+            ))
+        };
+
+        // Right after the API answered the run may have nothing to report.
+        assert_eq!(cluster_set_up(None), SetUp::Waiting(None));
+        assert_eq!(
+            cluster_set_up(progress("PREFLIGHT", None, None)),
+            SetUp::Waiting(None)
+        );
+        let rolling = cluster_set_up(progress("ROLL", Some("Postgres-2"), None));
+        assert_eq!(rolling, SetUp::Waiting(Some("Postgres-2".to_string())));
+        assert!(rolling.label(true).contains("Postgres-2"));
+        assert_eq!(cluster_set_up(progress("DONE", None, None)), SetUp::Done);
+        assert_eq!(
+            cluster_set_up(progress(
+                "FAILED",
+                None,
+                Some("Postgres-3 did not come back")
+            )),
+            SetUp::Failed("Postgres-3 did not come back".to_string())
+        );
     }
 
     #[test]
