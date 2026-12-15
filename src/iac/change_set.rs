@@ -2031,6 +2031,7 @@ fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Va
         resource.get("deploy").unwrap_or(&Value::Null),
     );
     previous_deploy = drop_platform_start_command(&previous_deploy, &resource_deploy);
+    previous_deploy = drop_unstated_database_deploy_fields(&previous_deploy, &resource_deploy);
     let stale_requirement = stale_required_mount_path(previous, resource);
     if let Some((_, mounted)) = &stale_requirement {
         if !resource_deploy.is_object() {
@@ -2259,6 +2260,33 @@ fn drop_unauthored_platform_fields(
         Value::Null
     } else {
         Value::Object(copy)
+    }
+}
+
+/// A database's deploy block comes from its template, and the file states only
+/// what it overrides. A field with no line stays as it runs: an HA node's
+/// `restartPolicyType: "ALWAYS"` is not a removal because the file is silent
+/// about it. Null clears a field. The region and the mount requirement have
+/// their own rules below.
+fn drop_unstated_database_deploy_fields(previous_deploy: &Value, resource_deploy: &Value) -> Value {
+    let Some(previous) = previous_deploy.as_object() else {
+        return previous_deploy.clone();
+    };
+    let stated = resource_deploy.as_object();
+    let kept: Map<String, Value> = previous
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "multiRegionConfig" | "requiredMountPath" | "registryCredentials"
+            ) || stated.is_some_and(|deploy| deploy.contains_key(key.as_str()))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if kept.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(kept)
     }
 }
 

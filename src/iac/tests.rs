@@ -2015,6 +2015,79 @@ fn authored_database_start_command_still_diffs() {
     );
 }
 
+/// A Postgres HA node as Railway reports it: the template's image and its
+/// restart policy, neither of which a pulled file states.
+fn imported_ha_node(deploy_extra: Value) -> super::graph::RailwayGraph {
+    let mut deploy = json!({
+        "multiRegionConfig": { "us-east4-eqdc4a": { "numReplicas": 1 } },
+        "requiredMountPath": "/var/lib/postgresql/data",
+        "restartPolicyType": "ALWAYS"
+    });
+    for (key, value) in deploy_extra.as_object().into_iter().flatten() {
+        deploy[key] = value.clone();
+    }
+    environment_config_to_graph(
+        &json!({
+            "services": {
+                "db-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": deploy,
+                    "volumeMounts": { "vol-id": { "mountPath": "/var/lib/postgresql/data" } }
+                }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("db-id", "Postgres-1")]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl-postgres")]),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn a_database_deploy_field_the_file_does_not_state_stays_as_it_runs() {
+    let current = imported_ha_node(json!({}));
+    // The file pull writes: a deploy block with the region and nothing else.
+    let pulled = graph_from(vec![postgres("Postgres-1", Some("us-east4-eqdc4a"))]);
+    assert!(diff(&current, &pulled).changes.is_empty());
+    // A file with no deploy block at all.
+    let bare = graph_from(vec![postgres("Postgres-1", None)]);
+    assert!(diff(&current, &bare).changes.is_empty());
+}
+
+#[test]
+fn a_database_deploy_field_the_file_states_is_planned_alone() {
+    let current = imported_ha_node(json!({ "healthcheckPath": "/health" }));
+    let mut node = postgres("Postgres-1", Some("us-east4-eqdc4a"));
+    node["deploy"]["restartPolicyType"] = json!("NEVER");
+    let change_set = diff(&current, &graph_from(vec![node]));
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    let change = &change_set.changes[0];
+    assert_eq!(change["field"], "deploy");
+    assert_eq!(
+        change["details"],
+        json!([r#"deploy.restartPolicyType ("ALWAYS" → "NEVER")"#])
+    );
+    // Backboard clears what `before` has and `after` lacks, so the field the
+    // file is silent about must not be in `before`.
+    assert!(change["before"].get("healthcheckPath").is_none());
+    assert_eq!(change["before"]["restartPolicyType"], "ALWAYS");
+}
+
+#[test]
+fn a_null_database_deploy_field_is_planned_as_a_clear() {
+    let current = imported_ha_node(json!({}));
+    let mut node = postgres("Postgres-1", Some("us-east4-eqdc4a"));
+    node["deploy"]["restartPolicyType"] = Value::Null;
+    let change_set = diff(&current, &graph_from(vec![node]));
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    assert_eq!(
+        change_set.changes[0]["details"],
+        json!([r#"deploy.restartPolicyType ("ALWAYS" → null)"#])
+    );
+}
+
 #[test]
 fn never_deletes_database_realized_volume() {
     let current = environment_config_to_graph(
