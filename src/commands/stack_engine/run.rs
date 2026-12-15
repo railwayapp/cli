@@ -134,7 +134,7 @@ pub trait RunHost: FilesHost {
     async fn service_running(&self, _service: &str) -> Option<ServiceRunning> {
         None
     }
-    /// Runs a cron service's job once; `None` when this daemon cannot run a cron service.
+    /// Runs a cron service's job once; `None` when nothing is up to run it from.
     async fn run_job(&self, _service: &str, _timeout_ms: u64) -> Option<Result<JobRan, String>> {
         None
     }
@@ -941,7 +941,7 @@ async fn run_job_once<H: RunHost + ?Sized>(
         None => {
             return Out::new(host)
                 .put("output", "")
-                .put("error", "this daemon cannot run a cron service")
+                .put("error", "No services are up yet; bring them up first.")
                 .0;
         }
         Some(Err(not)) => {
@@ -1356,7 +1356,7 @@ pub async fn docker_run_job(
     };
     let Some(schedule) = service.cron.clone() else {
         return Some(Err(format!(
-            "{} is not a cron service: it runs all the time, and a command is run in it with `in: {{ service }}`",
+            "{} is not a cron service; it runs all the time",
             service.name
         )));
     };
@@ -1526,7 +1526,7 @@ mod tests {
         state: PathBuf,
         build_failed: Mutex<Option<Value>>,
         services: Mutex<Vec<(String, ServiceRunning)>>,
-        /// The cron job run, scripted: what it gives (`None`: this daemon cannot run a cron service), and what it was
+        /// The cron job run, scripted: what it gives (`None`: nothing is up to run it from), and what it was
         /// asked (service, limit).
         job: Mutex<Option<Result<JobRan, String>>>,
         jobs_asked: Mutex<Vec<(String, u64)>>,
@@ -1895,7 +1895,10 @@ mod tests {
             "the command runs in the running replica"
         );
         let job = ask(&host, json!({ "job": "nightly" })).await;
-        assert_eq!(job["error"], json!("this daemon cannot run a cron service"));
+        assert_eq!(
+            job["error"],
+            json!("No services are up yet; bring them up first.")
+        );
         let alone = ask(&host, json!({ "job": "nightly", "command": "x" })).await;
         assert_eq!(
             alone["error"],

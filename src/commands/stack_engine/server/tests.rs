@@ -479,11 +479,9 @@ async fn a_job_is_docker_start_of_its_container() {
         (1, 1)
     );
     let not = post(&ctx, "/run", json!({ "job": "api" })).await;
-    assert!(
-        not["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("api is not a cron service"),
+    assert_eq!(
+        not["error"],
+        json!("api is not a cron service; it runs all the time"),
         "{not}"
     );
 }

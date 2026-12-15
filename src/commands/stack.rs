@@ -992,12 +992,11 @@ mod tests {
             job_ended("nope", &unknown).exit,
             Err("no service is named \"nope\"".to_string())
         );
-        let not_cron = json!({ "output": "", "error": "web is not a cron service: it runs all the time, and a command is run in it with `in: { service }`" });
-        assert!(
-            job_ended("web", &not_cron)
-                .exit
-                .unwrap_err()
-                .starts_with("web is not a cron service")
+        let not_cron =
+            json!({ "output": "", "error": "web is not a cron service; it runs all the time" });
+        assert_eq!(
+            job_ended("web", &not_cron).exit,
+            Err("web is not a cron service; it runs all the time".to_string())
         );
         let failed = json!({ "output": "", "buildFailed": { "generation": 2, "service": "sweep", "lines": ["error: x"] } });
         assert_eq!(
