@@ -7,8 +7,7 @@ use url::Url;
 use which::which;
 
 use crate::commands::database::credentials::{
-    Consent, Database, NO_READ_ONLY_CREDENTIAL, READ_ONLY_DATABASE_PUBLIC_URL,
-    READ_ONLY_DATABASE_URL, ReadOnlyCredential, add_read_only_credential,
+    Consent, Database, NO_READ_ONLY_CREDENTIAL, ReadOnlyCredential, add_read_only_credential,
 };
 use crate::commands::ssh::{
     PortForward, ensure_ssh_key, get_service_instance_id, spawn_native_ssh_forward,
@@ -327,7 +326,7 @@ fn lacks_read_only_credential(
     database_type: &DatabaseType,
     variables: &BTreeMap<String, String>,
 ) -> bool {
-    read_only_connection_url_keys(database_type).is_some()
+    has_read_only_credential(database_type)
         && ReadOnlyCredential::from_variables(variables).is_none()
 }
 
@@ -372,14 +371,11 @@ async fn wait_for_login(cmd_name: &str, cmd_args: &[String], cmd_envs: &[(String
 const LOGIN_PROBE_ATTEMPTS: u32 = 30;
 const LOGIN_PROBE_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The read-only credential's `(public, private)` connection-URL variable
-/// names, on the engines that have one: PostgreSQL only so far.
-fn read_only_connection_url_keys(
-    database_type: &DatabaseType,
-) -> Option<(&'static str, &'static str)> {
+/// The engines that have a read-only credential: PostgreSQL only so far.
+fn has_read_only_credential(database_type: &DatabaseType) -> bool {
     match database_type {
-        DatabaseType::PostgreSQL => Some((READ_ONLY_DATABASE_PUBLIC_URL, READ_ONLY_DATABASE_URL)),
-        DatabaseType::Redis | DatabaseType::MongoDB | DatabaseType::MySQL => None,
+        DatabaseType::PostgreSQL => true,
+        DatabaseType::Redis | DatabaseType::MongoDB | DatabaseType::MySQL => false,
     }
 }
 
@@ -393,14 +389,15 @@ fn read_only_variables(
     database_type: &DatabaseType,
     mut variables: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
-    let Some((read_only_public_key, read_only_private_key)) =
-        read_only_connection_url_keys(database_type)
-    else {
+    if !has_read_only_credential(database_type) {
         bail!("The read-only credential is available for PostgreSQL only for now.");
-    };
-    if ReadOnlyCredential::from_variables(&variables).is_none() {
-        bail!(NO_READ_ONLY_CREDENTIAL);
     }
+    let Some(credential) = ReadOnlyCredential::from_variables(&variables) else {
+        bail!(NO_READ_ONLY_CREDENTIAL);
+    };
+    // The URLs are read under the names the credential was found under.
+    let read_only_public_key = credential.variables().database_public_url;
+    let read_only_private_key = credential.variables().database_url;
     if !variables.contains_key(read_only_public_key)
         && !variables.contains_key(read_only_private_key)
     {
@@ -840,17 +837,14 @@ mod test {
     }
 
     #[test]
-    fn read_only_url_keys_exist_for_postgres_only() {
-        assert_eq!(
-            read_only_connection_url_keys(&DatabaseType::PostgreSQL),
-            Some(("READ_ONLY_DATABASE_PUBLIC_URL", "READ_ONLY_DATABASE_URL"))
-        );
+    fn the_read_only_credential_exists_for_postgres_only() {
+        assert!(has_read_only_credential(&DatabaseType::PostgreSQL));
         for database_type in [
             DatabaseType::Redis,
             DatabaseType::MongoDB,
             DatabaseType::MySQL,
         ] {
-            assert_eq!(read_only_connection_url_keys(&database_type), None);
+            assert!(!has_read_only_credential(&database_type));
             assert_eq!(
                 read_only_variables(&database_type, BTreeMap::new())
                     .unwrap_err()
@@ -865,13 +859,13 @@ mod test {
         let variables = read_only_variables(
             &DatabaseType::PostgreSQL,
             postgres_variables(&[
-                ("READ_ONLY_PASSWORD", "s3cr3t"),
+                ("READONLY_POSTGRES_PASSWORD", "s3cr3t"),
                 (
-                    "READ_ONLY_DATABASE_PUBLIC_URL",
+                    "READONLY_DATABASE_PUBLIC_URL",
                     "postgresql://railway_readonly:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
                 ),
                 (
-                    "READ_ONLY_DATABASE_URL",
+                    "READONLY_DATABASE_URL",
                     "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
                 ),
             ]),
@@ -900,15 +894,38 @@ mod test {
     }
 
     #[test]
+    fn read_only_connects_with_a_credential_under_the_earlier_variable_names() {
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READ_ONLY_PASSWORD", "s3cr3t"),
+                (
+                    "READ_ONLY_DATABASE_PUBLIC_URL",
+                    "postgresql://railway_readonly:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let (_cmd, args, envs) =
+            get_connect_command(&DatabaseType::PostgreSQL, &variables).unwrap();
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@monorail.proxy.rlwy.net:55555/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
     fn read_only_without_a_public_url_never_falls_back_to_the_own_credential() {
         // The database has a public proxy, but the read-only credential has
         // no public URL: the connection goes over SSH as the read-only user.
         let variables = read_only_variables(
             &DatabaseType::PostgreSQL,
             postgres_variables(&[
-                ("READ_ONLY_PASSWORD", "s3cr3t"),
+                ("READONLY_POSTGRES_PASSWORD", "s3cr3t"),
                 (
-                    "READ_ONLY_DATABASE_URL",
+                    "READONLY_DATABASE_URL",
                     "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
                 ),
             ]),
@@ -939,7 +956,7 @@ mod test {
         ));
         assert!(!lacks_read_only_credential(
             &DatabaseType::PostgreSQL,
-            &postgres_variables(&[("READ_ONLY_PASSWORD", "s3cr3t")])
+            &postgres_variables(&[("READONLY_POSTGRES_PASSWORD", "s3cr3t")])
         ));
         // Engines without the credential are refused, never offered one.
         for database_type in [
@@ -985,13 +1002,13 @@ mod test {
         // The password without either URL: the variable that is missing is named.
         let error = read_only_variables(
             &DatabaseType::PostgreSQL,
-            postgres_variables(&[("READ_ONLY_PASSWORD", "s3cr3t")]),
+            postgres_variables(&[("READONLY_POSTGRES_PASSWORD", "s3cr3t")]),
         )
         .unwrap_err()
         .to_string();
         assert_eq!(
             error,
-            RailwayError::ConnectionVariableNotFound("READ_ONLY_DATABASE_URL".to_string())
+            RailwayError::ConnectionVariableNotFound("READONLY_DATABASE_URL".to_string())
                 .to_string()
         );
     }

@@ -2,7 +2,7 @@
 //!
 //! Only the read-only credential is driven from here so far: an optional
 //! second login that can read every table and change nothing. It lives in the
-//! database service's own variables (the `READ_ONLY_` ones), so showing it is
+//! database service's own variables (the `READONLY_` ones), so showing it is
 //! a variable read. Adding it and regenerating its password are one API call,
 //! and both restart the database.
 //!
@@ -42,12 +42,33 @@ use crate::{
 
 use super::confirm_or_bail;
 
-pub(crate) const READ_ONLY_USER: &str = "READ_ONLY_USER";
-pub(crate) const READ_ONLY_PASSWORD: &str = "READ_ONLY_PASSWORD";
-pub(crate) const READ_ONLY_DATABASE_URL: &str = "READ_ONLY_DATABASE_URL";
-pub(crate) const READ_ONLY_DATABASE_PUBLIC_URL: &str = "READ_ONLY_DATABASE_PUBLIC_URL";
+/// The variables the read-only credential lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadOnlyVariables {
+    pub user: &'static str,
+    pub password: &'static str,
+    /// Private network.
+    pub database_url: &'static str,
+    pub database_public_url: &'static str,
+}
 
-/// The name the database gives the user when `READ_ONLY_USER` is not set.
+pub(crate) const READ_ONLY_VARIABLES: ReadOnlyVariables = ReadOnlyVariables {
+    user: "READONLY_POSTGRES_USER",
+    password: "READONLY_POSTGRES_PASSWORD",
+    database_url: "READONLY_DATABASE_URL",
+    database_public_url: "READONLY_DATABASE_PUBLIC_URL",
+};
+
+/// The names the variables had first. A database that got the credential
+/// under them still has it there.
+pub(crate) const EARLIER_READ_ONLY_VARIABLES: ReadOnlyVariables = ReadOnlyVariables {
+    user: "READ_ONLY_USER",
+    password: "READ_ONLY_PASSWORD",
+    database_url: "READ_ONLY_DATABASE_URL",
+    database_public_url: "READ_ONLY_DATABASE_PUBLIC_URL",
+};
+
+/// The name the database gives the user when the user variable is not set.
 const READ_ONLY_DEFAULT_USER: &str = "railway_readonly";
 
 /// Where nobody can be asked: the way to say yes ahead of time.
@@ -112,6 +133,9 @@ pub(crate) struct ReadOnlyCredential {
     database_url: Option<String>,
     /// Only on a database with a public TCP proxy.
     database_public_url: Option<String>,
+    /// The names it was found under.
+    #[serde(skip)]
+    variables: ReadOnlyVariables,
 }
 
 impl ReadOnlyCredential {
@@ -119,25 +143,34 @@ impl ReadOnlyCredential {
     /// variable it cannot exist without.
     pub(crate) fn from_variables(variables: &BTreeMap<String, String>) -> Option<Self> {
         let set = |name: &str| variables.get(name).filter(|value| !value.is_empty());
+        let names = [READ_ONLY_VARIABLES, EARLIER_READ_ONLY_VARIABLES]
+            .into_iter()
+            .find(|names| set(names.password).is_some())?;
 
         Some(Self {
-            password: set(READ_ONLY_PASSWORD)?.clone(),
-            user: set(READ_ONLY_USER)
+            password: set(names.password)?.clone(),
+            user: set(names.user)
                 .cloned()
                 .unwrap_or_else(|| READ_ONLY_DEFAULT_USER.to_string()),
-            database_url: set(READ_ONLY_DATABASE_URL).cloned(),
-            database_public_url: set(READ_ONLY_DATABASE_PUBLIC_URL).cloned(),
+            database_url: set(names.database_url).cloned(),
+            database_public_url: set(names.database_public_url).cloned(),
+            variables: names,
         })
+    }
+
+    /// The names of the variables the credential is in.
+    pub(crate) fn variables(&self) -> ReadOnlyVariables {
+        self.variables
     }
 
     /// One `NAME=value` line per variable the credential has.
     fn kv_lines(&self) -> Vec<String> {
         [
-            (READ_ONLY_USER, Some(&self.user)),
-            (READ_ONLY_PASSWORD, Some(&self.password)),
-            (READ_ONLY_DATABASE_URL, self.database_url.as_ref()),
+            (self.variables.user, Some(&self.user)),
+            (self.variables.password, Some(&self.password)),
+            (self.variables.database_url, self.database_url.as_ref()),
             (
-                READ_ONLY_DATABASE_PUBLIC_URL,
+                self.variables.database_public_url,
                 self.database_public_url.as_ref(),
             ),
         ]
@@ -638,8 +671,8 @@ mod tests {
                     "DATABASE_URL",
                     "postgresql://postgres:own@db.railway.internal:5432/railway"
                 ),
-                (READ_ONLY_USER, "reporting"),
-                (READ_ONLY_PASSWORD, ""),
+                (READ_ONLY_VARIABLES.user, "reporting"),
+                (READ_ONLY_VARIABLES.password, ""),
             ])),
             None
         );
@@ -652,14 +685,14 @@ mod tests {
                 "DATABASE_URL",
                 "postgresql://postgres:own@db.railway.internal:5432/railway",
             ),
-            (READ_ONLY_USER, "reporting"),
-            (READ_ONLY_PASSWORD, "s3cr3t"),
+            (READ_ONLY_VARIABLES.user, "reporting"),
+            (READ_ONLY_VARIABLES.password, "s3cr3t"),
             (
-                READ_ONLY_DATABASE_URL,
+                READ_ONLY_VARIABLES.database_url,
                 "postgresql://reporting:s3cr3t@db.railway.internal:5432/railway",
             ),
             (
-                READ_ONLY_DATABASE_PUBLIC_URL,
+                READ_ONLY_VARIABLES.database_public_url,
                 "postgresql://reporting:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
             ),
         ]))
@@ -668,10 +701,10 @@ mod tests {
         assert_eq!(
             credential.kv_lines(),
             [
-                "READ_ONLY_USER=reporting",
-                "READ_ONLY_PASSWORD=s3cr3t",
-                "READ_ONLY_DATABASE_URL=postgresql://reporting:s3cr3t@db.railway.internal:5432/railway",
-                "READ_ONLY_DATABASE_PUBLIC_URL=postgresql://reporting:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
+                "READONLY_POSTGRES_USER=reporting",
+                "READONLY_POSTGRES_PASSWORD=s3cr3t",
+                "READONLY_DATABASE_URL=postgresql://reporting:s3cr3t@db.railway.internal:5432/railway",
+                "READONLY_DATABASE_PUBLIC_URL=postgresql://reporting:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
             ]
         );
         assert_eq!(
@@ -688,9 +721,9 @@ mod tests {
     #[test]
     fn a_private_database_has_no_public_url_and_the_user_has_a_default() {
         let credential = ReadOnlyCredential::from_variables(&variables(&[
-            (READ_ONLY_PASSWORD, "s3cr3t"),
+            (READ_ONLY_VARIABLES.password, "s3cr3t"),
             (
-                READ_ONLY_DATABASE_URL,
+                READ_ONLY_VARIABLES.database_url,
                 "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
             ),
         ]))
@@ -699,14 +732,55 @@ mod tests {
         assert_eq!(
             credential.kv_lines(),
             [
-                "READ_ONLY_USER=railway_readonly",
-                "READ_ONLY_PASSWORD=s3cr3t",
-                "READ_ONLY_DATABASE_URL=postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+                "READONLY_POSTGRES_USER=railway_readonly",
+                "READONLY_POSTGRES_PASSWORD=s3cr3t",
+                "READONLY_DATABASE_URL=postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
             ]
         );
         assert_eq!(
             serde_json::to_value(&credential).unwrap()["databasePublicUrl"],
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn a_credential_under_the_earlier_variable_names_is_still_read() {
+        let earlier = [
+            (EARLIER_READ_ONLY_VARIABLES.user, "reporting"),
+            (EARLIER_READ_ONLY_VARIABLES.password, "earlier"),
+            (
+                EARLIER_READ_ONLY_VARIABLES.database_url,
+                "postgresql://reporting:earlier@db.railway.internal:5432/railway",
+            ),
+        ];
+        let credential = ReadOnlyCredential::from_variables(&variables(&earlier)).unwrap();
+        assert_eq!(
+            credential.kv_lines(),
+            [
+                "READ_ONLY_USER=reporting",
+                "READ_ONLY_PASSWORD=earlier",
+                "READ_ONLY_DATABASE_URL=postgresql://reporting:earlier@db.railway.internal:5432/railway",
+            ]
+        );
+
+        // Both sets on one database: the current names are the credential.
+        let mut both = earlier.to_vec();
+        both.extend([
+            (READ_ONLY_VARIABLES.password, "s3cr3t"),
+            (
+                READ_ONLY_VARIABLES.database_url,
+                "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+            ),
+        ]);
+        assert_eq!(
+            ReadOnlyCredential::from_variables(&variables(&both))
+                .unwrap()
+                .kv_lines(),
+            [
+                "READONLY_POSTGRES_USER=railway_readonly",
+                "READONLY_POSTGRES_PASSWORD=s3cr3t",
+                "READONLY_DATABASE_URL=postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+            ]
         );
     }
 
