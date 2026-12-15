@@ -839,6 +839,93 @@ fn database_volume_round_trips_and_attachments_do_not() {
 }
 
 #[test]
+fn database_backup_schedules_are_read_from_the_mount_and_planned() {
+    let live = |schedules: Value| {
+        let mut mount = json!({ "mountPath": "/var/lib/postgresql/data" });
+        if !schedules.is_null() {
+            mount["backupSchedules"] = schedules;
+        }
+        environment_config_to_graph(
+            &json!({
+                "services": {
+                    "db-id": {
+                        "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                        "deploy": {
+                            "multiRegionConfig": { "us-west2": { "numReplicas": 1 } },
+                            "requiredMountPath": "/var/lib/postgresql/data"
+                        },
+                        "volumeMounts": { "vol-id": mount }
+                    }
+                },
+                "volumes": { "vol-id": { "sizeMB": 50000, "region": "us-west2" } }
+            }),
+            &EnvironmentConfigToGraphOptions {
+                project_name: Some("app".into()),
+                service_names_by_id: super::compiler::map_from_str(&[("db-id", "Postgres")]),
+                volume_names_by_id: super::compiler::map_from_str(&[("vol-id", "postgres-volume")]),
+                template_service_ids_by_id: super::compiler::map_from_str(&[(
+                    "db-id",
+                    "tpl-postgres",
+                )]),
+                ..Default::default()
+            },
+        )
+    };
+    let declared = |schedules: Value| {
+        let mut db = postgres("Postgres", Some("us-west2"));
+        db["volume"] = json!({ "backupSchedules": schedules });
+        graph_from(vec![db])
+    };
+    let database = |graph: &super::graph::RailwayGraph| {
+        graph
+            .resources
+            .iter()
+            .find(|resource| resource["address"] == "database.Postgres")
+            .cloned()
+            .unwrap()
+    };
+
+    // Read back sorted, so pull writes them and the next plan is clean.
+    let scheduled = live(json!(["WEEKLY", "DAILY"]));
+    assert_eq!(
+        database(&scheduled)["volume"]["backupSchedules"],
+        json!(["DAILY", "WEEKLY"])
+    );
+    assert!(
+        diff(&scheduled, &declared(json!(["WEEKLY", "DAILY"])))
+            .changes
+            .is_empty()
+    );
+    assert!(
+        database(&live(Value::Null))["volume"]
+            .get("backupSchedules")
+            .is_none()
+    );
+    assert!(
+        diff(&live(Value::Null), &declared(json!([])))
+            .changes
+            .is_empty()
+    );
+
+    // Adding one is a change on the database's volume.
+    let added = diff(&live(Value::Null), &declared(json!(["DAILY"])));
+    assert_eq!(added.changes.len(), 1, "{:?}", added.changes);
+    assert_eq!(added.changes[0]["field"], "volume");
+    assert_eq!(added.changes[0]["severity"], "safe");
+    assert_eq!(
+        added.changes[0]["after"]["backupSchedules"],
+        json!(["DAILY"])
+    );
+
+    // Dropping a live one is the error it is on a service's volume.
+    let dropped = diff(&scheduled, &declared(json!(["DAILY"])));
+    assert!(dropped.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "error"
+            && diagnostic.path == "resources.database.Postgres.volume.backupSchedules"
+    }));
+}
+
+#[test]
 fn database_region_change_is_destructive() {
     let current = graph_from(vec![postgres("db", Some("us-west2"))]);
     let desired = graph_from(vec![postgres("db", Some("europe-west4"))]);

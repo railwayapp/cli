@@ -1246,7 +1246,7 @@ fn database_volume_config(service: &Value, volumes: Option<&Value>) -> Value {
     let Some(volumes) = volumes.and_then(Value::as_object) else {
         return Value::Null;
     };
-    let Some((volume_id, _)) = mounts.iter().find(|(_, mount)| !mount.is_null()) else {
+    let Some((volume_id, mount)) = mounts.iter().find(|(_, mount)| !mount.is_null()) else {
         return Value::Null;
     };
     let Some(volume) = volumes.get(volume_id).and_then(Value::as_object) else {
@@ -1257,6 +1257,15 @@ fn database_volume_config(service: &Value, volumes: Option<&Value>) -> Value {
         if let Some(value) = volume.get(key).filter(|value| !value.is_null()) {
             kept.insert(key.to_string(), value.clone());
         }
+    }
+    // Schedules live on the mount, not on the volume. The database helper
+    // owns both, so they are read back under its `volume`.
+    if let Some(schedules) = mount
+        .get("backupSchedules")
+        .map(sorted_backup_schedules)
+        .filter(|schedules| schedules.as_array().is_some_and(|kinds| !kinds.is_empty()))
+    {
+        kept.insert("backupSchedules".to_string(), schedules);
     }
     if kept.is_empty() {
         Value::Null
