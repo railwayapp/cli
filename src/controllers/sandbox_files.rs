@@ -1,6 +1,6 @@
-//! Read-only client for tcp-proxy's `/ws/files` bridge: `stat` and ranged
-//! `read` of a sandbox's files. A port of the read half of the TypeScript
-//! SDK's `core/files-ws-client.ts`.
+//! Client for tcp-proxy's `/ws/files` bridge: `stat`, ranged `read`, and
+//! `write`, `rm`, `rename` and `mkdir` of a sandbox's files. A port of the
+//! TypeScript SDK's `core/files-ws-client.ts` and `sandbox/files.ts`.
 //!
 //! Wire protocol:
 //! - auth: a `files:*`-scoped JWT as the last `Sec-WebSocket-Protocol` value,
@@ -9,7 +9,11 @@
 //!   `type: "error"` carries `data.message`;
 //! - file content comes in binary frames with a 12-byte big-endian header
 //!   (request id u16, frame type u16, sequence u32, payload length u32), then
-//!   the payload; frame type [`FRAME_READ_END`] ends a read.
+//!   the payload; frame type [`FRAME_READ_END`] ends a read;
+//! - a write is `write_start { path, mode, size }`, answered `write_ready`,
+//!   then content frames ([`FRAME_WRITE_CHUNK`], the last one
+//!   [`FRAME_WRITE_END`]), answered `ok`. Writes need a
+//!   `files:read files:write` token.
 //!
 //! The bridge serves one request at a time per connection, so a
 //! [`FilesConnection`] runs its operations one after another.
@@ -27,6 +31,12 @@ use super::sandbox_exec::connect_to;
 const BINARY_HEADER_BYTES: usize = 12;
 /// The last content frame of a read.
 pub const FRAME_READ_END: u16 = 0x02;
+/// A content frame of a write.
+pub const FRAME_WRITE_CHUNK: u16 = 0x03;
+/// The last content frame of a write.
+pub const FRAME_WRITE_END: u16 = 0x04;
+/// Content frame size the bridge expects (its read limit is 256 KB).
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Abandon an operation when the server is silent this long while a reply is
 /// due (the bridge's own per-chunk idle timeout).
@@ -97,8 +107,7 @@ pub fn decode_content_frame(frame: &[u8]) -> Option<(u16, u16, &[u8])> {
     ))
 }
 
-/// Build a content frame (used by tests standing in for the server).
-#[cfg(test)]
+/// Build a content frame.
 pub fn encode_content_frame(id: u16, kind: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(BINARY_HEADER_BYTES + payload.len());
     frame.extend_from_slice(&id.to_be_bytes());
@@ -256,11 +265,152 @@ impl FilesConnection {
         }
     }
 
+    /// A request whose reply is a plain acknowledgement.
+    async fn act(&mut self, kind: &str, data: Value) -> Result<(), FilesError> {
+        self.call(kind, data).await.map(|_| ())
+    }
+
+    /// Create a directory and its missing parents.
+    pub async fn mkdir(&mut self, path: &str) -> Result<(), FilesError> {
+        self.act("mkdir", json!({ "path": path })).await
+    }
+
+    /// Remove a file (or an empty directory).
+    pub async fn remove(&mut self, path: &str) -> Result<(), FilesError> {
+        self.act("rm", json!({ "path": path })).await
+    }
+
+    /// Rename (move) a file.
+    pub async fn rename(&mut self, from: &str, to: &str) -> Result<(), FilesError> {
+        self.act("rename", json!({ "old": from, "new": to })).await
+    }
+
+    /// Write a whole file, creating or truncating it. A missing parent
+    /// directory is created and the write tried once more, as the SDK does
+    /// (a refused `write_start` has sent no content).
+    pub async fn write(&mut self, path: &str, content: &[u8]) -> Result<(), FilesError> {
+        match self.write_once(path, content).await {
+            Err(WriteFailure::AtStart(FilesError::NotFound(_))) if parent_dir(path).is_some() => {
+                self.mkdir(parent_dir(path).unwrap_or("/")).await?;
+                self.write_once(path, content)
+                    .await
+                    .map_err(WriteFailure::into_error)
+            }
+            other => other.map_err(WriteFailure::into_error),
+        }
+    }
+
+    async fn write_once(&mut self, path: &str, content: &[u8]) -> Result<(), WriteFailure> {
+        let id = self.take_id();
+        let want = id.to_string();
+        self.send(
+            "write_start",
+            id,
+            json!({ "path": path, "mode": 0, "size": content.len() }),
+        )
+        .await
+        .map_err(WriteFailure::AtStart)?;
+        // `write_ready`, or a refusal before any content went.
+        loop {
+            match self.reply_to(&want).await.map_err(WriteFailure::AtStart)? {
+                (kind, _) if kind == "write_ready" => break,
+                (kind, data) if kind == "error" => {
+                    return Err(WriteFailure::AtStart(remote_error(&data)));
+                }
+                (kind, _) if kind == "ok" => {
+                    return Err(WriteFailure::Streaming(FilesError::Remote(
+                        "protocol error: ok before write_ready".into(),
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let mut chunks: Vec<&[u8]> = content.chunks(WRITE_CHUNK_BYTES).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let last = chunks.len() - 1;
+        for (seq, chunk) in chunks.into_iter().enumerate() {
+            let kind = if seq == last {
+                FRAME_WRITE_END
+            } else {
+                FRAME_WRITE_CHUNK
+            };
+            self.ws
+                .send(Message::Binary(
+                    encode_content_frame(id, kind, seq as u32, chunk).into(),
+                ))
+                .await
+                .map_err(|e| {
+                    WriteFailure::Streaming(
+                        anyhow::Error::from(e).context("files write failed").into(),
+                    )
+                })?;
+        }
+        loop {
+            match self
+                .reply_to(&want)
+                .await
+                .map_err(WriteFailure::Streaming)?
+            {
+                (kind, _) if kind == "ok" => return Ok(()),
+                (kind, data) if kind == "error" => {
+                    return Err(WriteFailure::Streaming(remote_error(&data)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The next JSON reply addressed to `id`: `(type, data)`.
+    async fn reply_to(&mut self, id: &str) -> Result<(String, Value), FilesError> {
+        loop {
+            let Message::Text(text) = self.next_message().await? else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if frame.get("id").and_then(Value::as_str) != Some(id) {
+                continue;
+            }
+            let kind = frame
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            return Ok((kind, frame.get("data").cloned().unwrap_or(Value::Null)));
+        }
+    }
+
     pub async fn close(self) {
         let _ = self
             .ws
             .close(reqwest_websocket::CloseCode::Normal, None)
             .await;
+    }
+}
+
+/// Where a write failed: before any content went (safe to retry), or after.
+enum WriteFailure {
+    AtStart(FilesError),
+    Streaming(FilesError),
+}
+
+impl WriteFailure {
+    fn into_error(self) -> FilesError {
+        match self {
+            Self::AtStart(e) | Self::Streaming(e) => e,
+        }
+    }
+}
+
+/// POSIX dirname, or `None` for a root-level or relative path.
+fn parent_dir(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(at) if at > 0 => Some(&trimmed[..at]),
+        _ => None,
     }
 }
 
@@ -281,6 +431,13 @@ mod tests {
         short.truncate(13);
         assert_eq!(decode_content_frame(&short), Some((1, 1, b"a".as_slice())));
         assert_eq!(decode_content_frame(&[0; 11]), None);
+    }
+
+    #[test]
+    fn parents_are_found() {
+        assert_eq!(parent_dir("/work/app/src/a.ts"), Some("/work/app/src"));
+        assert_eq!(parent_dir("/a.ts"), None);
+        assert_eq!(parent_dir("a.ts"), None);
     }
 
     #[test]

@@ -198,8 +198,10 @@ pub struct CaptureOptions {
     pub keep_bytes: usize,
 }
 
-/// How long a stopped command has between TERM and KILL.
-pub const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long a stopped command has between TERM and KILL. Longer than the
+/// grace a command's own wrapper gives its process group, so the group is
+/// killed whole before this KILL reaches the wrapper.
+pub const STOP_GRACE: Duration = Duration::from_secs(15);
 /// How long to wait for the exit after KILL before giving up on it.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 

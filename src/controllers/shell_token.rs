@@ -25,6 +25,8 @@ pub enum ShellScope {
     Shell,
     /// Read files over `/ws/files`.
     FilesRead,
+    /// Read and change files over `/ws/files`.
+    FilesReadWrite,
 }
 
 impl ShellScope {
@@ -32,6 +34,7 @@ impl ShellScope {
         match self {
             Self::Shell => "shell",
             Self::FilesRead => "files:read",
+            Self::FilesReadWrite => "files:read files:write",
         }
     }
 }
