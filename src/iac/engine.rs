@@ -11,8 +11,9 @@ use crate::{
 };
 
 use super::change_set::{
-    BranchFollow, ChangeSetTelemetry, DiffOptions, add_staged_overrides, diff_graphs_following,
-    needs_default_branch_lookup, preserve_resolved_create_branches, render_change_set,
+    BranchFollow, ChangeSetTelemetry, DiffOptions, add_staged_overrides,
+    default_image_template_engines, diff_graphs_following, needs_default_branch_lookup,
+    preserve_resolved_create_branches, render_change_set, resolve_default_database_images,
     staged_overrides, variable_policy_report,
 };
 use super::compiler::{
@@ -261,7 +262,7 @@ pub async fn run(
             .await?;
     let mut ctx = EvalContext::from_linked_project(linked_project, command);
     ctx.pr = current.pr_context();
-    let evaluated = evaluate_file_with_context(&file, &ctx)?;
+    let mut evaluated = evaluate_file_with_context(&file, &ctx)?;
     let mut diagnostics: Vec<Value> = evaluated
         .diagnostics
         .iter()
@@ -302,6 +303,13 @@ pub async fn run(
         .await?;
     }
     let current_graph = environment_config_to_graph(&current.config, &options);
+    let template_images = database_template_images(
+        &client,
+        &endpoint,
+        default_image_template_engines(&current_graph, &evaluated.graph),
+    )
+    .await;
+    resolve_default_database_images(&current_graph, &mut evaluated.graph, &template_images);
     let owners = parse_owners(current.iac_partials.as_ref());
     let pr_branch = current
         .pr_context()
@@ -602,6 +610,43 @@ async fn github_default_branches(
         .into_iter()
         .map(|repo| (repo.full_name.to_ascii_lowercase(), repo.default_branch))
         .collect())
+}
+
+/// The image each engine's template deploys. An engine whose template cannot
+/// be read is left out, and its databases keep the helper's image.
+async fn database_template_images(
+    client: &reqwest::Client,
+    endpoint: &str,
+    engines: std::collections::BTreeSet<String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut images = std::collections::BTreeMap::new();
+    for engine in engines {
+        let Ok(detail) = crate::client::post_graphql::<crate::gql::queries::TemplateDetail, _>(
+            client,
+            endpoint,
+            crate::gql::queries::template_detail::Variables {
+                code: engine.clone(),
+            },
+        )
+        .await
+        else {
+            continue;
+        };
+        let image = detail
+            .template
+            .serialized_config
+            .as_ref()
+            .and_then(|config| config.get("services"))
+            .and_then(Value::as_object)
+            .and_then(|services| services.values().next())
+            .and_then(|slot| slot.get("source"))
+            .and_then(|source| source.get("image"))
+            .and_then(Value::as_str);
+        if let Some(image) = image {
+            images.insert(engine, image.to_string());
+        }
+    }
+    images
 }
 
 fn iac_environment_query(source: &str, partials: bool) -> String {

@@ -47,6 +47,7 @@ pub const IAC_RESOURCE_FIELDS: &[&str] = &[
     "cdn",
     "engine",
     "image",
+    "defaultImage",
     "env",
     "output",
     "defaultMountPath",

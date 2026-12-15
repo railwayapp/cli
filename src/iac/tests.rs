@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 
-use super::change_set::{DiffOptions, RAILWAY_CHANGE_SET_VERSION, diff_graphs, render_change_set};
+use super::change_set::{
+    DiffOptions, RAILWAY_CHANGE_SET_VERSION, default_image_template_engines, diff_graphs,
+    render_change_set, resolve_default_database_images,
+};
 use super::compiler::{
     CompileOptions, EnvironmentConfigToGraphOptions, IAC_PROJECT_FIELDS, IAC_RESOURCE_FIELDS,
     environment_config_to_graph, graph_to_environment_config, project_definition_to_graph,
@@ -2580,6 +2583,105 @@ fn deletes_a_partials_own_omitted_service() {
             .iter()
             .any(|c| c["address"] == "service.extra" && c["kind"] == "resource.delete")
     );
+}
+
+#[test]
+fn a_helper_default_image_gives_way_to_the_running_image() {
+    let helper = |name: &str, engine: &str, default: &str| {
+        json!({
+            "address": format!("database.{name}"),
+            "type": "database",
+            "kind": "database",
+            "engine": engine,
+            "name": name,
+            "image": default,
+            "defaultImage": true,
+            "source": image(default),
+        })
+    };
+    let no_templates = std::collections::BTreeMap::new();
+
+    // Railway reports a database two majors behind the helper's default.
+    let running = "ghcr.io/railwayapp-templates/postgres-ssl:16";
+    let managed = managed_db_config(json!({
+        "services": { "db": { "source": { "image": running } } }
+    }));
+    let mut desired = graph_from(vec![helper(
+        "db",
+        "postgres",
+        "ghcr.io/railwayapp-templates/postgres-ssl:18",
+    )]);
+    assert!(default_image_template_engines(&managed, &desired).is_empty());
+    resolve_default_database_images(&managed, &mut desired, &no_templates);
+    assert_eq!(desired.resources[0]["image"], running);
+    assert_eq!(desired.resources[0]["source"], image(running));
+    assert!(desired.resources[0].get("defaultImage").is_none());
+    let change_set = diff(&managed, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+
+    // Railway reports a plain service: a Redis that was not created from the
+    // template. Declared with redis(), it keeps the image it runs.
+    let plain = environment_config_to_graph(
+        &json!({ "services": { "cache": { "source": { "image": "redis:7" } } } }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            ..Default::default()
+        },
+    );
+    let mut desired = graph_from(vec![helper("cache", "redis", "redis:8.2")]);
+    resolve_default_database_images(&plain, &mut desired, &no_templates);
+    assert_eq!(desired.resources[0]["source"], image("redis:7"));
+    let change_set = diff(&plain, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+
+    // An image the author chose carries no mark and is planned as before.
+    let mut chosen = helper(
+        "db",
+        "postgres",
+        "ghcr.io/railwayapp-templates/postgres-ssl:18",
+    );
+    chosen.as_object_mut().unwrap().remove("defaultImage");
+    let mut desired = graph_from(vec![chosen]);
+    resolve_default_database_images(&managed, &mut desired, &no_templates);
+    let change_set = diff(&managed, &desired);
+    assert_eq!(change_set.changes.len(), 1, "{:?}", change_set.changes);
+    assert_eq!(change_set.changes[0]["field"], "source");
+    // The change names the image it replaces, not a null.
+    assert_eq!(change_set.changes[0]["before"], image(running));
+}
+
+#[test]
+fn a_new_helper_database_takes_the_image_of_its_template() {
+    let helper = json!({
+        "address": "database.cache",
+        "type": "database",
+        "kind": "database",
+        "engine": "redis",
+        "name": "cache",
+        "image": "redis:8.2",
+        "defaultImage": true,
+        "source": image("redis:8.2"),
+    });
+    let empty = env_config(json!({ "services": {} }));
+    let desired = graph_from(vec![helper]);
+    assert_eq!(
+        default_image_template_engines(&empty, &desired),
+        std::collections::BTreeSet::from(["redis".to_string()])
+    );
+
+    let templates =
+        std::collections::BTreeMap::from([("redis".to_string(), "redis:9".to_string())]);
+    let mut resolved = desired.clone();
+    resolve_default_database_images(&empty, &mut resolved, &templates);
+    assert_eq!(resolved.resources[0]["image"], "redis:9");
+    assert_eq!(resolved.resources[0]["source"], image("redis:9"));
+    assert!(resolved.resources[0].get("defaultImage").is_none());
+
+    // The template could not be read: the helper's image stands, never a null.
+    let mut unread = desired.clone();
+    resolve_default_database_images(&empty, &mut unread, &std::collections::BTreeMap::new());
+    assert_eq!(unread.resources[0]["source"], image("redis:8.2"));
+    assert!(unread.resources[0].get("defaultImage").is_none());
 }
 
 #[test]

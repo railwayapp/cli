@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1444,6 +1444,77 @@ pub fn needs_default_branch_lookup(
     })
 }
 
+/// A database helper sets this next to an image the author did not choose.
+const DEFAULT_IMAGE_KEY: &str = "defaultImage";
+
+fn has_default_image(resource: &Value) -> bool {
+    resource_type(resource) == "database"
+        && resource.get(DEFAULT_IMAGE_KEY).and_then(Value::as_bool) == Some(true)
+}
+
+/// The image each desired resource runs today, keyed by its desired address.
+fn running_images(current: &RailwayGraph, desired: &RailwayGraph) -> BTreeMap<String, String> {
+    let desired_by: Map<String, Value> = desired
+        .resources
+        .iter()
+        .map(|resource| (resource_addr(resource), resource.clone()))
+        .collect();
+    current
+        .resources
+        .iter()
+        .filter_map(|resource| {
+            let image = field_str(resource, "image")
+                .or_else(|| field_str(resource.get("source").unwrap_or(&Value::Null), "image"))?;
+            Some((paired_address(resource, &desired_by), image.to_string()))
+        })
+        .collect()
+}
+
+/// Engines whose template image the plan needs: a helper database on its
+/// default image with nothing running an image under its name.
+pub fn default_image_template_engines(
+    current: &RailwayGraph,
+    desired: &RailwayGraph,
+) -> BTreeSet<String> {
+    let running = running_images(current, desired);
+    desired
+        .resources
+        .iter()
+        .filter(|resource| has_default_image(resource))
+        .filter(|resource| !running.contains_key(&resource_addr(resource)))
+        .filter_map(|resource| field_str(resource, "engine"))
+        .filter(|engine| matches!(*engine, "postgres" | "mysql" | "mongo" | "redis"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A helper's image is a default, not the author's choice. It gives way to the
+/// image the database runs, and with none running to the image of the engine's
+/// template. A database always carries a real image: an absent or null source
+/// keeps its own meaning, a service with no source.
+pub fn resolve_default_database_images(
+    current: &RailwayGraph,
+    desired: &mut RailwayGraph,
+    template_images: &BTreeMap<String, String>,
+) {
+    let running = running_images(current, desired);
+    for resource in &mut desired.resources {
+        let image = running
+            .get(&resource_addr(resource))
+            .or_else(|| template_images.get(field_str(resource, "engine").unwrap_or_default()))
+            .filter(|_| has_default_image(resource))
+            .cloned();
+        let Some(fields) = resource.as_object_mut() else {
+            continue;
+        };
+        fields.remove(DEFAULT_IMAGE_KEY);
+        if let Some(image) = image {
+            fields.insert("source".into(), json!({ "type": "image", "image": image }));
+            fields.insert("image".into(), json!(image));
+        }
+    }
+}
+
 /// Preview rewrites the change list. Keep the branch chosen for a new service,
 /// and the plan line that records why, so apply still creates a deploy trigger.
 pub fn preserve_resolved_create_branches(local: &[Value], previewed: &mut [Value]) {
@@ -1521,6 +1592,13 @@ fn diff_top_level_field(
     }
     let mut before = previous.get(field_name).cloned().unwrap_or(Value::Null);
     let mut after = resource.get(field_name).cloned().unwrap_or(Value::Null);
+    // A database read from Railway carries its image at the top level. A
+    // change of image shows that image as what it replaces, not a null.
+    if field_name == "source" && before.is_null() && resource_type(previous) == "database" {
+        if let Some(image) = field_str(previous, "image") {
+            before = json!({ "type": "image", "image": image });
+        }
+    }
     if field_name == "build" {
         (before, after) = align_build_fields(&before, &after);
     }
