@@ -1,8 +1,8 @@
 //! `railway stack`: run a project's services on this machine from its Railway file (`.railway/railway.ts`).
 //!
 //! The work is done by a local engine: one long-running process per project directory that builds and runs the
-//! services in Docker containers and answers requests on a Unix socket. `up`, `down`, `status`, `logs` and `exec`
-//! are thin clients of that socket; `serve` (the engine itself) and `relay` (JSON lines on stdio to the socket, how
+//! services in Docker containers and answers requests on a Unix socket. `up`, `down`, `status`, `logs`, `exec` and
+//! `job` are thin clients of that socket; `serve` (the engine itself) and `relay` (JSON lines on stdio to the socket, how
 //! Railway's server reaches an engine inside a machine) are hidden, for Railway's own tools.
 //!
 //! The engine needs Unix sockets and runs on macOS and Linux only. On Windows it is not compiled, and every
@@ -20,7 +20,7 @@ use super::*;
     hide = true,
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = "Examples:\n\n  railway stack up -d\n  railway stack status\n  railway stack logs web -f\n  railway stack exec web -- ls -la\n  railway stack down"
+    after_help = "Examples:\n\n  railway stack up -d\n  railway stack status\n  railway stack logs web -f\n  railway stack exec web -- ls -la\n  railway stack job sweep\n  railway stack down"
 )]
 pub struct Args {
     #[clap(subcommand)]
@@ -40,6 +40,8 @@ enum Command {
     Logs(LogsArgs),
     /// Run a command inside a running service's container
     Exec(ExecArgs),
+    /// Run a cron service's job once now, and exit with its exit code
+    Job(JobArgs),
     /// Run the local engine in the foreground (for Railway's tools)
     #[clap(
         hide = true,
@@ -134,6 +136,17 @@ struct ExecArgs {
     dir: Option<PathBuf>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Debug, Parser)]
+struct JobArgs {
+    /// The cron service whose job runs
+    service: String,
+
+    /// The project's directory (default: the current directory)
+    #[clap(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+}
+
 pub use platform::{RelayArgs, ServeArgs, capabilities, relay, serve};
 
 pub async fn command(args: Args) -> Result<()> {
@@ -176,7 +189,7 @@ mod client {
     };
     pub use crate::commands::stack_engine::{RelayArgs, ServeArgs, relay, serve};
 
-    use super::{Command, DirArgs, ExecArgs, LogsArgs, StatusArgs, UpArgs};
+    use super::{Command, DirArgs, ExecArgs, JobArgs, LogsArgs, StatusArgs, UpArgs};
 
     /// What `railway version --json` says of the engine: what `serve --version-json` prints.
     pub fn capabilities() -> Value {
@@ -190,6 +203,7 @@ mod client {
             Command::Status(args) => status(args).await,
             Command::Logs(args) => logs(args).await,
             Command::Exec(args) => exec(args).await,
+            Command::Job(args) => job(args).await,
             Command::Serve(_) | Command::Relay(_) => Ok(()),
         }
     }
@@ -801,17 +815,98 @@ mod client {
         if let Some(said) = reply["notRunning"]["said"].as_str() {
             bail!("{said}");
         }
+        print_output(&reply);
+        match reply["exitCode"].as_i64() {
+            Some(0) => Ok(()),
+            Some(code) => std::process::exit(i32::try_from(code).unwrap_or(1)),
+            None => bail!("{}", error_of(&reply, 200)),
+        }
+    }
+
+    /// A run's `output` on stdout, ended with a newline.
+    fn print_output(reply: &Value) {
         if let Some(output) = reply["output"].as_str().filter(|o| !o.is_empty()) {
             print!("{output}");
             if !output.ends_with('\n') {
                 println!();
             }
         }
-        match reply["exitCode"].as_i64() {
-            Some(0) => Ok(()),
-            Some(code) => std::process::exit(i32::try_from(code).unwrap_or(1)),
-            None => bail!("{}", error_of(&reply, 200)),
+    }
+
+    // ---- job -----------------------------------------------------------------------------------------------------
+
+    /// The engine runs the job to its end (or to the call's limit) and answers once, with all its output: there is
+    /// nothing to stream.
+    async fn job(args: JobArgs) -> Result<()> {
+        let paths = project_paths(args.dir)?;
+        let engine = Engine::find(&paths)
+            .await
+            .with_context(|| no_engine(&paths))?;
+        let reply = engine
+            .ask(
+                "POST",
+                "/v1/runs",
+                Some(&json!({ "job": args.service, "timeoutSec": EXEC_LIMIT_SEC })),
+            )
+            .await?;
+        let ended = job_ended(&args.service, &reply);
+        if let Some(note) = &ended.note {
+            eprintln!("{note}");
         }
+        print_output(&reply);
+        match ended.exit {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(said) => bail!("{said}"),
+        }
+    }
+
+    /// How a job's run ended, from the engine's answer to `POST /v1/runs { job }`.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct JobEnded {
+        /// Said on stderr first: that a scheduled run was waited for.
+        pub note: Option<String>,
+        /// The job's exit code, or why there is none.
+        pub exit: Result<i32, String>,
+    }
+
+    pub(super) fn job_ended(service: &str, reply: &Value) -> JobEnded {
+        let waited = reply["job"]["waited"].as_str().map(str::to_string);
+        if reply["job"]["scheduledStillRunning"] == json!(true) {
+            let said = waited.unwrap_or_else(|| {
+                format!("a scheduled run of {service} is still going: the job was not started")
+            });
+            return JobEnded {
+                note: None,
+                exit: Err(said),
+            };
+        }
+        let exit = if let Some(code) = reply["exitCode"].as_i64() {
+            Ok(i32::try_from(code).unwrap_or(1))
+        } else if let Some(error) = reply["error"].as_str() {
+            Err(error.to_string())
+        } else if let Some(failed) = reply.get("buildFailed") {
+            let mut said = String::new();
+            for line in failed["lines"].as_array().into_iter().flatten() {
+                if let Some(line) = line.as_str() {
+                    said.push_str(&format!("  {line}\n"));
+                }
+            }
+            match failed["service"].as_str() {
+                Some(failed) => said.push_str(&format!(
+                    "{failed} failed to build, so {service} was not run"
+                )),
+                None => said.push_str(&format!("the build failed, so {service} was not run")),
+            }
+            Err(said)
+        } else if reply["running"] == json!(true) {
+            Err(format!(
+                "{service} is still running after {EXEC_LIMIT_SEC} s; it goes on in its container"
+            ))
+        } else {
+            Err(error_of(reply, 200))
+        };
+        JobEnded { note: waited, exit }
     }
 }
 
@@ -867,6 +962,77 @@ mod tests {
         crate::build_args()
             .try_get_matches_from(std::iter::once("railway").chain(words.iter().copied()))
             .unwrap()
+    }
+
+    // `job` takes one service; it is required.
+    #[test]
+    fn job_needs_a_service() {
+        assert!(
+            crate::build_args()
+                .try_get_matches_from(["railway", "stack", "job"])
+                .is_err()
+        );
+        let matches = parse(&["stack", "job", "sweep"]);
+        let (_, stack) = matches.subcommand().unwrap();
+        let (name, job) = stack.subcommand().unwrap();
+        assert_eq!(name, "job");
+        assert_eq!(job.get_one::<String>("service").unwrap(), "sweep");
+    }
+
+    // The job's exit code is the command's; the engine's refusals are said in its own words.
+    #[test]
+    fn a_jobs_exit_code_and_the_engines_refusals() {
+        use super::client::job_ended;
+        use serde_json::json;
+        let ran = json!({ "exitCode": 3, "output": "boom\n", "job": { "service": "sweep", "schedule": "* * * * *", "ms": 9 } });
+        assert_eq!(job_ended("sweep", &ran).exit, Ok(3));
+        assert_eq!(job_ended("sweep", &ran).note, None);
+        let unknown = json!({ "output": "", "error": "no service is named \"nope\"" });
+        assert_eq!(
+            job_ended("nope", &unknown).exit,
+            Err("no service is named \"nope\"".to_string())
+        );
+        let not_cron = json!({ "output": "", "error": "web is not a cron service: it runs all the time, and a command is run in it with `in: { service }`" });
+        assert!(
+            job_ended("web", &not_cron)
+                .exit
+                .unwrap_err()
+                .starts_with("web is not a cron service")
+        );
+        let failed = json!({ "output": "", "buildFailed": { "generation": 2, "service": "sweep", "lines": ["error: x"] } });
+        assert_eq!(
+            job_ended("sweep", &failed).exit,
+            Err("  error: x\nsweep failed to build, so sweep was not run".to_string())
+        );
+    }
+
+    // A job past the call's limit, or one that waited on a scheduled run, says so; a scheduled run still going means
+    // nothing was started here.
+    #[test]
+    fn a_job_still_running_or_behind_a_scheduled_run() {
+        use super::client::job_ended;
+        use serde_json::json;
+        let long = json!({ "running": true, "output": "half\n", "job": { "service": "sweep" } });
+        assert!(
+            job_ended("sweep", &long)
+                .exit
+                .unwrap_err()
+                .contains("still running")
+        );
+        let waited = json!({ "exitCode": 0, "output": "", "job": { "waited": "a scheduled run of sweep was going" } });
+        let ended = job_ended("sweep", &waited);
+        assert_eq!(
+            (ended.exit, ended.note.as_deref()),
+            (Ok(0), Some("a scheduled run of sweep was going"))
+        );
+        let blocked = json!({ "output": "", "job": { "scheduledStillRunning": true, "waited": "the job was NOT started by this call" } });
+        assert_eq!(
+            job_ended("sweep", &blocked),
+            super::client::JobEnded {
+                note: None,
+                exit: Err("the job was NOT started by this call".to_string())
+            }
+        );
     }
 
     // `exec` takes the command after `--`; a command is required.
