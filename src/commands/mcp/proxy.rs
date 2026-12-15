@@ -29,10 +29,14 @@ use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::client::ensure_valid_token;
+use super::sandbox_tools::{self, Target, TargetDefaults, Tokens};
+use crate::client::{GQLClient, ensure_valid_token, post_graphql};
 use crate::commands::Environment;
 use crate::config::Configs;
 use crate::consts;
+use crate::controllers::sandbox_exec;
+use crate::controllers::shell_token::{ShellScope, ShellTokens, mint_shell_token};
+use crate::gql::mutations;
 use crate::telemetry;
 
 /// JSON-RPC error code for auth failures surfaced by the proxy itself.
@@ -65,6 +69,24 @@ struct ProxyState {
     /// Upstream failures not yet followed by a success. Never held across an
     /// await, so a plain mutex is enough.
     health: std::sync::Mutex<SessionHealth>,
+    /// The local sandbox tools' own state.
+    local: LocalState,
+}
+
+/// What the local sandbox tools keep for the life of the proxy.
+#[derive(Default)]
+struct LocalState {
+    /// Bridge tokens per sandbox and scope.
+    tokens: ShellTokens,
+    /// Each sandbox's working directory, read once.
+    roots: std::sync::Mutex<HashMap<String, String>>,
+    /// When each sandbox was last kept alive by a local call.
+    heartbeats: sandbox_tools::Heartbeats,
+    /// `exec-in-sandbox` runs started with a `key`, so a resend answers with
+    /// the first run.
+    run_keys: sandbox_tools::RunKeys,
+    /// Local calls in flight, by request id: firing one cancels its call.
+    inflight: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// Why an upstream exchange failed, reduced to a handful of low-cardinality
@@ -231,6 +253,14 @@ struct SessionMeta {
     /// Request ids whose arguments the proxy completed, so the outgoing request
     /// can declare it. Cleared as each is sent.
     injected_ids: HashSet<String>,
+    /// The last `tools/list` passed on carried the local sandbox tools (the
+    /// hosted `create-sandbox` was in it). Until then a call naming one is
+    /// forwarded like any other.
+    local_tools_listed: bool,
+    /// How that listing worded the local tools; their answers match it.
+    local_tier: sandbox_tools::Tier,
+    /// The hosted `tools/list` being read, page by page.
+    listing: sandbox_tools::Listing,
 }
 
 /// The project this invocation targets, used only to complete a tool call that
@@ -350,6 +380,7 @@ pub async fn serve_proxy() -> Result<()> {
         link,
         harness: HarnessAttribution::detect(),
         health: std::sync::Mutex::new(SessionHealth::default()),
+        local: LocalState::default(),
     });
 
     // All stdout writes go through one task so concurrent responses can't
@@ -384,6 +415,24 @@ pub async fn serve_proxy() -> Result<()> {
         };
 
         let mut msg = msg;
+        // A local sandbox tool is answered here and never forwarded, unless
+        // the hosted listing has a tool of the same name.
+        let local = routes_locally(&*state.session.lock().await, &msg);
+        if let Some(name) = local {
+            // Registered before the call is spawned, so a cancel that comes
+            // right behind it is never missed (or forwarded).
+            let call = register_local(&state, &msg);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if let Some(call) = call {
+                    answer_local(name, msg, call, &tx).await;
+                }
+            });
+            continue;
+        }
+        if method_of(&msg) == Some("notifications/cancelled") && cancel_local(&state, &msg) {
+            continue;
+        }
         if method_of(&msg) == Some("initialize") {
             let mut session = state.session.lock().await;
             session.init_request = Some(msg.clone());
@@ -425,6 +474,13 @@ pub async fn serve_proxy() -> Result<()> {
     // stdio client, and it is what lets the dispatch macro's `cli_mcp` row
     // report success=false with a classifiable error_message.
     session_result(&state)
+}
+
+/// The local sandbox tool a message calls, when the proxy answers it itself:
+/// the last listing carried the local tools and no hosted tool has that name.
+fn routes_locally(session: &SessionMeta, msg: &JsonValue) -> Option<&'static str> {
+    let name = sandbox_tools::local_call_name(msg)?;
+    (session.local_tools_listed && !session.tool_params.contains_key(name)).then_some(name)
 }
 
 fn session_result(state: &ProxyState) -> Result<()> {
@@ -944,10 +1000,10 @@ async fn consume_response(
         stream_sse(state, resp, out, learn_tools).await
     } else {
         let body = read_body_capped(resp).await?;
-        if let Some(parsed) = emit_json_line(body.trim(), out)
-            && learn_tools
-        {
-            record_tool_params(&mut *state.session.lock().await, &parsed);
+        if learn_tools {
+            relay_listing(state, body.trim(), out).await;
+        } else {
+            emit_json_line(body.trim(), out);
         }
         Ok(())
     }
@@ -988,11 +1044,7 @@ async fn stream_sse(
         buf.extend_from_slice(&chunk);
         while let Some((event_len, boundary_end)) = find_event_boundary(&buf) {
             let event: Vec<u8> = buf.drain(..boundary_end).collect();
-            if let Some(parsed) = emit_sse_event(&event[..event_len], out)
-                && learn_tools
-            {
-                record_tool_params(&mut *state.session.lock().await, &parsed);
-            }
+            relay_sse_event(state, &event[..event_len], out, learn_tools).await;
         }
         // A boundary-less stream (or one giant event) would otherwise grow buf
         // without limit. Cap it: past the ceiling, no legitimate single SSE
@@ -1003,11 +1055,8 @@ async fn stream_sse(
             );
         }
     }
-    if !buf.is_empty()
-        && let Some(parsed) = emit_sse_event(&buf, out)
-        && learn_tools
-    {
-        record_tool_params(&mut *state.session.lock().await, &parsed);
+    if !buf.is_empty() {
+        relay_sse_event(state, &buf, out, learn_tools).await;
     }
     Ok(())
 }
@@ -1029,7 +1078,8 @@ fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn emit_sse_event(raw: &[u8], out: &Out) -> Option<JsonValue> {
+/// The `data:` payload of one SSE event, its lines joined.
+fn sse_data(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     let data_lines: Vec<&str> = text
         .lines()
@@ -1039,7 +1089,301 @@ fn emit_sse_event(raw: &[u8], out: &Out) -> Option<JsonValue> {
     if data_lines.is_empty() {
         return None;
     }
-    emit_json_line(&data_lines.join("\n"), out)
+    Some(data_lines.join("\n"))
+}
+
+async fn relay_sse_event(state: &ProxyState, raw: &[u8], out: &Out, learn_tools: bool) {
+    let Some(payload) = sse_data(raw) else {
+        return;
+    };
+    if learn_tools {
+        relay_listing(state, &payload, out).await;
+    } else {
+        emit_json_line(&payload, out);
+    }
+}
+
+/// Pass on a `tools/list` answer: learn the hosted tools' parameters, then,
+/// on the listing's last page, append the local sandbox tools when the hosted
+/// listing carries `create-sandbox` (every signed-in person), worded for
+/// whether it carries the gated hosted sandbox tools too.
+async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
+    let Ok(mut parsed) = serde_json::from_str::<JsonValue>(payload) else {
+        emit_json_line(payload, out);
+        return;
+    };
+    if parsed.pointer("/result/tools").is_some() {
+        let mut session = state.session.lock().await;
+        record_tool_params(&mut session, &parsed);
+        // Decided on the listing's last page, over all its pages.
+        if let Some(merged) = session.listing.page(&mut parsed) {
+            session.local_tools_listed = !merged.listed.is_empty();
+            session.local_tier = merged.tier;
+            for name in merged.shadowed {
+                eprintln!(
+                    "railway mcp proxy: the hosted {name} tool is used in place of the local one"
+                );
+            }
+        }
+    }
+    let _ = out.send(parsed.to_string());
+}
+
+/// Tokens for the local tools: minted with the stored login, cached per
+/// sandbox and scope.
+struct ProxyTokens<'a>(&'a ProxyState);
+
+impl Tokens for ProxyTokens<'_> {
+    async fn token(&self, target: &Target, scope: ShellScope) -> Result<String> {
+        let state = self.0;
+        state
+            .local
+            .tokens
+            .get(&target.sandbox_id, scope, || async {
+                let (client, backboard) = {
+                    let configs = state.configs.lock().await;
+                    (
+                        GQLClient::new_authorized(&configs)?,
+                        configs.get_backboard(),
+                    )
+                };
+                mint_shell_token(
+                    &client,
+                    backboard,
+                    &target.environment_id,
+                    &target.sandbox_id,
+                    scope,
+                )
+                .await
+            })
+            .await
+    }
+
+    async fn evict(&self, target: &Target, scope: ShellScope, jwt: &str) {
+        self.0
+            .local
+            .tokens
+            .evict(&target.sandbox_id, scope, jwt)
+            .await;
+    }
+
+    async fn heartbeat(&self, target: &Target) -> Result<()> {
+        let (client, backboard) = {
+            let configs = self.0.configs.lock().await;
+            (
+                GQLClient::new_authorized(&configs)?,
+                configs.get_backboard(),
+            )
+        };
+        post_graphql::<mutations::SandboxHeartbeat, _>(
+            &client,
+            backboard,
+            mutations::sandbox_heartbeat::Variables {
+                id: target.sandbox_id.clone(),
+                environment_id: target.environment_id.clone(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// What the CLI's config knows about sandboxes, for calls that leave the
+/// target out.
+fn target_defaults(configs: &Configs) -> TargetDefaults {
+    TargetDefaults {
+        active: configs.get_active_sandbox().map(|s| Target {
+            sandbox_id: s.id,
+            environment_id: s.environment_id,
+        }),
+        known: configs
+            .root_config
+            .sandboxes
+            .iter()
+            .flatten()
+            .map(|s| (s.id.clone(), s.environment_id.clone()))
+            .collect(),
+        linked_environment: configs
+            .get_local_linked_project()
+            .ok()
+            .and_then(|linked| linked.environment),
+    }
+}
+
+/// A local call in flight: its cancel handle is in [`LocalState::inflight`]
+/// under its request id until the call ends, even if it panics.
+struct LocalCall {
+    state: Arc<ProxyState>,
+    key: String,
+    id: JsonValue,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl LocalCall {
+    /// Whether the call is still registered (not cancelled, not finished).
+    fn live(&self) -> bool {
+        self.state
+            .local
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&self.key)
+    }
+
+    /// Ends the call's registration. `false` when it was cancelled.
+    fn finish(&self) -> bool {
+        self.state
+            .local
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key)
+            .is_some()
+    }
+}
+
+impl Drop for LocalCall {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Register a local call's cancel handle. `None` for a call with no id (it
+/// expects no answer and cannot be cancelled).
+fn register_local(state: &Arc<ProxyState>, msg: &JsonValue) -> Option<LocalCall> {
+    let id = ids_of(msg).into_iter().next()?;
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let key = id.to_string();
+    state
+        .local
+        .inflight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), cancel_tx);
+    Some(LocalCall {
+        state: state.clone(),
+        key,
+        id,
+        cancel: Some(cancel_rx),
+    })
+}
+
+/// Answer a local sandbox tool's `tools/call` in-process. A call cancelled
+/// before it starts does nothing; a cancelled call gets no answer.
+async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, out: &Out) {
+    let Some(mut cancel_rx) = call.cancel.take() else {
+        return;
+    };
+    if cancel_rx.try_recv().is_ok() {
+        return;
+    }
+    let state = call.state.clone();
+    let state = &*state;
+    if fresh_token(state).await.is_none() {
+        call.finish();
+        respond_unauthenticated(&msg, std::slice::from_ref(&call.id), out);
+        return;
+    }
+    let defaults = target_defaults(&*state.configs.lock().await);
+    let tier = state.session.lock().await.local_tier;
+    let exec_endpoint = sandbox_exec::ws_exec_endpoint();
+    let tokens = ProxyTokens(state);
+    let ctx = sandbox_tools::Ctx {
+        tokens: &tokens,
+        files_endpoint: sandbox_exec::files_endpoint_from(&exec_endpoint),
+        exec_endpoint,
+        roots: &state.local.roots,
+        heartbeats: &state.local.heartbeats,
+        run_keys: &state.local.run_keys,
+        tier,
+    };
+    let work = sandbox_tools::call(
+        &ctx,
+        name,
+        msg.pointer("/params/arguments"),
+        &defaults,
+        async move {
+            // A dropped sender (the call finished) is not a cancellation.
+            if cancel_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+    );
+    let result = with_progress(
+        work,
+        msg.pointer("/params/_meta/progressToken").cloned(),
+        &call,
+        out,
+    )
+    .await;
+    if call.finish() {
+        let _ = out.send(json!({ "jsonrpc": "2.0", "id": call.id, "result": result }).to_string());
+    }
+}
+
+/// How often a local call that asked for progress hears it.
+const LOCAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Run a local call, sending `notifications/progress` (the seconds it has
+/// run) every few seconds while it works, when the call gave a
+/// `progressToken`. None goes out once the call was cancelled.
+async fn with_progress<F: std::future::Future<Output = JsonValue>>(
+    work: F,
+    token: Option<JsonValue>,
+    call: &LocalCall,
+    out: &Out,
+) -> JsonValue {
+    let Some(token) = token.filter(|t| t.is_string() || t.is_number()) else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    let started = tokio::time::Instant::now();
+    let mut ticks =
+        tokio::time::interval_at(started + LOCAL_PROGRESS_INTERVAL, LOCAL_PROGRESS_INTERVAL);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = ticks.tick() => {
+                if !call.live() {
+                    continue;
+                }
+                let secs = started.elapsed().as_secs();
+                let _ = out.send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": token,
+                            "progress": secs,
+                            "message": format!("Working ({secs} s)"),
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+}
+
+/// A `notifications/cancelled` for a local call stops it; it is not
+/// forwarded. Returns whether it was one.
+fn cancel_local(state: &ProxyState, msg: &JsonValue) -> bool {
+    let Some(request) = msg.pointer("/params/requestId") else {
+        return false;
+    };
+    let sender = state
+        .local
+        .inflight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&request.to_string());
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(());
+            true
+        }
+        None => false,
+    }
 }
 
 /// Write one JSON-RPC message as a single stdout line. Payloads are compacted
@@ -1148,22 +1492,21 @@ mod tests {
     #[test]
     fn sse_event_extracts_data_payload() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        emit_sse_event(b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}", &tx);
+        let data = sse_data(b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}").unwrap();
+        emit_json_line(&data, &tx);
         assert_eq!(collect(&mut rx), vec![r#"{"id":1,"jsonrpc":"2.0"}"#]);
     }
 
     #[test]
     fn sse_event_joins_multiline_data() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        emit_sse_event(b"data: {\"a\":\ndata: 1}", &tx);
+        emit_json_line(&sse_data(b"data: {\"a\":\ndata: 1}").unwrap(), &tx);
         assert_eq!(collect(&mut rx), vec![r#"{"a":1}"#]);
     }
 
     #[test]
     fn sse_event_without_data_is_dropped() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        emit_sse_event(b"event: ping\nid: 4", &tx);
-        assert!(collect(&mut rx).is_empty());
+        assert_eq!(sse_data(b"event: ping\nid: 4"), None);
     }
 
     #[test]
@@ -1555,6 +1898,38 @@ mod link_context_tests {
     }
 
     #[test]
+    fn local_tool_calls_are_answered_here_only_when_listed_and_not_hosted() {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "exec-in-sandbox", "arguments": { "command": "ls" } }
+        });
+        let mut session = SessionMeta::default();
+        // Not listed (create-sandbox was absent): forwarded.
+        assert_eq!(routes_locally(&session, &call), None);
+
+        let mut listing = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [
+            { "name": "create-sandbox", "inputSchema": { "properties": {} } },
+            { "name": "sandbox-fork", "inputSchema": { "properties": {} } }
+        ] } });
+        record_tool_params(&mut session, &listing);
+        session.local_tools_listed = !sandbox_tools::merge_into_listing(&mut listing)
+            .listed
+            .is_empty();
+        assert_eq!(routes_locally(&session, &call), Some("exec-in-sandbox"));
+
+        // Any other tool still goes upstream.
+        let hosted = json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "sandbox-fork", "arguments": {} } });
+        assert_eq!(routes_locally(&session, &hosted), None);
+
+        // A hosted tool of the same name wins.
+        session
+            .tool_params
+            .insert("exec-in-sandbox".into(), HashSet::new());
+        assert_eq!(routes_locally(&session, &call), None);
+    }
+
+    #[test]
     fn learns_declared_parameters_from_a_tools_list_result() {
         let mut session = SessionMeta::default();
         record_tool_params(
@@ -1779,6 +2154,7 @@ mod recovery_tests {
                 agent_session_id: Some("agent-session-1".to_string()),
             },
             health: std::sync::Mutex::new(SessionHealth::default()),
+            local: LocalState::default(),
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let requests = (1..=callers).map(|id| {
@@ -1957,6 +2333,7 @@ mod session_health_tests {
             link: LinkContext::default(),
             harness: HarnessAttribution::default(),
             health: std::sync::Mutex::new(SessionHealth::default()),
+            local: LocalState::default(),
         }
     }
 
@@ -1970,6 +2347,102 @@ mod session_health_tests {
                 .health()
                 .record_failure(UpstreamFailure::from_error(&e));
         }
+    }
+
+    #[tokio::test]
+    async fn a_listing_gains_the_local_tools_only_beside_create_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state("http://127.0.0.1:9".into(), dir.path());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listing = |names: &[&str]| {
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools":
+                names.iter().map(|n| json!({ "name": n, "inputSchema": { "properties": { "projectId": {} } } })).collect::<Vec<_>>()
+            } })
+            .to_string()
+        };
+        let listed = |rx: &mut mpsc::UnboundedReceiver<String>| {
+            let line: JsonValue = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            line["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        relay_listing(&state, &listing(&["list-services"]), &tx).await;
+        assert_eq!(listed(&mut rx), vec!["list-services"]);
+        assert!(!state.session.lock().await.local_tools_listed);
+
+        // The gated tools alone (no create-sandbox) add nothing.
+        relay_listing(&state, &listing(&["list-services", "sandbox-fork"]), &tx).await;
+        assert_eq!(listed(&mut rx).len(), 2);
+        assert!(!state.session.lock().await.local_tools_listed);
+
+        // Master's ungated tools: listed, worded for them.
+        relay_listing(&state, &listing(&["list-services", "create-sandbox"]), &tx).await;
+        assert_eq!(listed(&mut rx).len(), 5);
+        {
+            let session = state.session.lock().await;
+            assert!(session.local_tools_listed);
+            assert_eq!(session.local_tier, sandbox_tools::Tier::Open);
+        }
+
+        relay_listing(
+            &state,
+            &listing(&["list-services", "create-sandbox", "sandbox-fork"]),
+            &tx,
+        )
+        .await;
+        assert_eq!(listed(&mut rx).len(), 6);
+        let session = state.session.lock().await;
+        assert!(session.local_tools_listed);
+        assert_eq!(session.local_tier, sandbox_tools::Tier::Gated);
+        // Only the hosted tools' parameters are learned.
+        assert!(session.tool_params.contains_key("sandbox-fork"));
+        assert!(!session.tool_params.contains_key("exec-in-sandbox"));
+    }
+
+    #[tokio::test]
+    async fn an_early_cancel_stops_a_local_call_and_is_not_forwarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(state("http://127.0.0.1:9".into(), dir.path()));
+        let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "exec-in-sandbox", "arguments": { "command": "sleep 100" } } });
+        let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": 7 } });
+
+        // As the main loop does: registered before the spawned task runs, then
+        // the cancel arrives at once.
+        let registered = register_local(&state, &call).unwrap();
+        assert!(
+            cancel_local(&state, &cancel),
+            "the cancel is taken here, not forwarded"
+        );
+        // A cancel for anything else is still forwarded.
+        let other = json!({ "method": "notifications/cancelled", "params": { "requestId": 8 } });
+        assert!(!cancel_local(&state, &other));
+
+        // The call then starts nothing and answers nothing.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        answer_local("exec-in-sandbox", call, registered, &tx).await;
+        assert!(rx.try_recv().is_err());
+        assert!(state.local.inflight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ended_local_call_leaves_no_cancel_handle_even_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(state("http://127.0.0.1:9".into(), dir.path()));
+        let call = json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/call",
+            "params": { "name": "exec-in-sandbox" } });
+        let registered = register_local(&state, &call).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = registered;
+            panic!("the call failed");
+        }));
+        assert!(panicked.is_err());
+        assert!(state.local.inflight.lock().unwrap().is_empty());
     }
 
     fn session_error(state: &ProxyState) -> String {

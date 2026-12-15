@@ -339,6 +339,61 @@ fn unknown_field(key: &str, address: &str) -> Diagnostic {
     }
 }
 
+/// Deploy values the server accepts in a plan and refuses in the apply. The
+/// plan stops on them instead, under the name the file gives the field.
+pub fn refused_deploy_value_diagnostics(graph: &RailwayGraph) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let below_one = |config: &Value| {
+        config
+            .get("numReplicas")
+            .and_then(Value::as_f64)
+            .is_some_and(|replicas| replicas < 1.0)
+    };
+    for resource in &graph.resources {
+        let Some(deploy) = resource.get("deploy") else {
+            continue;
+        };
+        let address = resource_addr(resource);
+        let mut refuse = |field: String, message: String| {
+            diagnostics.push(Diagnostic {
+                severity: "error".into(),
+                path: format!("resources.{address}.{field}"),
+                message,
+            });
+        };
+        let commands = deploy
+            .get("preDeployCommand")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if commands > 1 {
+            refuse(
+                "preDeploy".into(),
+                format!(
+                    "{address} has {commands} pre-deploy commands; Railway runs one. Join them into one command, such as \"npm run migrate && npm run seed\". A service deployed from a Dockerfile or an image runs it without a shell: wrap it in sh -c \"...\" there."
+                ),
+            );
+        }
+        if below_one(deploy) {
+            refuse(
+                "replicas".into(),
+                format!("{address} has fewer than 1 replica. A service runs at least one."),
+            );
+        }
+        let regions = deploy.get("multiRegionConfig").and_then(Value::as_object);
+        for (region, config) in regions.into_iter().flatten() {
+            if below_one(config) {
+                refuse(
+                    format!("replicas.{region}"),
+                    format!(
+                        "{address} has fewer than 1 replica in {region}. A region the service runs in has at least one; remove the region's line to leave it."
+                    ),
+                );
+            }
+        }
+    }
+    diagnostics
+}
+
 fn flatten_resources(value: Option<&Value>) -> Vec<Value> {
     let Some(value) = value else {
         return Vec::new();
@@ -901,8 +956,13 @@ pub fn environment_config_to_graph(
                     },
                     "deploy": service.get("deploy").cloned().unwrap_or(Value::Null),
                     "volumeMounts": service.get("volumeMounts").cloned().unwrap_or(Value::Null),
-                    "volume": database_volume_config(service, config.get("volumes")),
                 }));
+                // Set after the prune: an alert threshold is an empty object
+                // (`"80": {}`), and pruning it would read every alert as absent.
+                let volume = database_volume_config(service, config.get("volumes"));
+                if !volume.is_null() {
+                    node["volume"] = volume;
+                }
                 if let Some(networking) =
                     networking_from_environment_config(service, service_id, options)
                 {
@@ -1246,7 +1306,7 @@ fn database_volume_config(service: &Value, volumes: Option<&Value>) -> Value {
     let Some(volumes) = volumes.and_then(Value::as_object) else {
         return Value::Null;
     };
-    let Some((volume_id, _)) = mounts.iter().find(|(_, mount)| !mount.is_null()) else {
+    let Some((volume_id, mount)) = mounts.iter().find(|(_, mount)| !mount.is_null()) else {
         return Value::Null;
     };
     let Some(volume) = volumes.get(volume_id).and_then(Value::as_object) else {
@@ -1257,6 +1317,15 @@ fn database_volume_config(service: &Value, volumes: Option<&Value>) -> Value {
         if let Some(value) = volume.get(key).filter(|value| !value.is_null()) {
             kept.insert(key.to_string(), value.clone());
         }
+    }
+    // Schedules live on the mount, not on the volume. The database helper
+    // owns both, so they are read back under its `volume`.
+    if let Some(schedules) = mount
+        .get("backupSchedules")
+        .map(sorted_backup_schedules)
+        .filter(|schedules| schedules.as_array().is_some_and(|kinds| !kinds.is_empty()))
+    {
+        kept.insert("backupSchedules".to_string(), schedules);
     }
     if kept.is_empty() {
         Value::Null

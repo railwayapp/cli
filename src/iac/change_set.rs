@@ -300,7 +300,7 @@ pub fn diff_graphs_following(
         if resource_type(previous) == "database" && resource_type(resource) == "database" {
             reject_database_volume_attachments(resource, &mut diagnostics);
             diff_database_deploy(previous, resource, &mut changes);
-            diff_database_volume(previous, resource, &mut changes);
+            diff_database_volume(previous, resource, &mut changes, &mut diagnostics);
         } else if resource_type(previous) == "service" && resource_type(resource) == "service" {
             diff_service_deploy(previous, resource, &mut changes, &mut diagnostics);
         } else {
@@ -326,14 +326,18 @@ pub fn diff_graphs_following(
                     ),
                 });
             } else {
-                diff_top_level_field(previous, resource, "config", &mut changes);
+                diff_bucket_config(previous, resource, &mut changes);
             }
         } else if resource_type(previous) == "volume" && resource_type(resource) == "volume" {
-            diff_volume_config(previous, resource, &mut changes);
+            diff_volume_config(previous, resource, &mut changes, &mut diagnostics);
         } else {
             diff_top_level_field(previous, resource, "config", &mut changes);
         }
         diff_volume_attachments(previous, resource, &mut changes, &mut diagnostics);
+    }
+
+    for resource in &options.desired.resources {
+        reject_replicas_with_volume(resource, options.desired, &mut diagnostics);
     }
 
     let current_paired: HashMap<String, (String, String)> = options
@@ -1232,6 +1236,8 @@ fn align_backup_schedules(before: Option<&Value>, after: Option<&Value>) -> (Val
     (before, after)
 }
 
+const BACKUP_SCHEDULE_REMOVAL_UNSUPPORTED: &str = "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.";
+
 fn reject_backup_schedule_removal(
     resource: &Value,
     before: Option<&Value>,
@@ -1261,10 +1267,34 @@ fn reject_backup_schedule_removal(
                     "resources.{}.volumeAttachments.{name}.backupSchedules",
                     resource_addr(resource)
                 ),
-                message: "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.".into(),
+                message: BACKUP_SCHEDULE_REMOVAL_UNSUPPORTED.into(),
             });
         }
     }
+}
+
+/// Schedules compare as a sorted set, and an empty list equals none. A list in
+/// the file is the whole list: Railway removes the live kinds it leaves out, so
+/// `after` keeps its list when one is dropped, the empty one included. Returns
+/// whether the change removes a schedule.
+fn align_database_backup_schedules(before: &mut Value, after: &mut Value) -> bool {
+    if after.get("backupSchedules").is_none() {
+        return false;
+    }
+    let live = schedule_kinds(before.get("backupSchedules"));
+    let wanted = schedule_kinds(after.get("backupSchedules"));
+    let removes = live.iter().any(|kind| !wanted.contains(kind));
+    for (side, kinds, stated) in [(before, live, false), (after, wanted, removes)] {
+        let Some(fields) = side.as_object_mut() else {
+            continue;
+        };
+        if kinds.is_empty() && !stated {
+            fields.remove("backupSchedules");
+        } else {
+            fields.insert("backupSchedules".into(), json!(kinds));
+        }
+    }
+    removes
 }
 
 fn schedule_kinds(schedules: Option<&Value>) -> Vec<String> {
@@ -1767,26 +1797,92 @@ fn single_deploy_region(deploy: Option<&Value>) -> Option<String> {
     Some(present[0].0.clone())
 }
 
-fn diff_volume_config(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+const BUCKET_RULE_FIELDS: [&str; 2] = ["corsRules", "expiryRules"];
+
+/// A bucket's CORS and expiry rules are whole lists that Railway leaves as
+/// they are when a patch does not state them. So rules the file does not
+/// state are not a difference: to remove them the file states an empty list.
+fn diff_bucket_config(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
     let previous_config = drop_unauthored_platform_fields(
         previous.get("config").unwrap_or(&Value::Null),
         resource.get("config").unwrap_or(&Value::Null),
+        &BUCKET_RULE_FIELDS,
+    );
+    let mut previous = previous.clone();
+    previous["config"] = previous_config;
+    // `null` states nothing either, as Railway reads it.
+    let mut resource = resource.clone();
+    if let Some(config) = resource.get_mut("config").and_then(Value::as_object_mut) {
+        for field_name in BUCKET_RULE_FIELDS {
+            if config.get(field_name).is_some_and(Value::is_null) {
+                config.remove(field_name);
+            }
+        }
+    }
+    diff_top_level_field(&previous, &resource, "config", changes);
+}
+
+/// A volume never shrinks: Railway rejects a smaller size. A file that still
+/// holds the size from before the volume grew (auto-grow, a resize in the
+/// dashboard) therefore keeps the live size, and the plan says so.
+fn keep_grown_volume_size(
+    resource: &Value,
+    field: &str,
+    live: &Value,
+    desired: &mut Value,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(live_size) = live.get("sizeMB").and_then(Value::as_i64) else {
+        return;
+    };
+    let Some(file_size) = desired.get("sizeMB").and_then(Value::as_i64) else {
+        return;
+    };
+    if file_size >= live_size {
+        return;
+    }
+    desired["sizeMB"] = json!(live_size);
+    let owner = if resource_type(resource) == "database" {
+        format!("{} volume", resource_name(resource))
+    } else {
+        resource_name(resource).to_string()
+    };
+    diagnostics.push(Diagnostic {
+        severity: "warning".into(),
+        path: format!("resources.{}.{field}.sizeMB", resource_addr(resource)),
+        message: format!(
+            "{owner} is {live_size}MB on Railway and {file_size}MB in the file. A volume does not shrink, so it stays {live_size}MB. Set sizeMB to {live_size}."
+        ),
+    });
+}
+
+fn diff_volume_config(
+    previous: &Value,
+    resource: &Value,
+    changes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut desired_config = resource.get("config").cloned().unwrap_or(Value::Null);
+    let previous_config = drop_unauthored_platform_fields(
+        previous.get("config").unwrap_or(&Value::Null),
+        &desired_config,
         &["alerts", "allowOnlineResize"],
     );
+    keep_grown_volume_size(
+        resource,
+        "config",
+        &previous_config,
+        &mut desired_config,
+        diagnostics,
+    );
     let before = normalize_for_diff("config", &previous_config);
-    let after = normalize_for_diff("config", resource.get("config").unwrap_or(&Value::Null));
+    let after = normalize_for_diff("config", &desired_config);
     if stable_stringify(&before) == stable_stringify(&after) {
         return;
     }
     let previous_size = previous_config.get("sizeMB").and_then(Value::as_i64);
-    let desired_size = resource
-        .get("config")
-        .and_then(|c| c.get("sizeMB"))
-        .and_then(Value::as_i64);
-    let severity = if previous_config.get("region")
-        != resource.get("config").and_then(|c| c.get("region"))
-        || matches!((previous_size, desired_size), (Some(prev), Some(next)) if next < prev)
-    {
+    let desired_size = desired_config.get("sizeMB").and_then(Value::as_i64);
+    let severity = if previous_config.get("region") != desired_config.get("region") {
         "destructive"
     } else {
         "safe"
@@ -1808,7 +1904,7 @@ fn diff_volume_config(previous: &Value, resource: &Value, changes: &mut Vec<Valu
         &resource_addr(resource),
         "config",
         previous_config,
-        resource.get("config").cloned().unwrap_or(Value::Null),
+        desired_config,
         summary,
         Some(details),
         severity,
@@ -1832,7 +1928,31 @@ fn reject_database_volume_attachments(resource: &Value, diagnostics: &mut Vec<Di
     });
 }
 
-fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+/// Railway merges an alerts block into the live one, so a threshold the file
+/// no longer lists is removed only when it is sent as null.
+fn clear_unlisted_alert_thresholds(before: &Value, after: &mut Value) {
+    let Some(live) = before.pointer("/alerts/usage").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(listed) = after
+        .pointer_mut("/alerts/usage")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for threshold in live.keys() {
+        if !listed.contains_key(threshold) {
+            listed.insert(threshold.clone(), Value::Null);
+        }
+    }
+}
+
+fn diff_database_volume(
+    previous: &Value,
+    resource: &Value,
+    changes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let Some(desired) = resource.get("volume").and_then(Value::as_object) else {
         return;
     };
@@ -1845,7 +1965,11 @@ fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Va
     } else {
         before = json!({});
     }
-    let after = Value::Object(desired.clone());
+    let mut after = Value::Object(desired.clone());
+    let removes_schedule = align_database_backup_schedules(&mut before, &mut after);
+    keep_grown_volume_size(resource, "volume", &before, &mut after, diagnostics);
+    clear_unlisted_alert_thresholds(&before, &mut after);
+    let desired = after.as_object().cloned().unwrap_or_default();
     let normalized_before = normalize_for_diff("volume", &before);
     let normalized_after = normalize_for_diff("volume", &after);
     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
@@ -1855,9 +1979,9 @@ fn diff_database_volume(previous: &Value, resource: &Value, changes: &mut Vec<Va
     let desired_size = desired.get("sizeMB").and_then(Value::as_i64);
     let region_changed =
         desired.get("region").is_some() && desired.get("region") != before.get("region");
-    let severity = if region_changed
-        || matches!((previous_size, desired_size), (Some(prev), Some(next)) if next < prev)
-    {
+    // Removing a schedule ends the backups it takes. Like any removal, it
+    // needs the confirmation a destructive change does.
+    let severity = if region_changed || removes_schedule {
         "destructive"
     } else {
         "safe"
@@ -1922,6 +2046,7 @@ fn diff_database_deploy(previous: &Value, resource: &Value, changes: &mut Vec<Va
         resource.get("deploy").unwrap_or(&Value::Null),
     );
     previous_deploy = drop_platform_start_command(&previous_deploy, &resource_deploy);
+    previous_deploy = drop_unstated_database_deploy_fields(&previous_deploy, &resource_deploy);
     let stale_requirement = stale_required_mount_path(previous, resource);
     if let Some((_, mounted)) = &stale_requirement {
         if !resource_deploy.is_object() {
@@ -2150,6 +2275,33 @@ fn drop_unauthored_platform_fields(
         Value::Null
     } else {
         Value::Object(copy)
+    }
+}
+
+/// A database's deploy block comes from its template, and the file states only
+/// what it overrides. A field with no line stays as it runs: an HA node's
+/// `restartPolicyType: "ALWAYS"` is not a removal because the file is silent
+/// about it. Null clears a field. The region and the mount requirement have
+/// their own rules below.
+fn drop_unstated_database_deploy_fields(previous_deploy: &Value, resource_deploy: &Value) -> Value {
+    let Some(previous) = previous_deploy.as_object() else {
+        return previous_deploy.clone();
+    };
+    let stated = resource_deploy.as_object();
+    let kept: Map<String, Value> = previous
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "multiRegionConfig" | "requiredMountPath" | "registryCredentials"
+            ) || stated.is_some_and(|deploy| deploy.contains_key(key.as_str()))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if kept.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(kept)
     }
 }
 
@@ -2862,5 +3014,45 @@ fn normalize_image_tag(image: &str) -> String {
         format!("{}:{}", &caps[1], &caps[2])
     } else {
         image.to_string()
+    }
+}
+
+/// Railway refuses to deploy more than one replica of a service with a volume.
+fn reject_replicas_with_volume(
+    resource: &Value,
+    desired: &RailwayGraph,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if resource_type(resource) != "service" {
+        return;
+    }
+    let address = resource_addr(resource);
+    let deploy = resource.get("deploy").unwrap_or(&Value::Null);
+    let replicas: u64 = match deploy.get("multiRegionConfig").and_then(Value::as_object) {
+        Some(regions) => regions
+            .values()
+            .filter_map(|region| region.get("numReplicas").and_then(Value::as_u64))
+            .sum(),
+        None => deploy
+            .get("numReplicas")
+            .and_then(Value::as_u64)
+            .unwrap_or(1),
+    };
+    if replicas <= 1 {
+        return;
+    }
+    let mounted = desired
+        .edges
+        .iter()
+        .any(|edge| edge.kind == "mount" && edge.from == address);
+    if mounted {
+        diagnostics.push(Diagnostic {
+            severity: "error".into(),
+            path: format!("resources.{address}.deploy"),
+            message: format!(
+                "{} has a volume and {replicas} replicas. Railway runs a service with a volume as a single replica; drop to one replica, or move the data off the volume (a bucket or a database) first.",
+                resource_name(resource)
+            ),
+        });
     }
 }

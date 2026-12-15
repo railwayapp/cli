@@ -4,7 +4,7 @@ use super::change_set::{DiffOptions, RAILWAY_CHANGE_SET_VERSION, diff_graphs, re
 use super::compiler::{
     CompileOptions, EnvironmentConfigToGraphOptions, IAC_PROJECT_FIELDS, IAC_RESOURCE_FIELDS,
     environment_config_to_graph, graph_to_environment_config, project_definition_to_graph,
-    unknown_field_diagnostics,
+    refused_deploy_value_diagnostics, unknown_field_diagnostics,
 };
 use super::eval::{
     EvalContext, IAC_FEATURES, PrContext, evaluate_file, evaluate_file_with_context,
@@ -737,11 +737,49 @@ fn empty_watch_patterns_do_not_drift() {
 }
 
 #[test]
-fn volume_upsize_is_safe_downsize_is_destructive() {
+fn volume_upsize_is_safe_and_a_smaller_size_in_the_file_is_not_planned() {
     let small = graph_from(vec![volume("data", json!({ "sizeMB": 1024 }))]);
     let large = graph_from(vec![volume("data", json!({ "sizeMB": 2048 }))]);
     assert_eq!(diff(&small, &large).changes[0]["severity"], "safe");
-    assert_eq!(diff(&large, &small).changes[0]["severity"], "destructive");
+
+    // The volume grew outside the file (auto-grow, the dashboard). Railway
+    // rejects a shrink, so the plan keeps the live size and warns.
+    let grown = diff(&large, &small);
+    assert!(grown.changes.is_empty(), "{:?}", grown.changes);
+    assert!(grown.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "warning"
+            && diagnostic.path == "resources.volume.data.config.sizeMB"
+            && diagnostic
+                .message
+                .contains("2048MB on Railway and 1024MB in the file")
+    }));
+
+    // Another field still changes, and the change carries the live size.
+    let alerts = graph_from(vec![volume(
+        "data",
+        json!({ "sizeMB": 1024, "alerts": { "usage": { "90": {} } } }),
+    )]);
+    let change = &diff(&large, &alerts).changes[0];
+    assert_eq!(change["severity"], "safe");
+    assert_eq!(change["after"]["sizeMB"], 2048);
+}
+
+#[test]
+fn database_volume_that_grew_outside_the_file_is_not_shrunk() {
+    let mut live = postgres("db", Some("us-west2"));
+    live["volume"] = json!({ "sizeMB": 51000, "region": "us-west2" });
+    let mut declared = postgres("db", Some("us-west2"));
+    declared["volume"] = json!({ "sizeMB": 50000, "region": "us-west2" });
+
+    let plan = diff(&graph_from(vec![live]), &graph_from(vec![declared]));
+    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    assert!(plan.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "warning"
+            && diagnostic.path == "resources.database.db.volume.sizeMB"
+            && diagnostic
+                .message
+                .contains("51000MB on Railway and 50000MB in the file")
+    }));
 }
 
 #[test]
@@ -836,6 +874,116 @@ fn database_volume_round_trips_and_attachments_do_not() {
     assert!(dirty.diagnostics.iter().any(|diagnostic| {
         diagnostic.severity == "error" && diagnostic.message.contains("volumeAttachments")
     }));
+}
+
+#[test]
+fn database_backup_schedules_are_read_from_the_mount_and_planned() {
+    let live = |schedules: Value| {
+        let mut mount = json!({ "mountPath": "/var/lib/postgresql/data" });
+        if !schedules.is_null() {
+            mount["backupSchedules"] = schedules;
+        }
+        environment_config_to_graph(
+            &json!({
+                "services": {
+                    "db-id": {
+                        "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                        "deploy": {
+                            "multiRegionConfig": { "us-west2": { "numReplicas": 1 } },
+                            "requiredMountPath": "/var/lib/postgresql/data"
+                        },
+                        "volumeMounts": { "vol-id": mount }
+                    }
+                },
+                "volumes": { "vol-id": { "sizeMB": 50000, "region": "us-west2" } }
+            }),
+            &EnvironmentConfigToGraphOptions {
+                project_name: Some("app".into()),
+                service_names_by_id: super::compiler::map_from_str(&[("db-id", "Postgres")]),
+                volume_names_by_id: super::compiler::map_from_str(&[("vol-id", "postgres-volume")]),
+                template_service_ids_by_id: super::compiler::map_from_str(&[(
+                    "db-id",
+                    "tpl-postgres",
+                )]),
+                ..Default::default()
+            },
+        )
+    };
+    let declared = |schedules: Value| {
+        let mut db = postgres("Postgres", Some("us-west2"));
+        db["volume"] = json!({ "backupSchedules": schedules });
+        graph_from(vec![db])
+    };
+    let database = |graph: &super::graph::RailwayGraph| {
+        graph
+            .resources
+            .iter()
+            .find(|resource| resource["address"] == "database.Postgres")
+            .cloned()
+            .unwrap()
+    };
+
+    // Read back sorted, so pull writes them and the next plan is clean.
+    let scheduled = live(json!(["WEEKLY", "DAILY"]));
+    assert_eq!(
+        database(&scheduled)["volume"]["backupSchedules"],
+        json!(["DAILY", "WEEKLY"])
+    );
+    assert!(
+        diff(&scheduled, &declared(json!(["WEEKLY", "DAILY"])))
+            .changes
+            .is_empty()
+    );
+    assert!(
+        database(&live(Value::Null))["volume"]
+            .get("backupSchedules")
+            .is_none()
+    );
+    assert!(
+        diff(&live(Value::Null), &declared(json!([])))
+            .changes
+            .is_empty()
+    );
+
+    // Adding one is a change on the database's volume.
+    let added = diff(&live(Value::Null), &declared(json!(["DAILY"])));
+    assert_eq!(added.changes.len(), 1, "{:?}", added.changes);
+    assert_eq!(added.changes[0]["field"], "volume");
+    assert_eq!(added.changes[0]["severity"], "safe");
+    assert_eq!(
+        added.changes[0]["after"]["backupSchedules"],
+        json!(["DAILY"])
+    );
+
+    // Dropping a live one is planned as a removal: the list in the file is the
+    // whole list, and Railway removes the kinds it leaves out.
+    let dropped = diff(&scheduled, &declared(json!(["DAILY"])));
+    assert!(dropped.diagnostics.is_empty(), "{:?}", dropped.diagnostics);
+    assert_eq!(dropped.changes.len(), 1, "{:?}", dropped.changes);
+    assert_eq!(dropped.changes[0]["severity"], "destructive");
+    assert_eq!(
+        dropped.changes[0]["before"]["backupSchedules"],
+        json!(["DAILY", "WEEKLY"])
+    );
+    assert_eq!(
+        dropped.changes[0]["after"]["backupSchedules"],
+        json!(["DAILY"])
+    );
+
+    // Dropping them all sends the empty list, which is what states it.
+    let cleared = diff(&scheduled, &declared(json!([])));
+    assert_eq!(cleared.changes.len(), 1, "{:?}", cleared.changes);
+    assert_eq!(cleared.changes[0]["severity"], "destructive");
+    assert_eq!(cleared.changes[0]["after"]["backupSchedules"], json!([]));
+
+    // No list in the file states nothing: the live schedules stay.
+    let mut silent = postgres("Postgres", Some("us-west2"));
+    silent["volume"] = json!({ "sizeMB": 50000 });
+    assert!(
+        diff(&scheduled, &graph_from(vec![silent]))
+            .changes
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1836,6 +1984,82 @@ fn inline_volume_config_is_hoisted() {
     );
 }
 
+/// A template Postgres whose volume carries the three alerts Railway sets.
+fn imported_postgres_with_volume_alerts() -> super::graph::RailwayGraph {
+    environment_config_to_graph(
+        &json!({
+            "services": {
+                "db-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": { "requiredMountPath": "/var/lib/postgresql/data" },
+                    "volumeMounts": { "vol-1": { "mountPath": "/var/lib/postgresql/data" } }
+                }
+            },
+            "volumes": {
+                "vol-1": {
+                    "sizeMB": 50000,
+                    "region": "us-west2",
+                    "alerts": { "usage": { "80": {}, "95": {}, "100": {} } }
+                }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("db-id", "db")]),
+            volume_names_by_id: super::compiler::map_from_str(&[("vol-1", "db-volume")]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl-postgres")]),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn database_volume_alerts_are_read_and_converge() {
+    let current = imported_postgres_with_volume_alerts();
+    let db = current
+        .resources
+        .iter()
+        .find(|resource| resource["type"] == "database")
+        .unwrap();
+    assert_eq!(
+        db["volume"]["alerts"],
+        json!({ "usage": { "80": {}, "95": {}, "100": {} } })
+    );
+
+    let authored = |alerts: Value| {
+        let mut node = postgres("db", None);
+        node["volume"] = json!({ "alerts": alerts });
+        graph_from(vec![node])
+    };
+    // The alerts that are live, written in the file: nothing to do.
+    let same = authored(json!({ "usage": { "80": {}, "95": {}, "100": {} } }));
+    assert!(diff(&current, &same).changes.is_empty());
+
+    // One more threshold: that threshold alone is planned.
+    let more = authored(json!({ "usage": { "80": {}, "90": {}, "95": {}, "100": {} } }));
+    let change_set = diff(&current, &more);
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    assert_eq!(change_set.changes[0]["field"], "volume");
+    assert_eq!(
+        change_set.changes[0]["details"],
+        json!(["volume.alerts.usage.90 (null → {})"])
+    );
+
+    // One threshold fewer: Railway merges the block, so the one the file no
+    // longer lists is sent as null.
+    let fewer = authored(json!({ "usage": { "80": {}, "95": {} } }));
+    let change_set = diff(&current, &fewer);
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    assert_eq!(
+        change_set.changes[0]["details"],
+        json!(["volume.alerts.usage.100 ({} → null)"])
+    );
+    assert_eq!(
+        change_set.changes[0]["after"]["alerts"]["usage"],
+        json!({ "80": {}, "95": {}, "100": null })
+    );
+}
+
 #[test]
 fn platform_volume_alerts_do_not_churn() {
     let current = environment_config_to_graph(
@@ -1887,6 +2111,79 @@ fn authored_database_start_command_still_diffs() {
     assert_eq!(
         diff(&node("old-start"), &node("new-start")).changes[0]["field"],
         "deploy"
+    );
+}
+
+/// A Postgres HA node as Railway reports it: the template's image and its
+/// restart policy, neither of which a pulled file states.
+fn imported_ha_node(deploy_extra: Value) -> super::graph::RailwayGraph {
+    let mut deploy = json!({
+        "multiRegionConfig": { "us-east4-eqdc4a": { "numReplicas": 1 } },
+        "requiredMountPath": "/var/lib/postgresql/data",
+        "restartPolicyType": "ALWAYS"
+    });
+    for (key, value) in deploy_extra.as_object().into_iter().flatten() {
+        deploy[key] = value.clone();
+    }
+    environment_config_to_graph(
+        &json!({
+            "services": {
+                "db-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": deploy,
+                    "volumeMounts": { "vol-id": { "mountPath": "/var/lib/postgresql/data" } }
+                }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("db-id", "Postgres-1")]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl-postgres")]),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn a_database_deploy_field_the_file_does_not_state_stays_as_it_runs() {
+    let current = imported_ha_node(json!({}));
+    // The file pull writes: a deploy block with the region and nothing else.
+    let pulled = graph_from(vec![postgres("Postgres-1", Some("us-east4-eqdc4a"))]);
+    assert!(diff(&current, &pulled).changes.is_empty());
+    // A file with no deploy block at all.
+    let bare = graph_from(vec![postgres("Postgres-1", None)]);
+    assert!(diff(&current, &bare).changes.is_empty());
+}
+
+#[test]
+fn a_database_deploy_field_the_file_states_is_planned_alone() {
+    let current = imported_ha_node(json!({ "healthcheckPath": "/health" }));
+    let mut node = postgres("Postgres-1", Some("us-east4-eqdc4a"));
+    node["deploy"]["restartPolicyType"] = json!("NEVER");
+    let change_set = diff(&current, &graph_from(vec![node]));
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    let change = &change_set.changes[0];
+    assert_eq!(change["field"], "deploy");
+    assert_eq!(
+        change["details"],
+        json!([r#"deploy.restartPolicyType ("ALWAYS" → "NEVER")"#])
+    );
+    // Backboard clears what `before` has and `after` lacks, so the field the
+    // file is silent about must not be in `before`.
+    assert!(change["before"].get("healthcheckPath").is_none());
+    assert_eq!(change["before"]["restartPolicyType"], "ALWAYS");
+}
+
+#[test]
+fn a_null_database_deploy_field_is_planned_as_a_clear() {
+    let current = imported_ha_node(json!({}));
+    let mut node = postgres("Postgres-1", Some("us-east4-eqdc4a"));
+    node["deploy"]["restartPolicyType"] = Value::Null;
+    let change_set = diff(&current, &graph_from(vec![node]));
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    assert_eq!(
+        change_set.changes[0]["details"],
+        json!([r#"deploy.restartPolicyType ("ALWAYS" → null)"#])
     );
 }
 
@@ -3096,6 +3393,89 @@ fn bucket_existing_unchanged_region_does_not_need_create_validation() {
     assert!(result.changes.is_empty());
 }
 
+fn bucket_with_config(name: &str, config: Value) -> Value {
+    json!({
+        "address": format!("bucket.{name}"),
+        "type": "bucket",
+        "name": name,
+        "config": config,
+    })
+}
+
+#[test]
+fn bucket_rules_the_file_does_not_state_are_left_alone() {
+    let current = env_config(json!({ "buckets": { "assets": {
+        "region": "sjc",
+        "corsRules": [{ "origins": ["https://app.example"], "methods": ["GET"], "maxAgeSeconds": 3600 }],
+        "expiryRules": [{ "prefix": "tmp/", "days": 7 }],
+    } } }));
+    for config in [
+        json!({ "region": "sjc" }),
+        json!({ "region": "sjc", "corsRules": null, "expiryRules": null }),
+    ] {
+        let desired = graph_from(vec![bucket_with_config("assets", config)]);
+        let result = diff(&current, &desired);
+        assert!(result.diagnostics.is_empty());
+        assert!(result.changes.is_empty(), "{:?}", result.changes);
+    }
+}
+
+#[test]
+fn bucket_rules_equal_to_the_current_ones_plan_nothing() {
+    let rules = json!({
+        "region": "sjc",
+        "corsRules": [{ "origins": ["https://app.example"], "methods": ["GET"], "maxAgeSeconds": 3600 }],
+        "expiryRules": [{ "prefix": "tmp/", "days": 7 }],
+    });
+    let current = env_config(json!({ "buckets": { "assets": rules.clone() } }));
+    let desired = graph_from(vec![bucket_with_config("assets", rules)]);
+    assert!(diff(&current, &desired).changes.is_empty());
+}
+
+#[test]
+fn bucket_rules_the_file_changes_or_empties_are_planned() {
+    let current = env_config(json!({ "buckets": { "assets": {
+        "region": "sjc",
+        "corsRules": [{ "origins": ["https://app.example"], "methods": ["GET"], "maxAgeSeconds": 3600 }],
+        "expiryRules": [{ "prefix": "tmp/", "days": 7 }],
+    } } }));
+
+    // One kind stated: the other is not in the change, so it is left alone.
+    let desired = graph_from(vec![bucket_with_config(
+        "assets",
+        json!({ "region": "sjc", "expiryRules": [{ "prefix": "tmp/", "days": 30 }] }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(kinds(&result), ["resource.update"]);
+    assert_eq!(result.changes[0]["field"], "config");
+    assert_eq!(
+        result.changes[0]["after"],
+        json!({ "region": "sjc", "expiryRules": [{ "prefix": "tmp/", "days": 30 }] })
+    );
+    assert_eq!(result.changes[0]["before"].get("corsRules"), None);
+
+    // An empty list is a statement: it removes the rules.
+    let desired = graph_from(vec![bucket_with_config(
+        "assets",
+        json!({ "region": "sjc", "corsRules": [] }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(kinds(&result), ["resource.update"]);
+    assert_eq!(result.changes[0]["after"]["corsRules"], json!([]));
+}
+
+#[test]
+fn bucket_rules_stated_for_a_bucket_with_none_are_planned() {
+    let current = env_config(json!({ "buckets": { "assets": { "region": "sjc" } } }));
+    let desired = graph_from(vec![bucket_with_config(
+        "assets",
+        json!({ "region": "sjc", "expiryRules": [{ "prefix": "tmp/", "days": 7 }] }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(kinds(&result), ["resource.update"]);
+    assert_eq!(result.changes[0]["field"], "config");
+}
+
 #[test]
 fn bucket_region_change_is_an_error() {
     let current = env_config(json!({ "buckets": { "assets": { "region": "sjc" } } }));
@@ -3405,6 +3785,45 @@ fn eval_context_advertises_iac_features() {
             "pr-context",
             "environment-owned-branch"
         ])
+    );
+}
+
+#[test]
+fn the_plan_stops_on_deploy_values_the_apply_refuses() {
+    let refused = |deploy: Value| {
+        refused_deploy_value_diagnostics(&graph_from(vec![service(
+            "api",
+            json!({ "deploy": deploy }),
+        )]))
+        .into_iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.severity, "error");
+            diagnostic.path
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        refused(json!({ "preDeployCommand": ["npm run migrate", "npm run seed"] })),
+        ["resources.service.api.preDeploy"]
+    );
+    assert_eq!(
+        refused(json!({ "numReplicas": 0 })),
+        ["resources.service.api.replicas"]
+    );
+    assert_eq!(
+        refused(json!({ "multiRegionConfig": {
+            "us-west2": { "numReplicas": 0 },
+            "europe-west4-drams3a": { "numReplicas": 2 }
+        } })),
+        ["resources.service.api.replicas.us-west2"]
+    );
+    assert!(
+        refused(json!({
+            "preDeployCommand": ["npm run migrate && npm run seed"],
+            "numReplicas": 1,
+            "multiRegionConfig": { "us-west2": { "numReplicas": 1 }, "europe-west4-drams3a": {} }
+        }))
+        .is_empty()
     );
 }
 
@@ -4143,4 +4562,29 @@ fn staged_overlay_removes_null_entries() {
             .is_none()
     );
     assert_eq!(merged["services"]["worker-id"]["deploy"]["numReplicas"], 1);
+}
+
+#[test]
+fn replicas_with_a_volume_are_refused() {
+    let volume = json!({ "address": "volume.og", "type": "volume", "name": "og", "config": { "sizeMB": 5000 } });
+    let worker = |replicas: u64| {
+        service(
+            "worker",
+            json!({
+                "deploy": { "multiRegionConfig": { "europe-west4": { "numReplicas": replicas } } },
+                "volumeAttachments": { "og": { "volume": "volume.og", "mountPath": "/data" } }
+            }),
+        )
+    };
+    let current = graph_from(vec![worker(1), volume.clone()]);
+    let refused = diff(&current, &graph_from(vec![worker(2), volume.clone()]));
+    assert!(refused.diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == "error" && diagnostic.message.contains("2 replicas")
+    }));
+    let one = diff(&current, &graph_from(vec![worker(1), volume]));
+    assert!(
+        !one.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("replicas"))
+    );
 }

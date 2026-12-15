@@ -9,12 +9,15 @@ pub(crate) mod install;
 mod lifecycle;
 pub(crate) mod params;
 mod proxy;
+mod sandbox_tools;
 #[cfg(not(windows))]
 pub(crate) mod through_dev;
 mod tools;
 use handler::RailwayMcp;
 
 /// Connects AI agents to Railway's MCP server, or installs the MCP config into AI coding tools.
+///
+/// Signed in, it also serves local tools that run commands in, read and edit a sandbox directly (exec-in-sandbox, read-in-sandbox, edit-in-sandbox).
 #[derive(Parser)]
 pub struct Args {
     #[clap(subcommand)]

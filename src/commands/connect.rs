@@ -6,6 +6,9 @@ use tokio::process::Command;
 use url::Url;
 use which::which;
 
+use crate::commands::database::credentials::{
+    Consent, Database, NO_READ_ONLY_CREDENTIAL, ReadOnlyCredential, add_read_only_credential,
+};
 use crate::commands::ssh::{
     PortForward, ensure_ssh_key, get_service_instance_id, spawn_native_ssh_forward,
 };
@@ -24,7 +27,7 @@ use super::*;
 /// Connect to a database's shell (psql for Postgres, mongosh for MongoDB, etc.)
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway connect postgres\n  railway connect redis --environment production\n  railway connect postgres --tunnel-only\n\nAutomation notes:\n  Non-interactive runs must pass the database service name.\n  The local database client must be installed before connecting.\n  --tunnel-only skips the client and just opens the tunnel, for pointing\n  external tools (TablePlus, DBeaver, pgAdmin, ...) at a private database."
+    after_help = "Examples:\n\n  railway connect postgres\n  railway connect redis --environment production\n  railway connect postgres --tunnel-only\n  railway connect postgres --read-only\n\nAutomation notes:\n  Non-interactive runs must pass the database service name.\n  --read-only on a database without the read-only credential offers to add\n  it, which restarts the database once; non-interactive runs pass --yes.\n  The local database client must be installed before connecting.\n  --tunnel-only skips the client and just opens the tunnel, for pointing\n  external tools (TablePlus, DBeaver, pgAdmin, ...) at a private database."
 )]
 pub struct Args {
     /// The name of the database to connect to
@@ -57,6 +60,22 @@ pub struct Args {
     /// Local port to bind for the SSH tunnel (defaults to an ephemeral port).
     #[clap(short = 'P', long)]
     port: Option<u16>,
+
+    /// Connect with the database's read-only credential, which can read every
+    /// table and change nothing. PostgreSQL only for now. A database without
+    /// the credential is offered one, and the connection opens once the
+    /// database is back.
+    #[clap(long)]
+    read_only: bool,
+
+    /// Add the read-only credential without asking when the database has
+    /// none. Restarts the database once.
+    #[clap(short = 'y', long = "yes", requires = "read_only")]
+    yes: bool,
+
+    /// 2FA code for verification when adding the read-only credential
+    #[clap(long = "2fa-code", requires = "read_only")]
+    two_factor_code: Option<String>,
 }
 
 impl Display for ProjectProjectServicesEdgesNode {
@@ -122,7 +141,7 @@ pub async fn command(args: Args) -> Result<()> {
     let variables = get_service_variables(
         &client,
         &configs,
-        project_id,
+        project_id.clone(),
         environment_id.clone(),
         service_id.clone(),
     )
@@ -152,6 +171,44 @@ pub async fn command(args: Args) -> Result<()> {
             })
     };
     if let Some(db_type) = database_type {
+        // A database that was just given the credential sets the user up a
+        // moment after it starts accepting connections.
+        let mut settle = false;
+        let variables = if args.read_only {
+            let variables = if lacks_read_only_credential(&db_type, &variables) {
+                let database = Database {
+                    client: &client,
+                    configs: &configs,
+                    project_id: &project_id,
+                    environment_id: &environment_id,
+                    service_id: &service_id,
+                    database_type: "postgres",
+                };
+                let consent = Consent {
+                    yes: args.yes,
+                    two_factor_code: args.two_factor_code.clone(),
+                };
+                if !add_read_only_credential(&database, consent).await? {
+                    println!("No read-only credential added.");
+                    return Ok(());
+                }
+                settle = true;
+                get_service_variables(
+                    &client,
+                    &configs,
+                    project_id.clone(),
+                    environment_id.clone(),
+                    service_id.clone(),
+                )
+                .await?
+            } else {
+                variables
+            };
+            read_only_variables(&db_type, variables)?
+        } else {
+            variables
+        };
+
         let use_ssh = if args.no_ssh {
             false
         } else {
@@ -181,6 +238,7 @@ pub async fn command(args: Args) -> Result<()> {
                 &environment_id,
                 &service_id,
                 args.port,
+                settle,
             )
             .await?;
         } else {
@@ -190,6 +248,9 @@ pub async fn command(args: Args) -> Result<()> {
                 bail!("{} must be installed to continue", cmd_name);
             }
 
+            if settle {
+                wait_for_login(&cmd_name, &cmd_args, &cmd_envs).await;
+            }
             Command::new(cmd_name.as_str())
                 .args(cmd_args)
                 .envs(cmd_envs)
@@ -258,6 +319,107 @@ fn connection_url_keys(database_type: &DatabaseType) -> (&'static str, &'static 
     }
 }
 
+/// Whether `--read-only` meets a database that could have the credential and
+/// has none: the case it offers to add it in. Another engine is refused by
+/// [`read_only_variables`] instead.
+fn lacks_read_only_credential(
+    database_type: &DatabaseType,
+    variables: &BTreeMap<String, String>,
+) -> bool {
+    has_read_only_credential(database_type)
+        && ReadOnlyCredential::from_variables(variables).is_none()
+}
+
+/// The arguments that make a client log in, run one statement and exit, on
+/// the engine the read-only credential exists for.
+fn login_probe_args(cmd_name: &str, cmd_args: &[String]) -> Option<Vec<String>> {
+    (cmd_name == "psql").then(|| {
+        cmd_args
+            .iter()
+            .cloned()
+            .chain(["-Atqc".to_string(), "select 1".to_string()])
+            .collect()
+    })
+}
+
+/// Waits, for a short while, until the client can log in: a database that
+/// was just given the read-only credential sets the user up a moment after
+/// it starts. Gives up quietly, so the client itself reports what is wrong.
+async fn wait_for_login(cmd_name: &str, cmd_args: &[String], cmd_envs: &[(String, String)]) {
+    let Some(probe_args) = login_probe_args(cmd_name, cmd_args) else {
+        return;
+    };
+    for _ in 0..LOGIN_PROBE_ATTEMPTS {
+        let logged_in = Command::new(cmd_name)
+            .args(&probe_args)
+            .envs(cmd_envs.iter().cloned())
+            .env("PGCONNECT_TIMEOUT", "5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if logged_in {
+            return;
+        }
+        tokio::time::sleep(LOGIN_PROBE_PAUSE).await;
+    }
+}
+
+const LOGIN_PROBE_ATTEMPTS: u32 = 30;
+const LOGIN_PROBE_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The engines that have a read-only credential: PostgreSQL only so far.
+fn has_read_only_credential(database_type: &DatabaseType) -> bool {
+    match database_type {
+        DatabaseType::PostgreSQL => true,
+        DatabaseType::Redis | DatabaseType::MongoDB | DatabaseType::MySQL => false,
+    }
+}
+
+/// The variables `connect` reads when asked for the read-only credential: its
+/// URLs take the place of the database's own, so the public proxy, the SSH
+/// tunnel and `--tunnel-only` all log in with it, in the same order of
+/// preference. No URL of the database's own is left in place: a database
+/// without a read-only public URL is reached over SSH, never as the read and
+/// write user.
+fn read_only_variables(
+    database_type: &DatabaseType,
+    mut variables: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    if !has_read_only_credential(database_type) {
+        bail!("The read-only credential is available for PostgreSQL only for now.");
+    }
+    let Some(credential) = ReadOnlyCredential::from_variables(&variables) else {
+        bail!(NO_READ_ONLY_CREDENTIAL);
+    };
+    // The URLs are read under the names the credential was found under.
+    let read_only_public_key = credential.variables().database_public_url;
+    let read_only_private_key = credential.variables().database_url;
+    if !variables.contains_key(read_only_public_key)
+        && !variables.contains_key(read_only_private_key)
+    {
+        return Err(
+            RailwayError::ConnectionVariableNotFound(read_only_private_key.to_string()).into(),
+        );
+    }
+
+    let (public_key, private_key) = connection_url_keys(database_type);
+    for (key, read_only_key) in [
+        (public_key, read_only_public_key),
+        (private_key, read_only_private_key),
+    ] {
+        match variables.remove(read_only_key) {
+            Some(url) => variables.insert(key.to_string(), url),
+            None => variables.remove(key),
+        };
+    }
+
+    Ok(variables)
+}
+
 fn default_remote_port(database_type: &DatabaseType) -> u16 {
     match database_type {
         DatabaseType::PostgreSQL => 5432,
@@ -279,6 +441,7 @@ async fn run_ssh_connect(
     environment_id: &str,
     service_id: &str,
     requested_port: Option<u16>,
+    settle: bool,
 ) -> Result<()> {
     let local_port = match requested_port {
         Some(port) => port,
@@ -314,6 +477,9 @@ async fn run_ssh_connect(
         }],
     )?;
 
+    if settle {
+        wait_for_login(&cmd_name, &cmd_args, &cmd_envs).await;
+    }
     Command::new(cmd_name.as_str())
         .args(cmd_args)
         .envs(cmd_envs)
@@ -651,6 +817,200 @@ mod test {
             "postgresql://postgres:secret@monorail.proxy.rlwy.net:55555/railway".to_string(),
         );
         assert!(has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+    }
+
+    fn postgres_variables(read_only: &[(&str, &str)]) -> BTreeMap<String, String> {
+        [
+            (
+                "DATABASE_PUBLIC_URL",
+                "postgresql://postgres:own@monorail.proxy.rlwy.net:55555/railway",
+            ),
+            (
+                "DATABASE_URL",
+                "postgresql://postgres:own@db.railway.internal:5432/railway",
+            ),
+        ]
+        .iter()
+        .chain(read_only)
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn the_read_only_credential_exists_for_postgres_only() {
+        assert!(has_read_only_credential(&DatabaseType::PostgreSQL));
+        for database_type in [
+            DatabaseType::Redis,
+            DatabaseType::MongoDB,
+            DatabaseType::MySQL,
+        ] {
+            assert!(!has_read_only_credential(&database_type));
+            assert_eq!(
+                read_only_variables(&database_type, BTreeMap::new())
+                    .unwrap_err()
+                    .to_string(),
+                "The read-only credential is available for PostgreSQL only for now."
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_prefers_the_public_url_as_the_own_credential_does() {
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READONLY_POSTGRES_PASSWORD", "s3cr3t"),
+                (
+                    "READONLY_DATABASE_PUBLIC_URL",
+                    "postgresql://railway_readonly:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
+                ),
+                (
+                    "READONLY_DATABASE_URL",
+                    "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        assert!(has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+        let (cmd, args, envs) = get_connect_command(&DatabaseType::PostgreSQL, &variables).unwrap();
+        assert_eq!(cmd, "psql");
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@monorail.proxy.rlwy.net:55555/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+
+        // --ssh and --tunnel-only read the private URL first, as they do for
+        // the database's own credential.
+        let (_cmd, args, envs, remote_port) =
+            get_ssh_connect_command(&DatabaseType::PostgreSQL, &variables, 49152).unwrap();
+        assert_eq!(remote_port, 5432);
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@127.0.0.1:49152/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
+    fn read_only_connects_with_a_credential_under_the_earlier_variable_names() {
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READ_ONLY_PASSWORD", "s3cr3t"),
+                (
+                    "READ_ONLY_DATABASE_PUBLIC_URL",
+                    "postgresql://railway_readonly:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let (_cmd, args, envs) =
+            get_connect_command(&DatabaseType::PostgreSQL, &variables).unwrap();
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@monorail.proxy.rlwy.net:55555/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
+    fn read_only_without_a_public_url_never_falls_back_to_the_own_credential() {
+        // The database has a public proxy, but the read-only credential has
+        // no public URL: the connection goes over SSH as the read-only user.
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READONLY_POSTGRES_PASSWORD", "s3cr3t"),
+                (
+                    "READONLY_DATABASE_URL",
+                    "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+                ),
+            ]),
+        )
+        .unwrap();
+
+        assert!(!has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+        assert!(
+            !variables
+                .values()
+                .any(|value| value.contains("postgres:own"))
+        );
+        let (_cmd, args, envs, _remote_port) =
+            get_ssh_connect_command(&DatabaseType::PostgreSQL, &variables, 49152).unwrap();
+        assert_eq!(
+            args,
+            vec!["postgresql://railway_readonly@127.0.0.1:49152/railway".to_string()]
+        );
+        assert_eq!(envs, vec![("PGPASSWORD".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
+    fn read_only_offers_the_credential_to_a_postgres_without_it() {
+        let without = postgres_variables(&[]);
+        assert!(lacks_read_only_credential(
+            &DatabaseType::PostgreSQL,
+            &without
+        ));
+        assert!(!lacks_read_only_credential(
+            &DatabaseType::PostgreSQL,
+            &postgres_variables(&[("READONLY_POSTGRES_PASSWORD", "s3cr3t")])
+        ));
+        // Engines without the credential are refused, never offered one.
+        for database_type in [
+            DatabaseType::MySQL,
+            DatabaseType::Redis,
+            DatabaseType::MongoDB,
+        ] {
+            assert!(!lacks_read_only_credential(
+                &database_type,
+                &BTreeMap::new()
+            ));
+        }
+
+        let add = Args::try_parse_from(["connect", "db", "--read-only", "--yes"]).unwrap();
+        assert!(add.read_only && add.yes);
+        assert!(Args::try_parse_from(["connect", "db", "--yes"]).is_err());
+        assert!(Args::try_parse_from(["connect", "db", "--2fa-code", "123456"]).is_err());
+    }
+
+    #[test]
+    fn the_login_probe_runs_one_statement_and_only_through_psql() {
+        let args = vec!["postgresql://railway_readonly@host:5432/railway".to_string()];
+        assert_eq!(
+            login_probe_args("psql", &args),
+            Some(vec![
+                "postgresql://railway_readonly@host:5432/railway".to_string(),
+                "-Atqc".to_string(),
+                "select 1".to_string(),
+            ])
+        );
+        assert_eq!(login_probe_args("mongosh", &args), None);
+    }
+
+    #[test]
+    fn read_only_on_a_database_without_the_credential_never_connects() {
+        // Where nobody added it, by answering no or by having nobody to ask.
+        let error = read_only_variables(&DatabaseType::PostgreSQL, postgres_variables(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no read-only credential"));
+        assert!(error.contains("--yes"));
+
+        // The password without either URL: the variable that is missing is named.
+        let error = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[("READONLY_POSTGRES_PASSWORD", "s3cr3t")]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            RailwayError::ConnectionVariableNotFound("READONLY_DATABASE_URL".to_string())
+                .to_string()
+        );
     }
 
     #[test]

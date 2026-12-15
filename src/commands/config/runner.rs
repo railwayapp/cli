@@ -329,7 +329,7 @@ pub(super) async fn run_command(args: Args) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&output)?);
         if !output.ok {
-            bail!(runner_diagnostics_message(&output));
+            bail!(runner_diagnostics_message(&output, false));
         }
         maybe_detailed_exit(&args, command, &output);
         return Ok(());
@@ -337,7 +337,7 @@ pub(super) async fn run_command(args: Args) -> Result<()> {
 
     print_response_with_options(&output, args.verbose);
     if !output.ok {
-        bail!(runner_diagnostics_message(&output));
+        bail!(runner_diagnostics_message(&output, true));
     }
 
     maybe_detailed_exit(&args, command, &output);
@@ -392,7 +392,7 @@ async fn preview_before_apply(
         if !args.json {
             print_response_with_options_and_next(&preview, args.verbose, false);
         }
-        bail!(runner_diagnostics_message(&preview));
+        bail!(runner_diagnostics_message(&preview, !args.json));
     }
 
     Ok(preview)
@@ -954,27 +954,36 @@ fn runner_done_message(command: &str) -> &'static str {
     }
 }
 
-fn runner_diagnostics_message(response: &RunnerResponse) -> String {
+/// The error the command exits with. It lists the diagnostics only when nothing
+/// has printed them (`--json`), so a reason is never shown twice.
+fn runner_diagnostics_message(response: &RunnerResponse, already_printed: bool) -> String {
     let diagnostics = response
         .diagnostics
         .iter()
-        .map(|diagnostic| {
-            if diagnostic.path.is_empty() {
-                diagnostic.message.clone()
-            } else {
-                format!("{}: {}", diagnostic.path, diagnostic.message)
-            }
-        })
+        .map(diagnostic_line)
         .collect::<Vec<_>>();
 
     if diagnostics.is_empty() {
         return "Railway configuration could not be processed. Run again with --verbose for more details.".into();
+    }
+    if already_printed {
+        return "Railway configuration could not be processed.".into();
     }
 
     format!(
         "Railway configuration could not be processed:\n{}",
         diagnostics.join("\n")
     )
+}
+
+/// A diagnostic as printed after its "Error" or "Warning" label, which
+/// already says the severity.
+fn diagnostic_line(diagnostic: &Diagnostic) -> String {
+    if diagnostic.path.is_empty() {
+        diagnostic.message.clone()
+    } else {
+        format!("{}: {}", diagnostic.path, diagnostic.message)
+    }
 }
 
 pub(super) fn print_response_with_options(response: &RunnerResponse, verbose: bool) {
@@ -1019,14 +1028,7 @@ pub(super) fn print_response_with_options_and_next(
     println!();
 
     for diagnostic in &response.diagnostics {
-        let text = if diagnostic.path.is_empty() {
-            format!("{}: {}", diagnostic.severity, diagnostic.message)
-        } else {
-            format!(
-                "{}: {}: {}",
-                diagnostic.severity, diagnostic.path, diagnostic.message
-            )
-        };
+        let text = diagnostic_line(diagnostic);
         if diagnostic.severity == "error" {
             println!("{} {}", "Error".red().bold(), text.red());
         } else {
@@ -1223,6 +1225,51 @@ fn marker_for_change(change: &Change) -> colored::ColoredString {
         }
         Some("resource.delete") | Some("variable.delete") => "-".red().bold(),
         _ => "~".yellow().bold(),
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_text_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn failed(diagnostics: Value) -> RunnerResponse {
+        serde_json::from_value(json!({
+            "ok": false,
+            "command": "plan",
+            "file": ".railway/railway.ts",
+            "diagnostics": diagnostics,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_diagnostic_line_does_not_repeat_the_severity_its_label_says() {
+        let response = failed(json!([
+            { "severity": "error", "path": "resources.database.db.volume", "message": "No." },
+            { "severity": "warning", "path": "", "message": "Careful." }
+        ]));
+        assert_eq!(
+            diagnostic_line(&response.diagnostics[0]),
+            "resources.database.db.volume: No."
+        );
+        assert_eq!(diagnostic_line(&response.diagnostics[1]), "Careful.");
+    }
+
+    #[test]
+    fn the_exit_error_lists_the_reasons_only_when_nothing_printed_them() {
+        let response = failed(json!([
+            { "severity": "error", "path": "resources.database.db.volume", "message": "No." }
+        ]));
+        assert_eq!(
+            runner_diagnostics_message(&response, true),
+            "Railway configuration could not be processed."
+        );
+        assert_eq!(
+            runner_diagnostics_message(&response, false),
+            "Railway configuration could not be processed:\nresources.database.db.volume: No."
+        );
+        assert!(runner_diagnostics_message(&failed(json!([])), true).contains("--verbose"));
     }
 }
 

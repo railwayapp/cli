@@ -22,7 +22,7 @@ use std::{collections::BTreeMap, fmt::Display};
 /// Manage project buckets
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway bucket list --json\n  railway bucket create uploads --region sjc --json\n  railway bucket info --bucket uploads --json\n  railway bucket credentials --bucket uploads --json\n  railway bucket rename --bucket uploads --name assets --json\n  railway bucket delete --bucket assets --yes --json\n\nAliases:\n  list: ls\n  create: add, new\n  delete: remove, rm\n  info: show, get\n  credentials: creds\n  rename: mv\n\nAutomation notes:\n  `railway bucket credentials` prints access keys and secret keys. Avoid sharing command output."
+    after_help = "Examples:\n\n  railway bucket list --json\n  railway bucket create uploads --region sjc --json\n  railway bucket info --bucket uploads --json\n  railway bucket credentials --bucket uploads --json\n  railway bucket credentials --bucket uploads --read-only --json\n  railway bucket rename --bucket uploads --name assets --json\n  railway bucket delete --bucket assets --yes --json\n\nAliases:\n  list: ls\n  create: add, new\n  delete: remove, rm\n  info: show, get\n  credentials: creds\n  rename: mv\n\nAutomation notes:\n  `railway bucket credentials` prints access keys and secret keys. Avoid sharing command output."
 )]
 pub struct Args {
     #[clap(subcommand)]
@@ -85,6 +85,10 @@ struct CredentialsArgs {
     /// Reset S3 credentials and redeploy the services that reference the bucket
     #[clap(long)]
     reset: bool,
+
+    /// Use the read-only credentials, which cannot write or delete. With --reset, create or regenerate them.
+    #[clap(long)]
+    read_only: bool,
 
     /// Skip confirmation dialog when resetting credentials
     #[clap(short = 'y', long = "yes", requires = "reset")]
@@ -222,6 +226,52 @@ struct BucketInfo {
 }
 
 const ACCESS_SUSPENDED_EXPLANATION: &str = "Every request to this bucket is refused. That happens when a subscription is cancelled or unpaid, a hard usage limit is reached, or trial or plan credit runs out. Access returns when the workspace is active again.";
+
+/// What `bucket credentials --reset` is about to do. The read-only
+/// credentials are optional: a reset on a bucket without them creates them,
+/// and then no key stops working and nothing redeploys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialsReset {
+    Own,
+    ReadOnly,
+    CreateReadOnly,
+}
+
+impl CredentialsReset {
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::Own => {
+                "This will invalidate existing credentials and redeploy the services that reference this bucket. Continue?"
+            }
+            Self::ReadOnly => {
+                "This will invalidate the existing read-only credentials and redeploy the services that reference them. The bucket's read and write credentials stay as they are. Continue?"
+            }
+            Self::CreateReadOnly => {
+                "This will add read-only credentials to this bucket in every environment. The bucket's read and write credentials stay as they are. Continue?"
+            }
+        }
+    }
+
+    /// The lines printed once the reset is done.
+    fn done_lines(self, bucket_name: &str) -> Vec<String> {
+        match self {
+            Self::Own => vec![
+                format!("Credentials reset for {bucket_name}"),
+                "Services that reference this bucket are redeploying with the new credentials."
+                    .to_string(),
+            ],
+            Self::ReadOnly => vec![
+                format!("Read-only credentials reset for {bucket_name}"),
+                "Services that reference the read-only credentials are redeploying with the new ones."
+                    .to_string(),
+            ],
+            Self::CreateReadOnly => vec![
+                format!("Read-only credentials created for {bucket_name}"),
+                "Run `railway bucket credentials --read-only` to see them.".to_string(),
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BucketPatchMode {
@@ -506,13 +556,21 @@ async fn credentials(
     let bucket = select_bucket(context, bucket)?;
 
     if args.reset {
+        let reset = if !args.read_only {
+            CredentialsReset::Own
+        } else if fetch_bucket_credentials(context, &bucket.id, true)
+            .await?
+            .is_some()
+        {
+            CredentialsReset::ReadOnly
+        } else {
+            CredentialsReset::CreateReadOnly
+        };
+
         let confirmed = if args.yes {
             true
         } else if context.is_terminal {
-            prompt_confirm_with_default(
-                "This will invalidate existing credentials and redeploy the services that reference this bucket. Continue?",
-                false,
-            )?
+            prompt_confirm_with_default(reset.prompt(), false)?
         } else {
             bail!(
                 "Cannot prompt for confirmation in non-interactive mode. Use --yes to skip confirmation."
@@ -541,6 +599,7 @@ async fn credentials(
                 project_id: context.project.id.clone(),
                 environment_id: context.environment.id.clone(),
                 bucket_id: bucket.id.clone(),
+                read_only: args.read_only.then_some(true),
                 // A service that references the bucket keeps the revoked key
                 // until it is redeployed, so the reset redeploys them, as the
                 // dashboard does.
@@ -561,16 +620,22 @@ async fn credentials(
         if args.json {
             print_credentials_json(&credentials)?;
         } else {
-            println!("Credentials reset for {}", bucket.name);
-            println!(
-                "Services that reference this bucket are redeploying with the new credentials."
-            );
+            for line in reset.done_lines(&bucket.name) {
+                println!("{line}");
+            }
         }
 
         return Ok(());
     }
 
-    let credentials = fetch_bucket_credentials(context, &bucket.id).await?;
+    let Some(credentials) = fetch_bucket_credentials(context, &bucket.id, args.read_only).await?
+    else {
+        bail!(if args.read_only {
+            "This bucket has no read-only credentials. `railway bucket credentials --read-only --reset` creates them."
+        } else {
+            "No S3-compatible credentials were returned for this bucket."
+        });
+    };
 
     // On stderr, so the credentials on stdout stay as scripts expect them.
     if is_access_suspended(context, &bucket.id).await {
@@ -651,10 +716,14 @@ async fn rename(context: &CommandContext, bucket: Option<String>, args: RenameAr
     Ok(())
 }
 
+/// The bucket's credentials, or its read-only ones with `read_only`. None
+/// when the API returns no set, as it does for a bucket without read-only
+/// credentials.
 async fn fetch_bucket_credentials(
     context: &CommandContext,
     bucket_id: &str,
-) -> Result<BucketCredentials> {
+    read_only: bool,
+) -> Result<Option<BucketCredentials>> {
     let response = post_graphql::<queries::BucketS3Credentials, _>(
         &context.client,
         context.configs.get_backboard(),
@@ -662,27 +731,28 @@ async fn fetch_bucket_credentials(
             project_id: context.project.id.clone(),
             environment_id: context.environment.id.clone(),
             bucket_id: bucket_id.to_string(),
+            read_only: read_only.then_some(true),
         },
     )
     .await?;
 
     let mut credentials = response.bucket_s3_credentials.into_iter();
     let Some(first) = credentials.next() else {
-        bail!("No S3-compatible credentials were returned for this bucket.");
+        return Ok(None);
     };
 
     if credentials.next().is_some() {
         bail!("Expected a single S3-compatible credential set for this bucket.");
     }
 
-    Ok(BucketCredentials {
+    Ok(Some(BucketCredentials {
         endpoint: first.endpoint,
         access_key_id: first.access_key_id,
         secret_access_key: first.secret_access_key,
         bucket_name: first.bucket_name,
         region: first.region,
         url_style: first.url_style,
-    })
+    }))
 }
 
 fn select_bucket(context: &CommandContext, bucket: Option<String>) -> Result<BucketRecord> {
@@ -887,6 +957,79 @@ mod tests {
             object_count: 9,
             access_suspended,
         }
+    }
+
+    fn credentials_args(argv: &[&str]) -> Result<CredentialsArgs, clap::Error> {
+        Args::try_parse_from(["bucket", "credentials"].iter().chain(argv)).map(|args| {
+            match args.command {
+                Commands::Credentials(sub) => sub,
+                _ => unreachable!("parsed a credentials command"),
+            }
+        })
+    }
+
+    #[test]
+    fn read_only_works_alone_and_with_the_reset_flags() {
+        let show = credentials_args(&["--read-only", "--json"]).unwrap();
+        assert!(show.read_only && !show.reset && show.json);
+
+        let reset =
+            credentials_args(&["--read-only", "--reset", "--yes", "--2fa-code", "123456"]).unwrap();
+        assert!(reset.read_only && reset.reset && reset.yes);
+        assert_eq!(reset.two_factor_code.as_deref(), Some("123456"));
+
+        assert!(!credentials_args(&[]).unwrap().read_only);
+        assert!(credentials_args(&["--read-only", "--yes"]).is_err());
+    }
+
+    #[test]
+    fn a_reset_without_read_only_says_what_it_always_said() {
+        let reset = CredentialsReset::Own;
+
+        assert_eq!(
+            reset.prompt(),
+            "This will invalidate existing credentials and redeploy the services that reference this bucket. Continue?"
+        );
+        assert_eq!(
+            reset.done_lines("uploads"),
+            [
+                "Credentials reset for uploads",
+                "Services that reference this bucket are redeploying with the new credentials.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_only_reset_says_the_read_and_write_credentials_stay() {
+        for reset in [CredentialsReset::ReadOnly, CredentialsReset::CreateReadOnly] {
+            assert!(reset.prompt().contains("read-only credentials"));
+            assert!(
+                reset
+                    .prompt()
+                    .contains("read and write credentials stay as they are")
+            );
+            assert!(reset.done_lines("uploads")[0].starts_with("Read-only credentials "));
+            assert!(reset.done_lines("uploads")[0].ends_with(" for uploads"));
+        }
+    }
+
+    #[test]
+    fn creating_read_only_credentials_promises_no_invalidation_or_redeploy() {
+        let regenerate = CredentialsReset::ReadOnly;
+        assert!(regenerate.prompt().contains("invalidate"));
+        assert!(regenerate.prompt().contains("redeploy"));
+        assert!(regenerate.done_lines("uploads")[1].contains("redeploying"));
+
+        let create = CredentialsReset::CreateReadOnly;
+        let text = format!(
+            "{} {}",
+            create.prompt(),
+            create.done_lines("uploads").join(" ")
+        );
+        assert!(!text.contains("invalidate"));
+        assert!(!text.contains("redeploy"));
+        assert!(text.contains("every environment"));
+        assert!(text.contains("Read-only credentials created for uploads"));
     }
 
     #[test]

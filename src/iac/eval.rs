@@ -11,7 +11,8 @@ use crate::config::LinkedProject;
 
 use super::change_set::Diagnostic;
 use super::compiler::{
-    normalize_resource_env, project_definition_to_graph, unknown_field_diagnostics,
+    normalize_resource_env, project_definition_to_graph, refused_deploy_value_diagnostics,
+    unknown_field_diagnostics,
 };
 use super::graph::RailwayGraph;
 use super::partial::parse_partial_name;
@@ -141,8 +142,9 @@ pub fn evaluate_file_with_node(
         .or_else(|| payload.get("graph").cloned())
         .unwrap_or(payload.clone());
     let project = normalize_project(project);
-    let diagnostics = unknown_field_diagnostics(&project);
+    let mut diagnostics = unknown_field_diagnostics(&project);
     let graph = project_definition_to_graph(&project);
+    diagnostics.extend(refused_deploy_value_diagnostics(&graph));
     Ok(EvaluatedFile {
         file,
         graph,
