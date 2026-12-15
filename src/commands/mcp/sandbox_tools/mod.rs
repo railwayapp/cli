@@ -40,26 +40,48 @@ pub(crate) const READ_TOOL: &str = "read-in-sandbox";
 pub(crate) const EDIT_TOOL: &str = "edit-in-sandbox";
 pub(crate) const TOOL_NAMES: [&str; 3] = [EXEC_TOOL, READ_TOOL, EDIT_TOOL];
 
-/// The local tool definitions, as a `tools/list` result carries them.
-pub(crate) fn definitions() -> Vec<Value> {
-    vec![exec::definition(), read::definition(), edit::definition()]
+/// The local tool definitions, as a `tools/list` result carries them, worded
+/// for `tier`.
+pub(crate) fn definitions(tier: Tier) -> Vec<Value> {
+    vec![
+        exec::definition(),
+        read::definition(),
+        edit::definition(tier),
+    ]
 }
 
-/// Hosted tools that exist only behind the hosted sandbox gates. The hosted
-/// gates decide who sees the sandbox set, and the local tools follow them: with
-/// none of these in the hosted listing, no local tool is listed. Names the
-/// hosted server also serves without the gate (`create-sandbox`,
-/// `list-sandboxes`) say nothing and are not used.
-pub(crate) const HOSTED_SANDBOX_TOOLS: [&str; 2] = ["sandbox-status", "sandbox-fork"];
+/// The hosted tool the local tools are listed beside: `create-sandbox`, which
+/// the hosted server serves to every signed-in person, ungated. The local
+/// tools work on any sandbox, so with it in the hosted listing they are
+/// listed; without it (signed out, or an older server) they are not.
+pub(crate) const LISTED_WITH: &str = "create-sandbox";
+
+/// Hosted tools that exist only behind the hosted sandbox gates. They decide
+/// only how the local tools are worded (see [`Tier`]), never whether they are
+/// listed.
+pub(crate) const GATED_SANDBOX_TOOLS: [&str; 2] = ["sandbox-status", "sandbox-fork"];
+
+/// What the hosted listing offers this person, and so what the local tools'
+/// text may name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Tier {
+    /// Only the ungated hosted sandbox tools: no text names a gated tool or
+    /// the stack engine, which these sandboxes do not run.
+    #[default]
+    Open,
+    /// The gated hosted sandbox tools are listed too: the full text.
+    Gated,
+}
 
 /// What merging the local tools into one hosted listing did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Merged {
-    /// The local tools now listed (none when the hosted sandbox tools are
-    /// absent).
+    /// The local tools now listed (none when `create-sandbox` is absent).
     pub listed: Vec<&'static str>,
     /// Local tools left out because a hosted tool has the same name.
     pub shadowed: Vec<&'static str>,
+    /// How the listed tools are worded.
+    pub tier: Tier,
 }
 
 /// One hosted `tools/list`, read page by page. The gate is decided over every
@@ -92,13 +114,16 @@ impl Listing {
         }
         let hosted = std::mem::take(&mut self.hosted);
         let mut merged = Merged::default();
-        if !HOSTED_SANDBOX_TOOLS.iter().any(|g| hosted.contains(*g)) {
+        if !hosted.contains(LISTED_WITH) {
             return Some(merged);
+        }
+        if GATED_SANDBOX_TOOLS.iter().any(|g| hosted.contains(*g)) {
+            merged.tier = Tier::Gated;
         }
         let tools = msg
             .pointer_mut("/result/tools")
             .and_then(Value::as_array_mut)?;
-        for definition in definitions() {
+        for definition in definitions(merged.tier) {
             let name = definition["name"].as_str().unwrap_or_default();
             let Some(known) = TOOL_NAMES.iter().copied().find(|n| *n == name) else {
                 continue;
@@ -552,6 +577,8 @@ pub(crate) struct Ctx<'a, T: Tokens> {
     /// under it).
     pub roots: &'a std::sync::Mutex<HashMap<String, String>>,
     pub heartbeats: &'a Heartbeats,
+    /// How the last listing worded the tools; answers are worded the same.
+    pub tier: Tier,
 }
 
 fn token_error(e: anyhow::Error) -> ToolError {

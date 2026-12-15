@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use super::edit::Edit;
 use super::read::{READ_LIMIT, is_binary};
 use super::{
-    Ctx, READ_TOOL, Target, Tokens, ToolError, absolute, content_hash, next_call, short, success,
+    Ctx, READ_TOOL, Target, Tier, Tokens, ToolError, absolute, content_hash, next_call, short,
+    success,
 };
 use crate::controllers::sandbox_files::{FilesConnection, FilesError};
 use crate::controllers::shell_token::ShellScope;
@@ -408,11 +409,14 @@ pub(super) async fn edit<T: Tokens>(
     }
     conn.close().await;
     let n = edits.len();
+    let files = if n == 1 { "" } else { "s" };
     Ok(success(
-        format!(
-            "Edited {n} file{} directly (no engine runs here, so the change is not recorded and nothing reloads).",
-            if n == 1 { "" } else { "s" }
-        ),
+        match ctx.tier {
+            Tier::Gated => format!(
+                "Edited {n} file{files} directly (no engine runs here, so the change is not recorded and nothing reloads)."
+            ),
+            Tier::Open => format!("Edited {n} file{files}."),
+        },
         json!({ "sandbox": target.summary(), "engine": false, "applied": applied }),
     ))
 }

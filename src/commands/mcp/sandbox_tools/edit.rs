@@ -18,8 +18,8 @@ use rand::Rng;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Args, Ctx, EDIT_TOOL, EXEC_TOOL, READ_TOOL, TargetDefaults, Tokens, ToolError, check_path,
-    invalid, next_call, resolve_target, short, success, target_args,
+    Args, Ctx, EDIT_TOOL, EXEC_TOOL, READ_TOOL, TargetDefaults, Tier, Tokens, ToolError,
+    check_path, invalid, next_call, resolve_target, short, success, target_args,
 };
 use crate::controllers::sandbox_exec::{LineEvent, LineSession};
 use crate::controllers::shell_token::ShellScope;
@@ -36,7 +36,37 @@ const DEFAULT_WAIT_SECS: i64 = 0;
 pub(super) const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
 const LINE_WAIT: Duration = Duration::from_secs(30);
 
-pub(super) fn definition() -> Value {
+/// The full description, for a person the gated hosted sandbox tools are
+/// listed for.
+const GATED_DESCRIPTION: &str = "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
+    Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
+    Every edit is checked before any is written. With the stack engine running in the sandbox, the edits apply all or \
+    none and are recorded under `as`; without one they are written straight to the files and the answer says \
+    `engine: false` (`as`, `key` and `waitSec` then do nothing). Relative paths are under the sandbox's working \
+    directory. To run commands use exec-in-sandbox.";
+
+/// The description for everyone else: their sandboxes run no stack engine,
+/// so the edits are always written straight to the files.
+const OPEN_DESCRIPTION: &str = "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
+    Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
+    Every edit is checked before any is written, then the edits are written straight to the files. Relative paths are \
+    under the sandbox's working directory. To run commands use exec-in-sandbox.";
+
+/// `as`, `key` and `waitSec` where no engine records or reloads anything.
+const OPEN_UNUSED: &str = "Not used: edits are written straight to the files.";
+
+pub(super) fn definition(tier: Tier) -> Value {
+    let gated = tier == Tier::Gated;
+    let (description, caller, key, wait) = if gated {
+        (
+            GATED_DESCRIPTION,
+            "Your name, recorded with the change.",
+            "Repeat-safe key: the same key answers the first edit and never applies twice.",
+            "Wait up to this long for the change to go live (default 0).",
+        )
+    } else {
+        (OPEN_DESCRIPTION, OPEN_UNUSED, OPEN_UNUSED, OPEN_UNUSED)
+    };
     let edit = json!({
         "type": "object",
         "properties": {
@@ -55,21 +85,16 @@ pub(super) fn definition() -> Value {
     json!({
         "name": EDIT_TOOL,
         "title": "Edit files in a sandbox",
-        "description": "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
-    Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
-    Every edit is checked before any is written. With the stack engine running in the sandbox, the edits apply all or \
-    none and are recorded under `as`; without one they are written straight to the files and the answer says \
-    `engine: false` (`as`, `key` and `waitSec` then do nothing). Relative paths are under the sandbox's working \
-    directory. To run commands use exec-in-sandbox.",
+        "description": description,
         "inputSchema": {
             "type": "object",
             "properties": {
                 "sandbox": { "type": "string", "description": "The sandbox's id. Defaults to the active sandbox." },
                 "environmentId": { "type": "string", "description": "The sandbox's environment, when it is not known here." },
                 "edits": { "type": "array", "minItems": 1, "maxItems": 100, "items": edit },
-                "as": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,40}$", "description": "Your name, recorded with the change." },
-                "key": { "type": "string", "description": "Repeat-safe key: the same key answers the first edit and never applies twice." },
-                "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Wait up to this long for the change to go live (default 0)." }
+                "as": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,40}$", "description": caller },
+                "key": { "type": "string", "description": key },
+                "waitSec": { "type": "integer", "minimum": 0, "maximum": 50, "description": wait }
             },
             "required": ["edits"],
             "additionalProperties": false
@@ -459,6 +484,21 @@ fn engine_unavailable(why: &str) -> ToolError {
     .next(next_call(EXEC_TOOL, json!({}), "run_job"))
 }
 
+/// An error as `tier` may say it. Where the person has no gated sandbox tools
+/// their sandboxes run no stack engine, so a relay that never answered is
+/// told as the edit failing to start, with no engine named and no next step
+/// toward one.
+pub(super) fn worded_for(tier: Tier, error: ToolError) -> ToolError {
+    if tier == Tier::Gated || error.code != "engine_unavailable" {
+        return error;
+    }
+    ToolError {
+        message: "Could not start the edit in the sandbox.".into(),
+        next: Vec::new(),
+        ..error
+    }
+}
+
 /// Wait for the relay's answer to `id`, skipping other lines.
 async fn answer_to(
     session: &mut LineSession,
@@ -627,7 +667,7 @@ pub(super) async fn call<T: Tokens>(
             .map_err(super::unreachable_error)?;
         let result = edit_over(&mut session, &target, &mut parsed).await;
         session.finish(Duration::from_secs(2)).await;
-        match result? {
+        match result.map_err(|e| worded_for(ctx.tier, e))? {
             Through::Engine(answer) => Ok(answer),
             Through::Files { root } => {
                 super::direct::edit(ctx, &target, &root, &parsed.edits).await

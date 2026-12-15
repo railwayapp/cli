@@ -251,9 +251,11 @@ struct SessionMeta {
     /// can declare it. Cleared as each is sent.
     injected_ids: HashSet<String>,
     /// The last `tools/list` passed on carried the local sandbox tools (the
-    /// hosted sandbox tools were in it). Until then a call naming one is
+    /// hosted `create-sandbox` was in it). Until then a call naming one is
     /// forwarded like any other.
     local_tools_listed: bool,
+    /// How that listing worded the local tools; their answers match it.
+    local_tier: sandbox_tools::Tier,
     /// The hosted `tools/list` being read, page by page.
     listing: sandbox_tools::Listing,
 }
@@ -1100,8 +1102,8 @@ async fn relay_sse_event(state: &ProxyState, raw: &[u8], out: &Out, learn_tools:
 
 /// Pass on a `tools/list` answer: learn the hosted tools' parameters, then,
 /// on the listing's last page, append the local sandbox tools when the hosted
-/// listing carries the gated hosted sandbox tools (so the hosted gates decide
-/// who sees them).
+/// listing carries `create-sandbox` (every signed-in person), worded for
+/// whether it carries the gated hosted sandbox tools too.
 async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
     let Ok(mut parsed) = serde_json::from_str::<JsonValue>(payload) else {
         emit_json_line(payload, out);
@@ -1113,6 +1115,7 @@ async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
         // Decided on the listing's last page, over all its pages.
         if let Some(merged) = session.listing.page(&mut parsed) {
             session.local_tools_listed = !merged.listed.is_empty();
+            session.local_tier = merged.tier;
             for name in merged.shadowed {
                 eprintln!(
                     "railway mcp proxy: the hosted {name} tool is used in place of the local one"
@@ -1279,6 +1282,7 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         return;
     }
     let defaults = target_defaults(&*state.configs.lock().await);
+    let tier = state.session.lock().await.local_tier;
     let exec_endpoint = sandbox_exec::ws_exec_endpoint();
     let tokens = ProxyTokens(state);
     let ctx = sandbox_tools::Ctx {
@@ -1287,6 +1291,7 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         exec_endpoint,
         roots: &state.local.roots,
         heartbeats: &state.local.heartbeats,
+        tier,
     };
     let work = sandbox_tools::call(
         &ctx,
@@ -1895,10 +1900,11 @@ mod link_context_tests {
             "params": { "name": "exec-in-sandbox", "arguments": { "command": "ls" } }
         });
         let mut session = SessionMeta::default();
-        // Not listed (the hosted sandbox tools were absent): forwarded.
+        // Not listed (create-sandbox was absent): forwarded.
         assert_eq!(routes_locally(&session, &call), None);
 
         let mut listing = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [
+            { "name": "create-sandbox", "inputSchema": { "properties": {} } },
             { "name": "sandbox-fork", "inputSchema": { "properties": {} } }
         ] } });
         record_tool_params(&mut session, &listing);
@@ -2340,7 +2346,7 @@ mod session_health_tests {
     }
 
     #[tokio::test]
-    async fn a_listing_gains_the_local_tools_only_beside_the_hosted_sandbox_tools() {
+    async fn a_listing_gains_the_local_tools_only_beside_create_sandbox() {
         let dir = tempfile::tempdir().unwrap();
         let state = state("http://127.0.0.1:9".into(), dir.path());
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2364,10 +2370,30 @@ mod session_health_tests {
         assert_eq!(listed(&mut rx), vec!["list-services"]);
         assert!(!state.session.lock().await.local_tools_listed);
 
+        // The gated tools alone (no create-sandbox) add nothing.
         relay_listing(&state, &listing(&["list-services", "sandbox-fork"]), &tx).await;
+        assert_eq!(listed(&mut rx).len(), 2);
+        assert!(!state.session.lock().await.local_tools_listed);
+
+        // Master's ungated tools: listed, worded for them.
+        relay_listing(&state, &listing(&["list-services", "create-sandbox"]), &tx).await;
         assert_eq!(listed(&mut rx).len(), 5);
+        {
+            let session = state.session.lock().await;
+            assert!(session.local_tools_listed);
+            assert_eq!(session.local_tier, sandbox_tools::Tier::Open);
+        }
+
+        relay_listing(
+            &state,
+            &listing(&["list-services", "create-sandbox", "sandbox-fork"]),
+            &tx,
+        )
+        .await;
+        assert_eq!(listed(&mut rx).len(), 6);
         let session = state.session.lock().await;
         assert!(session.local_tools_listed);
+        assert_eq!(session.local_tier, sandbox_tools::Tier::Gated);
         // Only the hosted tools' parameters are learned.
         assert!(session.tool_params.contains_key("sandbox-fork"));
         assert!(!session.tool_params.contains_key("exec-in-sandbox"));

@@ -35,41 +35,162 @@ fn code_of(result: &Value) -> &str {
 
 // ---- listing ------------------------------------------------------------------------------------------------
 
-#[test]
-fn local_tools_are_listed_only_beside_the_hosted_sandbox_tools() {
-    // The hosted gates are closed for this person: no sandbox tools, so no
-    // local ones either.
-    let mut closed = listing(&["list-projects", "list-services"]);
-    let merged = merge_into_listing(&mut closed);
-    assert!(merged.listed.is_empty());
-    assert_eq!(names(&closed), vec!["list-projects", "list-services"]);
+/// What a first-time user must not be pointed at without the gated hosted
+/// tools: a gated tool, or the stack engine their sandboxes do not run.
+const GATED_WORDS: [&str; 10] = [
+    "sandbox-status",
+    "sandbox-check",
+    "sandbox-fork",
+    "sandbox-save",
+    "railway stack",
+    "stack up",
+    "stack exec",
+    "stack job",
+    "Railway file",
+    "engine",
+];
 
-    // Open: the local tools follow the hosted ones.
-    let mut open = listing(&["list-projects", "sandbox-fork"]);
+/// Every description in the local tools a listing carries: each tool's, and
+/// each input's at any depth.
+fn local_descriptions(msg: &Value) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    match (k.as_str(), v) {
+                        ("description", Value::String(s)) => out.push(s.clone()),
+                        _ => walk(v, out),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for tool in msg["result"]["tools"].as_array().unwrap() {
+        if TOOL_NAMES.contains(&tool["name"].as_str().unwrap()) {
+            let mut tool = tool.clone();
+            // The output's shape is not read as prose.
+            tool.as_object_mut().unwrap().remove("outputSchema");
+            walk(&tool, &mut out);
+        }
+    }
+    out
+}
+
+#[test]
+fn local_tools_are_listed_beside_create_sandbox() {
+    // Signed out, or a server without create-sandbox: nothing is added.
+    for hosted in [
+        &["list-projects", "list-services"][..],
+        &["list-projects", "sandbox-fork", "sandbox-status"][..],
+        &[][..],
+    ] {
+        let mut msg = listing(hosted);
+        let merged = merge_into_listing(&mut msg);
+        assert!(merged.listed.is_empty(), "{hosted:?}");
+        assert_eq!(names(&msg), hosted.to_vec());
+    }
+
+    // Master's ungated tools: the local tools follow create-sandbox.
+    let mut open = listing(&["list-projects", "create-sandbox", "list-sandboxes"]);
     let merged = merge_into_listing(&mut open);
     assert_eq!(merged.listed, TOOL_NAMES.to_vec());
+    assert_eq!(merged.tier, Tier::Open);
     assert_eq!(
         names(&open),
         vec![
             "list-projects",
-            "sandbox-fork",
+            "create-sandbox",
+            "list-sandboxes",
             EXEC_TOOL,
             READ_TOOL,
             EDIT_TOOL
         ]
     );
     // Each definition is a whole tool.
-    for tool in &open["result"]["tools"].as_array().unwrap()[2..] {
+    for tool in &open["result"]["tools"].as_array().unwrap()[3..] {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["description"].as_str().unwrap().len() > 40);
         assert!(tool["annotations"].is_object());
     }
 
-    // Names the hosted server also serves without the gate open nothing.
-    let mut ungated = listing(&["create-sandbox", "list-sandboxes", "sandbox-run"]);
-    assert!(merge_into_listing(&mut ungated).listed.is_empty());
-    let mut via_status = listing(&["sandbox-status"]);
-    assert_eq!(merge_into_listing(&mut via_status).listed.len(), 3);
+    // With the gated tools too, the same tools.
+    for gate in ["sandbox-fork", "sandbox-status"] {
+        let mut gated = listing(&["create-sandbox", gate]);
+        let merged = merge_into_listing(&mut gated);
+        assert_eq!(merged.listed, TOOL_NAMES.to_vec());
+        assert_eq!(merged.tier, Tier::Gated);
+    }
+}
+
+#[test]
+fn without_the_gated_tools_no_description_names_them_or_the_engine() {
+    let mut open = listing(&["create-sandbox", "list-sandboxes"]);
+    merge_into_listing(&mut open);
+    let said = local_descriptions(&open);
+    assert!(said.len() > 20, "{said:?}");
+    for text in &said {
+        for word in GATED_WORDS {
+            assert!(!text.contains(word), "{word:?} in {text:?}");
+        }
+    }
+    // The inputs are the same whichever text is shown.
+    let mut gated = listing(&["create-sandbox", "sandbox-fork"]);
+    merge_into_listing(&mut gated);
+    for i in 2..5 {
+        let keys = |msg: &Value| {
+            let mut keys: Vec<String> = msg["result"]["tools"][i]["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&open), keys(&gated));
+    }
+}
+
+#[test]
+fn with_the_gated_tools_the_full_text_is_unchanged() {
+    let mut gated = listing(&["create-sandbox", "sandbox-status"]);
+    assert_eq!(merge_into_listing(&mut gated).tier, Tier::Gated);
+    let edit = &gated["result"]["tools"][4];
+    assert_eq!(edit["name"], EDIT_TOOL);
+    assert_eq!(
+        edit["description"],
+        "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
+Overwriting or deleting an existing file needs its hash from read-in-sandbox; a replace needs only its old string. \
+Every edit is checked before any is written. With the stack engine running in the sandbox, the edits apply all or \
+none and are recorded under `as`; without one they are written straight to the files and the answer says \
+`engine: false` (`as`, `key` and `waitSec` then do nothing). Relative paths are under the sandbox's working \
+directory. To run commands use exec-in-sandbox."
+    );
+    let input = &edit["inputSchema"]["properties"];
+    assert_eq!(
+        input["as"]["description"],
+        "Your name, recorded with the change."
+    );
+    assert_eq!(
+        input["key"]["description"],
+        "Repeat-safe key: the same key answers the first edit and never applies twice."
+    );
+    assert_eq!(
+        input["waitSec"]["description"],
+        "Wait up to this long for the change to go live (default 0)."
+    );
+    // exec and read read the same for everyone.
+    let mut open = listing(&["create-sandbox"]);
+    merge_into_listing(&mut open);
+    for i in 0..2 {
+        assert_eq!(
+            open["result"]["tools"][1 + i],
+            gated["result"]["tools"][2 + i]
+        );
+    }
 }
 
 #[test]
@@ -83,9 +204,9 @@ fn a_paged_listing_is_gated_over_all_its_pages_and_merged_once() {
     };
     // The gated tool is on the first page; the local tools go on the last.
     let mut pages = Listing::default();
-    let mut first = page(&["sandbox-fork", "list-projects"], Some("p2"));
+    let mut first = page(&["create-sandbox", "list-projects"], Some("p2"));
     assert_eq!(pages.page(&mut first), None);
-    assert_eq!(names(&first), vec!["sandbox-fork", "list-projects"]);
+    assert_eq!(names(&first), vec!["create-sandbox", "list-projects"]);
     let mut last = page(&["list-services", EDIT_TOOL], None);
     let merged = pages.page(&mut last).unwrap();
     assert_eq!(merged.listed, vec![EXEC_TOOL, READ_TOOL]);
@@ -96,7 +217,7 @@ fn a_paged_listing_is_gated_over_all_its_pages_and_merged_once() {
         vec!["list-services", EDIT_TOOL, EXEC_TOOL, READ_TOOL]
     );
 
-    // The next listing starts afresh: without the gated tool, nothing.
+    // The next listing starts afresh: without create-sandbox, nothing.
     let mut first = page(&["list-projects"], Some("p2"));
     assert_eq!(pages.page(&mut first), None);
     let mut last = page(&["list-services"], None);
@@ -105,7 +226,7 @@ fn a_paged_listing_is_gated_over_all_its_pages_and_merged_once() {
 
 #[test]
 fn a_hosted_tool_with_the_same_name_wins() {
-    let mut msg = listing(&["sandbox-status", READ_TOOL]);
+    let mut msg = listing(&["create-sandbox", READ_TOOL]);
     let merged = merge_into_listing(&mut msg);
     assert_eq!(merged.shadowed, vec![READ_TOOL]);
     assert_eq!(merged.listed, vec![EXEC_TOOL, EDIT_TOOL]);
@@ -941,7 +1062,18 @@ fn engine_refusals_become_codes() {
         &edits,
         &json!({ "status": 503, "reply": { "error": "no workspace daemon is running on this machine" } }),
     );
-    assert_eq!(none.unwrap_err().code, "engine_unavailable");
+    let none = none.unwrap_err();
+    assert_eq!(none.code, "engine_unavailable");
+    // Told as it is to a person with the gated tools; without them, no engine
+    // and no next step toward one.
+    assert_eq!(
+        edit::worded_for(Tier::Gated, none.clone()).message,
+        "No stack engine answers in this sandbox."
+    );
+    let open = edit::worded_for(Tier::Open, none.clone());
+    assert_eq!(open.message, "Could not start the edit in the sandbox.");
+    assert!(open.next.is_empty());
+    assert_eq!(open.code, none.code);
     let paused = edit::answer(&target, &edits, &json!({ "status": 423, "reply": { "ok": false, "code": "paused", "message": "paused for a snapshot" } }))
         .unwrap_err();
     assert_eq!(paused.code, "engine_refused");
@@ -1436,6 +1568,7 @@ mod protocol {
         exec_endpoint: String,
         defaults: TargetDefaults,
         heartbeats: Heartbeats,
+        tier: Tier,
     }
 
     impl Harness {
@@ -1457,6 +1590,7 @@ mod protocol {
                     ..TargetDefaults::default()
                 },
                 heartbeats: Heartbeats::default(),
+                tier: Tier::Gated,
             }
         }
 
@@ -1479,6 +1613,7 @@ mod protocol {
                 exec_endpoint: self.exec_endpoint.clone(),
                 roots: &self.roots,
                 heartbeats: &self.heartbeats,
+                tier: self.tier,
             };
             tokio::time::timeout(
                 Duration::from_secs(30),
@@ -1665,6 +1800,26 @@ mod protocol {
     }
 
     #[tokio::test]
+    async fn without_the_gated_tools_an_edit_answer_names_no_engine() {
+        let mut h = Harness::new().await;
+        h.tier = Tier::Open;
+        h.seen.engine.store(false, Ordering::SeqCst);
+        let result = h
+            .call(
+                EDIT_TOOL,
+                json!({ "edits": [{ "path": "src/a.ts", "oldString": "two", "newString": "2" }] }),
+            )
+            .await;
+        assert_eq!(result.get("isError"), None, "{result}");
+        assert_eq!(result["content"][0]["text"], "Edited 1 file.");
+        assert_eq!(result["structuredContent"]["engine"], false);
+        assert_eq!(
+            h.seen.files.lock().unwrap()["/work/app/src/a.ts"],
+            b"one\n2\nthree\n"
+        );
+    }
+
+    #[tokio::test]
     async fn without_an_engine_edits_go_to_the_files_checked_first() {
         let h = Harness::new().await;
         h.seen.engine.store(false, Ordering::SeqCst);
@@ -1715,6 +1870,10 @@ mod protocol {
         assert_eq!(result.get("isError"), None, "{result}");
         let out = &result["structuredContent"];
         assert_eq!(out["engine"], false);
+        assert_eq!(
+            result["content"][0]["text"],
+            "Edited 3 files directly (no engine runs here, so the change is not recorded and nothing reloads)."
+        );
         assert_eq!(
             out["applied"],
             json!([
