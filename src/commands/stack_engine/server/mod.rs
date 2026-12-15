@@ -44,11 +44,16 @@ use base::paths::{Paths, live_socket};
 /// directory's project in containers, makes each edit live, and answers requests from
 /// Railway's tools on a local socket until it is stopped. Run it in the directory of a
 /// project (a git checkout); it needs Docker. It calls no Railway API.
+// A flag given twice counts once (the last value wins): the prepare-to-stop script carries the engine's flags, and a
+// host may add some of the same when it runs the script.
 #[derive(Debug, Parser)]
-#[clap(after_help = r#"Examples:
+#[clap(
+    args_override_self = true,
+    after_help = r#"Examples:
   railway stack serve
   railway stack serve --dir ./my-app
-  railway stack serve --version-json"#)]
+  railway stack serve --version-json"#
+)]
 pub struct ServeArgs {
     /// The project's directory (a git checkout); default: the current directory
     #[clap(long, value_name = "DIR")]
@@ -811,33 +816,89 @@ async fn serve_until_stopped(ctx: Arc<Ctx>, listeners: Listeners, rebind: Option
     }
 }
 
-/// `docker compose` arguments that stop the containers of the Compose project `slug`.
-fn stop_left_args(slug: &str) -> [&str; 4] {
-    ["compose", "-p", slug, "stop"]
+/// The `docker ps` filters that find this workspace's containers, whatever their Compose project is called: Compose
+/// labels each container with the directory of its Compose file, which is this workspace's own state directory (one
+/// per checkout), never a folder name two checkouts could share.
+fn workspace_filters(state_dir: &Path) -> Vec<String> {
+    let mut dirs = vec![state_dir.to_path_buf()];
+    if let Ok(real) = state_dir.canonicalize()
+        && real != state_dir
+    {
+        dirs.push(real);
+    }
+    dirs.iter()
+        .flat_map(|dir| {
+            [
+                "--filter".to_string(),
+                format!(
+                    "label=com.docker.compose.project.working_dir={}",
+                    dir.display()
+                ),
+            ]
+        })
+        .collect()
 }
 
-/// With no engine running: stops the containers the project's last engine left running, by the plan it last applied
-/// (`S/applied-plan.json`), as `railway stack down` does through a running engine. `Ok(None)`: no plan was ever
-/// applied here, so no engine started any. `Ok(Some(slug))`: the Compose project `slug` is stopped.
-pub fn stop_left_containers(state_dir: &Path) -> Result<Option<String>, String> {
-    let Some(plan) = plan::read_applied_document(state_dir)? else {
-        return Ok(None);
+/// What `down`'s Docker keeps of the environment beyond the launch base.
+const DOCKER_EXTRA: &[&str] = &["DOCKER_*", "BUILDX_*"];
+
+/// Docker as the engine's own calls run it: the person's `DOCKER_*` and `BUILDX_*` settings (a remote daemon, a
+/// context, a config) are kept.
+fn docker_command(args: &[String]) -> std::process::Command {
+    let mut docker = base::launch::std_command("docker", DOCKER_EXTRA, &[]);
+    docker.args(args);
+    docker
+}
+
+/// With no engine answering: stops the containers this workspace's engines started (found by
+/// [`workspace_filters`], so a container is found from the moment it is made, a first bring-up cut short included),
+/// as `railway stack down` does through a running engine. The workspace's lock is taken first and held throughout, so
+/// nothing is stopped behind an engine that holds it, and no engine starts meanwhile. `Ok(n)`: how many were
+/// stopped (0: none was running).
+pub fn stop_left_containers(state_dir: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|error| format!("could not create {}: {error}", state_dir.display()))?;
+    let held = lifecycle::identity::hold_workspace(state_dir)
+        .map_err(|error| format!("could not take the workspace's lock: {error}"))?;
+    let Some(_held) = held else {
+        return Err(match lifecycle::identity::workspace_holder(state_dir) {
+            Some(pid) => format!(
+                "the engine with process id {pid} holds this workspace but does not answer; stop it with `kill {pid}`, then run `railway stack down` again"
+            ),
+            None => "another engine holds this workspace but does not answer".to_string(),
+        });
     };
-    let mut docker = base::launch::std_command("docker", &[], &[]);
-    docker.args(stop_left_args(&plan.slug));
-    match base::launch::run_within(docker, Some(Duration::from_secs(120))) {
-        base::launch::Ended::Exited { status: 0, .. } => Ok(Some(plan.slug)),
-        base::launch::Ended::Exited { status, stderr, .. } => Err(format!(
-            "`docker compose -p {} stop` ended {status}: {}",
-            plan.slug,
-            stderr.trim()
-        )),
-        base::launch::Ended::Failed(error) => Err(format!("Docker could not be run: {error}")),
-        base::launch::Ended::OutOfTime => Err(format!(
-            "`docker compose -p {} stop` did not end within 120 s",
-            plan.slug
-        )),
+    let run = |args: Vec<String>| -> Result<String, String> {
+        let shown = args.join(" ");
+        match base::launch::run_within(docker_command(&args), Some(Duration::from_secs(120))) {
+            base::launch::Ended::Exited {
+                status: 0, stdout, ..
+            } => Ok(stdout),
+            base::launch::Ended::Exited { status, stderr, .. } => Err(format!(
+                "`docker {shown}` ended {status}: {}",
+                stderr.trim()
+            )),
+            base::launch::Ended::Failed(error) => Err(format!("Docker could not be run: {error}")),
+            base::launch::Ended::OutOfTime => {
+                Err(format!("`docker {shown}` did not end within 120 s"))
+            }
+        }
+    };
+    let mut list = vec!["ps".to_string(), "-q".to_string()];
+    list.extend(workspace_filters(state_dir));
+    let ids: Vec<String> = run(list)?
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
     }
+    let mut stop = vec!["stop".to_string()];
+    stop.extend(ids.iter().cloned());
+    run(stop)?;
+    Ok(ids.len())
 }
 
 /// What this engine started that goes on after it stops, said plainly at its exit off a machine: the project's
@@ -1264,5 +1325,33 @@ mod args_tests {
                 .to_string()
                 .starts_with("--block-network needs nftables, and nft could not be run (x): nothing was started")
         );
+    }
+}
+
+#[cfg(test)]
+mod serve_args_tests {
+    use super::*;
+
+    // The prepare-to-stop script carries the engine's flags and passes the host's own after them ("$@"): a flag given
+    // twice must not make the prepare refuse to run.
+    #[test]
+    fn a_flag_given_twice_is_taken_once() {
+        let parsed = ServeArgs::try_parse_from([
+            "serve",
+            "--prepare-stop",
+            "--machine-id",
+            "m-1",
+            "--stop-docker",
+            "--deadline-secs",
+            "20",
+            "--stop-docker",
+            "--deadline-secs",
+            "30",
+            "--machine-id",
+            "m-1",
+        ])
+        .unwrap();
+        assert!(parsed.stop_docker && parsed.prepare_stop);
+        assert_eq!(parsed.deadline_secs, Some(30));
     }
 }

@@ -4966,14 +4966,77 @@ fn the_machine_files_never_follow_a_link_and_stay_out_of_git() {
     assert!(project.join(".railway/local/machine").is_dir());
 }
 
-// `railway stack down` with no engine running stops what the last engine left by its Compose project; with no plan
-// ever applied there is nothing to stop and Docker is not asked.
+// `railway stack down` with no engine running finds this workspace's containers by the directory of their Compose
+// file (its own state directory), not by a project name two checkouts could share; and it keeps Docker's settings.
 #[test]
-fn down_without_an_engine_stops_the_project_the_last_engine_left() {
+fn down_without_an_engine_finds_only_this_workspaces_containers() {
+    let filters = workspace_filters(Path::new("/state/app-1a2b"));
     assert_eq!(
-        stop_left_args("my-app"),
-        ["compose", "-p", "my-app", "stop"]
+        filters,
+        [
+            "--filter",
+            "label=com.docker.compose.project.working_dir=/state/app-1a2b"
+        ]
     );
+    let given = [
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "RAILWAY_TOKEN",
+    ]
+    .map(|name| (name.into(), "x".into()));
+    let kept: Vec<String> = base::launch::kept_env(given, DOCKER_EXTRA, false)
+        .into_iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept, ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"]);
+}
+
+// `railway stack down` never acts behind an engine that holds the workspace: it names the engine and how to stop it,
+// and asks Docker nothing.
+#[test]
+fn down_without_an_engine_never_acts_behind_one_that_holds_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(stop_left_containers(dir.path()), Ok(None));
+    let _held = crate::commands::stack_engine::lifecycle::identity::hold_workspace(dir.path())
+        .unwrap()
+        .unwrap();
+    let me = std::process::id();
+    let refused = stop_left_containers(dir.path()).unwrap_err();
+    assert!(refused.contains(&format!("process id {me}")), "{refused}");
+    assert!(refused.contains(&format!("kill {me}")), "{refused}");
+}
+
+// An engine's start takes the workspace's lock and keeps it: while it holds it, no other process can take it.
+#[tokio::test]
+async fn an_engine_start_takes_the_workspace_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let paths = Paths::for_project(&project).unwrap();
+    let ctx = Ctx::new_as(paths, None);
+    let me = crate::commands::stack_engine::lifecycle::identity::Identity {
+        pid: i64::from(ctx.pid),
+        stamp: ctx.stamp.clone(),
+        machine_id: String::new(),
+        started_at: ctx.started_at.clone(),
+    };
+    start::take_workspace(&ctx, &me).await.unwrap();
+    assert!(ctx.workspace_hold.lock_anyway().is_some());
+    assert!(
+        crate::commands::stack_engine::lifecycle::identity::hold_workspace(&ctx.paths.state)
+            .unwrap()
+            .is_none(),
+        "the lock is held"
+    );
+    assert_eq!(
+        crate::commands::stack_engine::lifecycle::identity::workspace_holder(&ctx.paths.state),
+        Some(i64::from(ctx.pid))
+    );
+    start::stop(&ctx).await;
+    assert!(
+        crate::commands::stack_engine::lifecycle::identity::hold_workspace(&ctx.paths.state)
+            .unwrap()
+            .is_some(),
+        "let go at the stop"
+    );
 }

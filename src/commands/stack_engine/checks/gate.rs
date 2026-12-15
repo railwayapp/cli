@@ -125,9 +125,6 @@ pub trait GateHost: Send + Sync {
         since_ms: u64,
         recorded: Option<&[String]>,
     ) -> Option<Result<Option<String>, CheckError>>;
-    /// An agent host registered in this machine now, and when one was last alive (epoch ms).
-    fn host_registered(&self) -> bool;
-    fn host_last_alive_ms(&self) -> u64;
     /// A `/run` command running now or ended at or after `since_ms` (checks.rs `command_since`).
     fn command_since(&self, since_ms: u64) -> bool;
     /// The image each service in a mode runs, for a record with no set.
@@ -418,11 +415,8 @@ impl Gate {
             return None;
         }
         let written = store.written_ms()?;
-        // An agent host alive now, or at any time since the record.
-        if host.command_since(written)
-            || host.host_registered()
-            || host.host_last_alive_ms() >= written
-        {
+        // A command run now, or at any time since the record.
+        if host.command_since(written) {
             return None;
         }
         if host.knows_workload() && kept.containers.is_none() {

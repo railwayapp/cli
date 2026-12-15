@@ -418,6 +418,17 @@ pub fn hold_workspace(state_dir: &Path) -> std::io::Result<Option<WorkspaceHold>
     }
 }
 
+/// The process that holds the workspace's lock now, as the file names it. `None`: nobody holds it (or the file names
+/// no process).
+pub fn workspace_holder(state_dir: &Path) -> Option<i64> {
+    let pid = std::fs::read_to_string(state_dir.join(WORKSPACE_HOLD_FILE))
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    holds_workspace(state_dir, pid).then_some(pid)
+}
+
 /// Whether `pid` is the engine that holds the workspace's lock now: the lock is held (it cannot be taken), and the
 /// file names `pid`, as only the holder writes it. No command line is read.
 pub fn holds_workspace(state_dir: &Path, pid: i64) -> bool {

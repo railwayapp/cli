@@ -288,45 +288,6 @@ impl Lifecycle {
         (at > now).then_some((until, minutes))
     }
 
-    fn host_file(&self) -> std::path::PathBuf {
-        self.opts.state_dir.join("host.json")
-    }
-
-    /// `host`: the host's server as registered, if its process is alive.
-    pub fn host(&self) -> Option<Value> {
-        let read: Value = super::super::base::file::read_json(&self.host_file())?;
-        let pid = read.get("pid")?.as_i64()?;
-        if pid_runs(pid) {
-            let providers = read
-                .get("providers")
-                .cloned()
-                .filter(Value::is_array)
-                .unwrap_or(json!([]));
-            return Some(json!({ "pid": pid, "providers": providers }));
-        }
-        self.host_was_alive(pid, now_ms());
-        None
-    }
-
-    /// The last time an agent host was known registered here; the same dead one is stamped once.
-    fn host_was_alive(&self, pid: i64, now: i64) {
-        let file = self.opts.state_dir.join("host-last-alive.json");
-        let kept: Value = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(json!({}));
-        if kept.get("pid").and_then(Value::as_i64) == Some(pid)
-            && kept.get("at").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
-            && !pid_runs(pid)
-        {
-            return;
-        }
-        // A directory that cannot be made fails the write below.
-        let _ = std::fs::create_dir_all(&self.opts.state_dir);
-        // Best effort: the pid is held in memory; the file is for a successor.
-        let _ = write_private(&file, format!("{}\n", json!({ "pid": pid, "at": now })));
-    }
-
     /// `PUT /related`: written at once when open and not held; otherwise the last one is owed.
     pub fn record_related(&self, rows: Option<&Value>) -> Obj {
         let mut out = Obj::new();
@@ -746,18 +707,6 @@ pub(crate) mod tests {
         assert!(pid_runs(i64::from(live.id())));
         assert!(!pid_runs(pid), "a zombie is not running");
         assert!(!pid_runs(0) && !pid_runs(-1));
-        let s = scratch();
-        std::fs::create_dir_all(&s.state).unwrap();
-        std::fs::write(
-            s.state.join("host.json"),
-            format!("{{\"pid\":{pid},\"providers\":[]}}"),
-        )
-        .unwrap();
-        let core = make(options(&s, Some("machine")), &Arc::new(Fake::default()));
-        assert!(
-            core.host().is_none(),
-            "a zombie host server is not a registered host"
-        );
         let _ = live.kill();
         let _ = live.wait();
         let _ = dead.wait();

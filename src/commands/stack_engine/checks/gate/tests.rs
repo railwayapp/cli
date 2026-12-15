@@ -72,8 +72,6 @@ struct Fake {
     workload: Mutex<Option<Vec<String>>>,
     /// `None`: no source; `Some(Err)`: it cannot say.
     workload_changed: Mutex<Option<Result<Option<String>, String>>>,
-    host: AtomicBool,
-    last_alive: AtomicU64,
     command: AtomicBool,
     plan_before: AtomicBool,
 }
@@ -335,12 +333,6 @@ impl GateHost for Fake {
             }
         }
         Some(said.map_err(CheckError::from))
-    }
-    fn host_registered(&self) -> bool {
-        self.host.load(Ordering::SeqCst)
-    }
-    fn host_last_alive_ms(&self) -> u64 {
-        self.last_alive.load(Ordering::SeqCst)
     }
     fn command_since(&self, _since_ms: u64) -> bool {
         self.command.load(Ordering::SeqCst)
@@ -1096,30 +1088,6 @@ async fn verified_is_the_last_checks_answer_through_the_gate() {
         ),
         (json!(true), 8)
     );
-    // An agent host registered in this machine: always a real run; gone, the record answers again.
-    fake.host.store(true, Ordering::SeqCst);
-    assert_eq!(
-        (
-            ask(&gate, &fake).await.check.get("fromRecord").cloned(),
-            probes(&fake)
-        ),
-        (None, 9)
-    );
-    assert_eq!(
-        (
-            ask(&gate, &fake).await.check.get("fromRecord").cloned(),
-            probes(&fake)
-        ),
-        (None, 10)
-    );
-    fake.host.store(false, Ordering::SeqCst);
-    assert_eq!(
-        (
-            ask(&gate, &fake).await.check["fromRecord"].clone(),
-            probes(&fake)
-        ),
-        (json!(true), 10)
-    );
     // (3) The same disk under another machine's daemon: the record is its source's.
     let record: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("verified.json")).unwrap())
@@ -1147,8 +1115,7 @@ async fn verified_is_the_last_checks_answer_through_the_gate() {
     );
 }
 
-/// "the record's limits narrowed: a host that was alive
-/// since the record, a recorded container gone, no container at all, a record that cannot be written, a check that
+/// "the record's limits narrowed: a recorded container gone, no container at all, a record that cannot be written, a check that
 /// throws"
 #[tokio::test]
 async fn the_records_limits() {
@@ -1176,26 +1143,6 @@ async fn the_records_limits() {
         state(&fake)["verified"].get("containers").is_none(),
         "the record's container ids are not said in /state or /git"
     );
-    // e2 (1): a host that was alive since the record (it has exited since).
-    fake.last_alive.store(
-        u64::try_from(crate::commands::stack_engine::base::clock::now_ms()).unwrap() + 1000,
-        Ordering::SeqCst,
-    );
-    assert_eq!(
-        (
-            ask(&gate, &fake).await.check.get("fromRecord").cloned(),
-            probes()
-        ),
-        (None, 2)
-    );
-    fake.last_alive.store(1, Ordering::SeqCst);
-    assert_eq!(
-        (
-            ask(&gate, &fake).await.check["fromRecord"].clone(),
-            probes()
-        ),
-        (json!(true), 2)
-    );
     // e2 (3): a container the record named is gone.
     *fake.workload.lock_anyway() = Some(vec!["aaa".into()]);
     assert_eq!(
@@ -1204,14 +1151,14 @@ async fn the_records_limits() {
             probes(),
             record()["containers"].clone()
         ),
-        (None, 3, json!(["aaa"]))
+        (None, 2, json!(["aaa"]))
     );
     assert_eq!(
         (
             ask(&gate, &fake).await.check["fromRecord"].clone(),
             probes()
         ),
-        (json!(true), 3)
+        (json!(true), 2)
     );
     // No container at all is not "no change".
     *fake.workload.lock_anyway() = Some(vec![]);
@@ -1220,14 +1167,14 @@ async fn the_records_limits() {
             ask(&gate, &fake).await.check.get("fromRecord").cloned(),
             probes()
         ),
-        (None, 4)
+        (None, 3)
     );
     assert_eq!(
         (
             ask(&gate, &fake).await.check.get("fromRecord").cloned(),
             probes()
         ),
-        (None, 5)
+        (None, 4)
     );
     *fake.workload.lock_anyway() = Some(vec!["aaa".into(), "ccc".into()]);
     ask(&gate, &fake).await;
@@ -1236,7 +1183,7 @@ async fn the_records_limits() {
             ask(&gate, &fake).await.check["fromRecord"].clone(),
             probes()
         ),
-        (json!(true), 6)
+        (json!(true), 5)
     );
     // A record that named no containers is not answered from by a daemon that knows its workload.
     let mut older = record();
@@ -1247,7 +1194,7 @@ async fn the_records_limits() {
             ask(&gate, &fake).await.check.get("fromRecord").cloned(),
             probes()
         ),
-        (None, 7)
+        (None, 6)
     );
     // e3: a check that throws leaves no earlier pass standing.
     assert!(state(&fake).contains_key("verified"));

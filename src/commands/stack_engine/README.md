@@ -113,6 +113,17 @@ engine starts nothing when `nft` cannot install it; without the flag no firewall
 `--listen-all`, nothing guards the apps and the hold port but the machine's own network policy. With
 `--prepare-stop-file` the engine writes there a script the host runs before it stops the machine (`serve --prepare-stop`
 with the engine's own flags, and any the host adds when it runs the script).
+What a hosting caller must now pass for the behaviour it may expect:
+
+- **DNS while networks are blocked.** No resolver is chosen for the caller. Without `--dns`, containers use the
+  machine's own resolvers, which the block keeps open, so a resolver inside a blocked network answers them. To keep
+  containers off those resolvers, pass the public ones you want (for example `--dns 8.8.8.8 --dns 1.1.1.1`).
+- **Data stores in a snapshot.** Docker's volume directory is no longer walked by default. To have a snapshot check
+  it, pass `--snapshot-store <docker root>/volumes`.
+- **Commands from `/runs`.** They start from a cleared environment, so one that needs the machine's credentials
+  (`git push` through a credential helper) needs `--pass-environment` with `--dedicated-machine`. Every engine stop
+  ends them, including the stop of an engine whose binary was replaced.
+
 `railway stack relay` takes `--machine-id`, `--state-in-project` and `--search-root <dir>` (the newest engine of a
 project directly under `<dir>`).
 

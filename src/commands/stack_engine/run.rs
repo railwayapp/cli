@@ -258,12 +258,23 @@ pub async fn end_host_runs(state_dir: &Path, go_ms: u64) {
             let _ = fs::remove_file(&file);
             continue;
         }
-        let group = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-            .filter(|group| *group > 1);
-        // A run whose group was never recorded, or no longer is, is not this engine's to end.
-        let Some(group) = group else { continue };
+        // A run carried from another machine's disk never names a group here; nor does a record whose leader is no
+        // longer the process it names.
+        let carried = run.path().join("carried").exists();
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let group = if carried {
+            None
+        } else {
+            tokio::task::spawn_blocking(move || group_still_ours(&text))
+                .await
+                .ok()
+                .flatten()
+        };
+        let Some(group) = group else {
+            // Not this engine's to end, and never to be read again.
+            let _ = fs::remove_file(&file);
+            continue;
+        };
         let group = Pid::from_raw(group);
         // A group already gone is what was wanted.
         let _ = killpg(group, Signal::SIGTERM);
@@ -477,11 +488,56 @@ pub async fn start_run<H: RunHost + ?Sized>(
         Err(_) => 0,
     };
     fs::write(dir.join("pid"), pid.to_string())?;
-    // The wrapper leads its own process group: its id is the group's, which the engine's stop ends.
+    // The wrapper leads its own process group: its id is the group's, which the engine's stop ends. The record also
+    // names when the wrapper started, so a group number reused by another process (after a restart, or on a machine
+    // a disk was copied to) is never taken for this run's.
     if pid > 0 {
-        fs::write(dir.join("group"), pid.to_string())?;
+        let started = tokio::task::spawn_blocking(move || leader_started(pid))
+            .await
+            .ok()
+            .flatten();
+        if let Some(started) = started {
+            fs::write(dir.join("group"), group_record(pid, &started))?;
+        }
     }
     Ok(None)
+}
+
+/// When process `pid` started, as `ps` says it (`lstart`, to the second, with its date), when it leads its own process
+/// group: the same process says the same, and a process that took over its number after it ended says another.
+/// `None`: no such process now, or it leads no group of its own.
+fn leader_started(pid: u32) -> Option<String> {
+    let mut ps = super::base::launch::std_command("ps", &[], &[]);
+    ps.args(["-o", "pgid=,lstart=", "-p", &pid.to_string()]);
+    let super::base::launch::Ended::Exited {
+        status: 0, stdout, ..
+    } = super::base::launch::run_within(ps, Some(Duration::from_secs(5)))
+    else {
+        return None;
+    };
+    let (group, started) = stdout.trim().split_once(char::is_whitespace)?;
+    let started = started.trim();
+    (group.parse::<u32>().ok() == Some(pid) && !started.is_empty()).then(|| started.to_string())
+}
+
+/// A run's `group` file: the group's number (its leader's pid) and when that leader started.
+fn group_record(pid: u32, started: &str) -> String {
+    format!("{pid}\n{started}\n")
+}
+
+/// The group a run's `group` file names, when it is still the one this run started: its leader still runs, leads that
+/// group, and started when the record says. Anything else (a file from before this rule, a leader gone, a number
+/// now another process's) is no group of this engine's.
+fn group_still_ours(text: &str) -> Option<i32> {
+    let mut lines = text.lines();
+    let group = lines
+        .next()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|g| *g > 1)?;
+    let started = lines.next()?.trim();
+    (leader_started(u32::try_from(group).ok()?).as_deref() == Some(started)).then_some(group)
 }
 
 /// `until(() => !readRun(name).running, ms)` and then `readRun(name)`.
@@ -1998,7 +2054,9 @@ mod tests {
         );
         let group: i32 = fs::read_to_string(run_dir(&state, "long").join("group"))
             .unwrap()
-            .trim()
+            .lines()
+            .next()
+            .unwrap()
             .parse()
             .unwrap();
         let alive = || nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), None).is_ok();
@@ -2006,6 +2064,44 @@ mod tests {
         end_host_runs(&state, HOST_RUN_GO_MS).await;
         assert!(!alive(), "the engine's stop ended the run's whole group");
         assert!(!run_dir(&state, "long").join("group").exists());
+    }
+
+    // The engine's stop signals only groups it started: a run carried from another machine's disk, and a record whose
+    // number is now another process's (a restart, a reused number), are never signalled, and their records go.
+    #[tokio::test]
+    async fn a_stop_never_signals_a_group_that_is_not_its_own() {
+        use std::os::unix::process::CommandExt as _;
+        let (_tmp, _root, state) = scratch();
+        let mut others = Vec::new();
+        for (name, carried, honest) in [("carried", true, true), ("reused", false, false)] {
+            let mut other = std::process::Command::new("sleep");
+            other.arg("30").process_group(0);
+            let other = other.spawn().unwrap();
+            let pid = other.id();
+            let started = leader_started(pid).expect("the stand-in leads its own group");
+            let dir = run_dir(&state, name);
+            fs::create_dir_all(&dir).unwrap();
+            let said = if honest {
+                started
+            } else {
+                "Mon Jan  1 00:00:00 2001".to_string()
+            };
+            fs::write(dir.join("group"), group_record(pid, &said)).unwrap();
+            if carried {
+                fs::write(dir.join("carried"), "machine-a\n").unwrap();
+            }
+            others.push((name, other));
+        }
+        end_host_runs(&state, 200).await;
+        for (name, mut other) in others {
+            assert!(
+                other.try_wait().unwrap().is_none(),
+                "{name}: a group that is not the engine's was signalled"
+            );
+            assert!(!run_dir(&state, name).join("group").exists(), "{name}");
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
     }
 
     // No run gets the engine's whole environment unless the engine was started with `--pass-environment` on a

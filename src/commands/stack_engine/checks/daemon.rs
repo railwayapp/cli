@@ -62,8 +62,6 @@ pub trait ChecksHost: Send + Sync {
     /// Where a check's rows are said (Status's documents).
     fn publisher(&self) -> Arc<dyn super::super::up::Publish>;
     fn lock_now(&self) -> LockState;
-    /// An agent host is registered in this machine now.
-    fn engine_host_is_some(&self) -> bool;
     /// Why the engine itself has the stack not serving now, if it does (the standing check asks nothing then).
     fn engine_holds(&self) -> Option<&'static str>;
     /// The engine is starting a clone's whole stack (its first start after a hand-over).
@@ -1076,14 +1074,6 @@ pub struct DaemonHost<'a, H: RunHost + ?Sized> {
     pub docker: Arc<dyn ProbeDocker>,
 }
 
-/// When an agent host was last alive (epoch ms); 0 when none has said so (no file, or one that does not parse).
-fn host_last_alive(checks: &Checks) -> u64 {
-    super::super::base::file::read_json::<Value>(&checks.paths.work.join("host-last-alive.json"))
-        .and_then(|v| v.get("at").and_then(Value::as_f64))
-        .map(|at| at.max(0.0) as u64)
-        .unwrap_or(0)
-}
-
 /// The project's git facts, against the head it was seeded from.
 pub fn git_facts_of(checks: &Checks) -> GitFacts {
     let root = checks.paths.project.clone();
@@ -1160,12 +1150,6 @@ impl<H: RunHost + ?Sized> GateHost for DaemonHost<'_, H> {
             None,
         )
         .await))
-    }
-    fn host_registered(&self) -> bool {
-        self.checks.host().engine_host_is_some()
-    }
-    fn host_last_alive_ms(&self) -> u64 {
-        host_last_alive(self.checks)
     }
     fn command_since(&self, since_ms: u64) -> bool {
         let work = self.checks.paths.work.clone();

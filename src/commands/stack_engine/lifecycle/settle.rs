@@ -78,15 +78,11 @@ pub fn settle_copy(state_dir: &Path, machine_id: &str) -> std::io::Result<Settle
         return Ok(Settled::default());
     };
     let mut cleared: Vec<String> = vec![];
-    for (file, what) in [
-        ("keep.json", "an explicit keep"),
-        ("host.json", "the registered host"),
-    ] {
-        if state_dir.join(file).exists() {
-            // Said cleared either way: a file that cannot be removed is one this clone cannot act on.
-            let _ = std::fs::remove_file(state_dir.join(file));
-            cleared.push(what.into());
-        }
+    let keep = state_dir.join("keep.json");
+    if keep.exists() {
+        // Said cleared either way: a file that cannot be removed is one this clone cannot act on.
+        let _ = std::fs::remove_file(&keep);
+        cleared.push("an explicit keep".into());
     }
     cleared.extend(mark_carried_runs(state_dir, &from));
     cleared.extend(clear_foreign_session(state_dir, machine_id));
@@ -125,8 +121,9 @@ fn mark_carried_runs(state_dir: &Path, from: &str) -> Option<String> {
         if std::fs::write(dir.join("carried"), format!("{from}\n")).is_ok() {
             marked_runs += 1;
             if !dir.join("status").exists() && dir.join("pid").exists() {
-                // The run is marked carried, so its pid is not read again even if this removal fails.
+                // The run is marked carried, so its pid and group are not read again even if these removals fail.
                 let _ = std::fs::remove_file(dir.join("pid"));
+                let _ = std::fs::remove_file(dir.join("group"));
                 flying += 1;
             }
         }

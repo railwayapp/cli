@@ -39,11 +39,6 @@ impl ChecksHost for CtxChecks {
         self.ctx().map_or(LockState::Open, |ctx| ctx.lock_now())
     }
 
-    fn engine_host_is_some(&self) -> bool {
-        self.ctx()
-            .is_some_and(|ctx| ctx.lifecycle.get().is_some_and(|l| l.host().is_some()))
-    }
-
     fn engine_holds(&self) -> Option<&'static str> {
         let ctx = self.ctx()?;
         let core = ctx.lifecycle.get()?;

@@ -548,18 +548,16 @@ mod client {
     async fn down(args: DirArgs) -> Result<()> {
         let paths = project_paths(args.dir)?;
         let Some(engine) = Engine::find(&paths).await else {
-            // No engine answers: the containers the last one left running (an engine stopped with Ctrl-C keeps them)
-            // are stopped by their Compose project.
+            // No engine answers: the containers this workspace's engines left running (an engine stopped with Ctrl-C
+            // keeps them) are stopped, unless an engine that does not answer still holds the workspace.
             let state = paths.state.clone();
             let stopped = tokio::task::spawn_blocking(move || stop_left_containers(&state))
                 .await
                 .context("the stop of the project's containers did not finish")?;
             match stopped {
-                Ok(Some(_)) => eprintln!("No local engine was running. The services are stopped."),
-                Ok(None) => eprintln!("{}", no_engine(&paths)),
-                Err(why) => bail!(
-                    "No local engine is running, and the project's containers could not be stopped: {why}"
-                ),
+                Ok(0) => eprintln!("{}", no_engine(&paths)),
+                Ok(_) => eprintln!("No local engine was running. The services are stopped."),
+                Err(why) => bail!("The project's containers were not stopped: {why}"),
             }
             return Ok(());
         };

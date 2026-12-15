@@ -170,12 +170,9 @@ pub fn fields(status: &Status) -> StateFields {
             super::machine::machine_state(&status.paths.state, super::machine::machine_facts());
     }
     if fields.home_fit.is_none() {
-        let host = status
-            .host
-            .lifecycle()
-            .is_some_and(|core| core.host().is_some());
+        // No agent host is registered with this engine: it keeps no record of one.
         fields.home_fit =
-            super::machine::home_fit(&status.paths.state, status.host.has_machine_id(), host)
+            super::machine::home_fit(&status.paths.state, status.host.has_machine_id(), false)
                 .map(Value::from);
     }
     if fields.loop_.blocks.is_none() {

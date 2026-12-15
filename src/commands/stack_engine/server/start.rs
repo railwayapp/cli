@@ -115,7 +115,7 @@ impl std::fmt::Display for WorkspaceTaken {
 impl std::error::Error for WorkspaceTaken {}
 
 /// Takes the workspace for this daemon: a recorded daemon that should go is told to, then the daemon lock is taken.
-async fn take_workspace(ctx: &Arc<Ctx>, me: &identity::Identity) -> Result<()> {
+pub(super) async fn take_workspace(ctx: &Arc<Ctx>, me: &identity::Identity) -> Result<()> {
     std::fs::create_dir_all(&ctx.paths.state)
         .with_context(|| format!("could not create {}", ctx.paths.state.display()))?;
     // The decision over `engine.json`, before the lock: a daemon recorded there that
@@ -151,7 +151,11 @@ async fn take_workspace(ctx: &Arc<Ctx>, me: &identity::Identity) -> Result<()> {
     .await
     .context("could not take the workspace's lock")?;
     let Some(hold) = hold else {
-        return Err(WorkspaceTaken("another engine holds this workspace's lock".into()).into());
+        let who = match identity::workspace_holder(&ctx.paths.state) {
+            Some(pid) => format!("the engine with process id {pid} holds this workspace's lock"),
+            None => "another engine holds this workspace's lock".to_string(),
+        };
+        return Err(WorkspaceTaken(who).into());
     };
     *ctx.workspace_hold.lock_anyway() = Some(hold);
     let file = ctx.paths.state.join(identity::DAEMON_LOCK_FILE);

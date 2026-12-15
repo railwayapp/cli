@@ -1409,8 +1409,8 @@ impl DockerStack {
                 },
                 None => 0,
             };
-            // An agent's host registered in this machine (the daemon's record of it, `S/workspace/host.json`).
-            let host = self.state_dir.join("workspace").join("host.json").exists();
+            // The engine keeps no record of an agent host in the machine.
+            let host = false;
             warning = super::machine::build_fit_warning(
                 Some(machine.memory_mb),
                 running,
