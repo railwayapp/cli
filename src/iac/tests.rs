@@ -955,12 +955,35 @@ fn database_backup_schedules_are_read_from_the_mount_and_planned() {
         json!(["DAILY"])
     );
 
-    // Dropping a live one is the error it is on a service's volume.
+    // Dropping a live one is planned as a removal: the list in the file is the
+    // whole list, and Railway removes the kinds it leaves out.
     let dropped = diff(&scheduled, &declared(json!(["DAILY"])));
-    assert!(dropped.diagnostics.iter().any(|diagnostic| {
-        diagnostic.severity == "error"
-            && diagnostic.path == "resources.database.Postgres.volume.backupSchedules"
-    }));
+    assert!(dropped.diagnostics.is_empty(), "{:?}", dropped.diagnostics);
+    assert_eq!(dropped.changes.len(), 1, "{:?}", dropped.changes);
+    assert_eq!(dropped.changes[0]["severity"], "destructive");
+    assert_eq!(
+        dropped.changes[0]["before"]["backupSchedules"],
+        json!(["DAILY", "WEEKLY"])
+    );
+    assert_eq!(
+        dropped.changes[0]["after"]["backupSchedules"],
+        json!(["DAILY"])
+    );
+
+    // Dropping them all sends the empty list, which is what states it.
+    let cleared = diff(&scheduled, &declared(json!([])));
+    assert_eq!(cleared.changes.len(), 1, "{:?}", cleared.changes);
+    assert_eq!(cleared.changes[0]["severity"], "destructive");
+    assert_eq!(cleared.changes[0]["after"]["backupSchedules"], json!([]));
+
+    // No list in the file states nothing: the live schedules stay.
+    let mut silent = postgres("Postgres", Some("us-west2"));
+    silent["volume"] = json!({ "sizeMB": 50000 });
+    assert!(
+        diff(&scheduled, &graph_from(vec![silent]))
+            .changes
+            .is_empty()
+    );
 }
 
 #[test]

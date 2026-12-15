@@ -1269,39 +1269,28 @@ fn reject_backup_schedule_removal(
     }
 }
 
-/// Schedules compare as a sorted set, and an empty list equals none. Dropping
-/// a live schedule is the same error it is on a service's volume.
-fn align_database_backup_schedules(
-    resource: &Value,
-    before: &mut Value,
-    after: &mut Value,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+/// Schedules compare as a sorted set, and an empty list equals none. A list in
+/// the file is the whole list: Railway removes the live kinds it leaves out, so
+/// `after` keeps its list when one is dropped, the empty one included. Returns
+/// whether the change removes a schedule.
+fn align_database_backup_schedules(before: &mut Value, after: &mut Value) -> bool {
     if after.get("backupSchedules").is_none() {
-        return;
+        return false;
     }
     let live = schedule_kinds(before.get("backupSchedules"));
     let wanted = schedule_kinds(after.get("backupSchedules"));
-    if live.iter().any(|kind| !wanted.contains(kind)) {
-        diagnostics.push(Diagnostic {
-            severity: "error".into(),
-            path: format!(
-                "resources.{}.volume.backupSchedules",
-                resource_addr(resource)
-            ),
-            message: BACKUP_SCHEDULE_REMOVAL_UNSUPPORTED.into(),
-        });
-    }
-    for (side, kinds) in [(before, live), (after, wanted)] {
+    let removes = live.iter().any(|kind| !wanted.contains(kind));
+    for (side, kinds, stated) in [(before, live, false), (after, wanted, removes)] {
         let Some(fields) = side.as_object_mut() else {
             continue;
         };
-        if kinds.is_empty() {
+        if kinds.is_empty() && !stated {
             fields.remove("backupSchedules");
         } else {
             fields.insert("backupSchedules".into(), json!(kinds));
         }
     }
+    removes
 }
 
 fn schedule_kinds(schedules: Option<&Value>) -> Vec<String> {
@@ -1954,7 +1943,7 @@ fn diff_database_volume(
         before = json!({});
     }
     let mut after = Value::Object(desired.clone());
-    align_database_backup_schedules(resource, &mut before, &mut after, diagnostics);
+    let removes_schedule = align_database_backup_schedules(&mut before, &mut after);
     keep_grown_volume_size(resource, "volume", &before, &mut after, diagnostics);
     let desired = after.as_object().cloned().unwrap_or_default();
     let normalized_before = normalize_for_diff("volume", &before);
@@ -1966,7 +1955,9 @@ fn diff_database_volume(
     let desired_size = desired.get("sizeMB").and_then(Value::as_i64);
     let region_changed =
         desired.get("region").is_some() && desired.get("region") != before.get("region");
-    let severity = if region_changed {
+    // Removing a schedule ends the backups it takes. Like any removal, it
+    // needs the confirmation a destructive change does.
+    let severity = if region_changed || removes_schedule {
         "destructive"
     } else {
         "safe"
