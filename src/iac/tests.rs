@@ -1961,6 +1961,82 @@ fn inline_volume_config_is_hoisted() {
     );
 }
 
+/// A template Postgres whose volume carries the three alerts Railway sets.
+fn imported_postgres_with_volume_alerts() -> super::graph::RailwayGraph {
+    environment_config_to_graph(
+        &json!({
+            "services": {
+                "db-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": { "requiredMountPath": "/var/lib/postgresql/data" },
+                    "volumeMounts": { "vol-1": { "mountPath": "/var/lib/postgresql/data" } }
+                }
+            },
+            "volumes": {
+                "vol-1": {
+                    "sizeMB": 50000,
+                    "region": "us-west2",
+                    "alerts": { "usage": { "80": {}, "95": {}, "100": {} } }
+                }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[("db-id", "db")]),
+            volume_names_by_id: super::compiler::map_from_str(&[("vol-1", "db-volume")]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[("db-id", "tpl-postgres")]),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn database_volume_alerts_are_read_and_converge() {
+    let current = imported_postgres_with_volume_alerts();
+    let db = current
+        .resources
+        .iter()
+        .find(|resource| resource["type"] == "database")
+        .unwrap();
+    assert_eq!(
+        db["volume"]["alerts"],
+        json!({ "usage": { "80": {}, "95": {}, "100": {} } })
+    );
+
+    let authored = |alerts: Value| {
+        let mut node = postgres("db", None);
+        node["volume"] = json!({ "alerts": alerts });
+        graph_from(vec![node])
+    };
+    // The alerts that are live, written in the file: nothing to do.
+    let same = authored(json!({ "usage": { "80": {}, "95": {}, "100": {} } }));
+    assert!(diff(&current, &same).changes.is_empty());
+
+    // One more threshold: that threshold alone is planned.
+    let more = authored(json!({ "usage": { "80": {}, "90": {}, "95": {}, "100": {} } }));
+    let change_set = diff(&current, &more);
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    assert_eq!(change_set.changes[0]["field"], "volume");
+    assert_eq!(
+        change_set.changes[0]["details"],
+        json!(["volume.alerts.usage.90 (null → {})"])
+    );
+
+    // One threshold fewer: Railway merges the block, so the one the file no
+    // longer lists is sent as null.
+    let fewer = authored(json!({ "usage": { "80": {}, "95": {} } }));
+    let change_set = diff(&current, &fewer);
+    assert_eq!(kinds(&change_set), vec!["resource.update"]);
+    assert_eq!(
+        change_set.changes[0]["details"],
+        json!(["volume.alerts.usage.100 ({} → null)"])
+    );
+    assert_eq!(
+        change_set.changes[0]["after"]["alerts"]["usage"],
+        json!({ "80": {}, "95": {}, "100": null })
+    );
+}
+
 #[test]
 fn platform_volume_alerts_do_not_churn() {
     let current = environment_config_to_graph(

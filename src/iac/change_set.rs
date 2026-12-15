@@ -1935,6 +1935,25 @@ fn reject_database_volume_attachments(resource: &Value, diagnostics: &mut Vec<Di
     });
 }
 
+/// Railway merges an alerts block into the live one, so a threshold the file
+/// no longer lists is removed only when it is sent as null.
+fn clear_unlisted_alert_thresholds(before: &Value, after: &mut Value) {
+    let Some(live) = before.pointer("/alerts/usage").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(listed) = after
+        .pointer_mut("/alerts/usage")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for threshold in live.keys() {
+        if !listed.contains_key(threshold) {
+            listed.insert(threshold.clone(), Value::Null);
+        }
+    }
+}
+
 fn diff_database_volume(
     previous: &Value,
     resource: &Value,
@@ -1956,6 +1975,7 @@ fn diff_database_volume(
     let mut after = Value::Object(desired.clone());
     align_database_backup_schedules(resource, &mut before, &mut after, diagnostics);
     keep_grown_volume_size(resource, "volume", &before, &mut after, diagnostics);
+    clear_unlisted_alert_thresholds(&before, &mut after);
     let desired = after.as_object().cloned().unwrap_or_default();
     let normalized_before = normalize_for_diff("volume", &before);
     let normalized_after = normalize_for_diff("volume", &after);
