@@ -818,8 +818,11 @@ async fn serve_until_stopped(ctx: Arc<Ctx>, listeners: Listeners, rebind: Option
 
 /// The `docker ps` filters that find this workspace's containers, whatever their Compose project is called: Compose
 /// labels each container with the directory of its Compose file, which is this workspace's own state directory (one
-/// per checkout), never a folder name two checkouts could share.
-fn workspace_filters(state_dir: &Path) -> Vec<String> {
+/// per checkout), never a folder name two checkouts could share. Compose writes that directory as it was given, which
+/// may run through a link (`/var` on macOS, a linked home or project), so the label may carry either the path as given
+/// or its real path. Docker requires every label filter of one `docker ps` to match, so each path is its own filter
+/// set, run as its own `docker ps`.
+fn workspace_filters(state_dir: &Path) -> Vec<Vec<String>> {
     let mut dirs = vec![state_dir.to_path_buf()];
     if let Ok(real) = state_dir.canonicalize()
         && real != state_dir
@@ -827,8 +830,8 @@ fn workspace_filters(state_dir: &Path) -> Vec<String> {
         dirs.push(real);
     }
     dirs.iter()
-        .flat_map(|dir| {
-            [
+        .map(|dir| {
+            vec![
                 "--filter".to_string(),
                 format!(
                     "label=com.docker.compose.project.working_dir={}",
@@ -884,14 +887,16 @@ pub fn stop_left_containers(state_dir: &Path) -> Result<usize, String> {
             }
         }
     };
-    let mut list = vec!["ps".to_string(), "-q".to_string()];
-    list.extend(workspace_filters(state_dir));
-    let ids: Vec<String> = run(list)?
-        .lines()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(String::from)
-        .collect();
+    let mut ids: Vec<String> = Vec::new();
+    for filters in workspace_filters(state_dir) {
+        let mut list = vec!["ps".to_string(), "-q".to_string()];
+        list.extend(filters);
+        for id in run(list)?.lines().map(str::trim) {
+            if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
     if ids.is_empty() {
         return Ok(0);
     }

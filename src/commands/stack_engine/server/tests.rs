@@ -4968,15 +4968,33 @@ fn the_machine_files_never_follow_a_link_and_stay_out_of_git() {
 
 // `railway stack down` with no engine running finds this workspace's containers by the directory of their Compose
 // file (its own state directory), not by a project name two checkouts could share; and it keeps Docker's settings.
+// A state directory reached through a link has two paths, and Compose may have labelled its containers with either:
+// each is asked in its own `docker ps` (Docker requires every label filter of one call to match), and no other.
 #[test]
 fn down_without_an_engine_finds_only_this_workspaces_containers() {
-    let filters = workspace_filters(Path::new("/state/app-1a2b"));
-    assert_eq!(
-        filters,
-        [
-            "--filter",
-            "label=com.docker.compose.project.working_dir=/state/app-1a2b"
+    let label = |dir: &Path| {
+        vec![
+            "--filter".to_string(),
+            format!(
+                "label=com.docker.compose.project.working_dir={}",
+                dir.display()
+            ),
         ]
+    };
+    let plain = Path::new("/state/app-1a2b");
+    assert_eq!(workspace_filters(plain), [label(plain)]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("app-1a2b")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+    let given = dir.path().join("link").join("app-1a2b");
+    let resolved = given.canonicalize().unwrap();
+    assert_ne!(given, resolved, "the state directory has two paths");
+    assert_eq!(
+        workspace_filters(&given),
+        [label(&given), label(&resolved)],
+        "one `docker ps` per path, each with a single working-directory filter"
     );
     let given = [
         "DOCKER_HOST",
