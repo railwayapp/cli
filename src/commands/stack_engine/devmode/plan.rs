@@ -1143,12 +1143,13 @@ pub(crate) mod tests {
                 ("python main.py", "launch", DevReload::None, false)
             ]
         );
+        // A start command of the service's own runs instead of launch's dev command, restarted on an edit.
         let script = on(with_build(plan(), "api", run_sh()), &none, python());
         assert_eq!(
             row(&script, "api"),
             (
                 Some(RestartsOnEdit),
-                Some("python main.py"),
+                Some("./run.sh"),
                 Some(DevReload::None)
             )
         );

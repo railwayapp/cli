@@ -426,8 +426,8 @@ pub struct DevDetection {
 
 /// The candidates, in order: launch's dev command when it reloads by itself; the engine's watch form of the declared
 /// start command; launch's dev command that does not reload. A service whose declared start command is its own (not
-/// the repo's start) runs that before launch's dev command: its watch form, else the command as is. No answer from
-/// launch: no second rule set. Pure.
+/// the repo's start) runs that instead of launch's dev command: its watch form, else the command as is. No answer
+/// from launch: no second rule set. Pure.
 pub fn detect_dev(said: &LaunchSaid, files: &dyn DevFiles, start: Option<&str>) -> DevDetection {
     let service = match said {
         LaunchSaid::Ok { service, .. } => service.as_deref(),
@@ -449,8 +449,8 @@ pub fn detect_dev(said: &LaunchSaid, files: &dyn DevFiles, start: Option<&str>) 
         })
     });
     let watch = watch_form_of(start, files);
-    // A start command of the service's own (not the repo's start) runs instead of launch's dev command that
-    // reloads by itself: its watch form, else the command itself.
+    // A start command of the service's own (not the repo's start) runs instead of launch's dev command: its watch
+    // form, else the command itself.
     let repo_start = json_object(files.read("package.json")).and_then(|pkg| {
         pkg.get("scripts")?
             .get("start")?
@@ -463,8 +463,8 @@ pub fn detect_dev(said: &LaunchSaid, files: &dyn DevFiles, start: Option<&str>) 
         .filter(|s| repo_start.as_deref().map(str::trim) != Some(*s));
     let reloads = theirs.as_ref().is_some_and(|t| t.reload != DevReload::None);
     let ordered = match own_start {
-        Some(own) if reloads => {
-            let as_is = DevCommand {
+        Some(own) => {
+            let as_is = theirs.as_ref().map(|_| DevCommand {
                 command: own.to_string(),
                 reload: reload_class(
                     own,
@@ -473,8 +473,8 @@ pub fn detect_dev(said: &LaunchSaid, files: &dyn DevFiles, start: Option<&str>) 
                 ),
                 rule: "the service's own start command".into(),
                 by: DevBy::Ours,
-            };
-            [watch.or(Some(as_is)), None]
+            });
+            [watch.or(as_is), None]
         }
         _ if reloads => [theirs, watch],
         _ => [watch, theirs],
@@ -746,6 +746,26 @@ mod tests {
         assert_eq!(
             first(Some("node worker.js")),
             Some(("node --watch worker.js".into(), DevReload::Watches))
+        );
+        // The same when the repo's dev command does not reload by itself.
+        let quiet = LaunchSaid::Ok {
+            service: Some(Box::new(LaunchService {
+                dev: Some("node server.js".into()),
+                ..Default::default()
+            })),
+            ms: None,
+        };
+        let commands = |start: &str| {
+            detect_dev(&quiet, &repo, Some(start))
+                .candidates
+                .into_iter()
+                .map(|c| (c.command, c.reload))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(commands(worker), [(worker.to_string(), DevReload::None)]);
+        assert_eq!(
+            commands("node worker.js"),
+            [("node --watch worker.js".to_string(), DevReload::Watches)]
         );
     }
 
