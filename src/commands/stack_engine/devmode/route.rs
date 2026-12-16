@@ -424,4 +424,61 @@ mod tests {
         );
         assert_eq!(read_dev_state(sealed.dir.path()), DevState::default());
     }
+
+    // A command set through the route reloads by the engine's rule: one that does not watch its own files is
+    // restarted on an edit; one that does keeps its own reload.
+    #[tokio::test]
+    async fn a_command_set_reloads_by_the_engines_rule() {
+        let h = host("open", true, true);
+        let worker = r#"node -e "setInterval(() => console.log('worker alive'), 5000)""#;
+        for (command, mode) in [
+            (worker, "restarts on edit"),
+            ("node --watch src/index.ts", "dev server"),
+        ] {
+            let set = dev_route(
+                &h,
+                serde_json::json!({ "service": "api", "command": command }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (&set.body["ok"], &set.body["mode"], &set.body["command"]),
+                (
+                    &Value::Bool(true),
+                    &Value::from(mode),
+                    &Value::from(command)
+                ),
+                "{command}"
+            );
+        }
+    }
+
+    // A command set through the route is kept on disk in the state directory: an engine started again over it plans
+    // the service the same way.
+    #[tokio::test]
+    async fn a_command_set_survives_an_engine_restart() {
+        let h = host("open", true, true);
+        let worker = r#"node -e "setInterval(() => console.log('worker alive'), 5000)""#;
+        dev_route(
+            &h,
+            serde_json::json!({ "service": "api", "command": worker }),
+        )
+        .await
+        .unwrap();
+        let Host { dir, .. } = h;
+        let mut view = plan();
+        super::super::dev_plan::annotate(
+            dir.path(),
+            &mut view,
+            crate::commands::stack_engine::types::PlanMode::Dev,
+        );
+        let api = view.service("api").unwrap();
+        assert_eq!(
+            (
+                api.mode,
+                api.dev.as_ref().and_then(|d| d.command.as_deref())
+            ),
+            (Some(ServiceMode::RestartsOnEdit), Some(worker))
+        );
+    }
 }

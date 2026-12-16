@@ -7,7 +7,7 @@
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 
-use super::discover::{DevBy, DevDetection, DevFiles, LaunchService};
+use super::discover::{DevBy, DevDetection, DevFiles, LaunchService, reload_class};
 use super::state::{DevRejected, DevState, RejectedWhy};
 
 /// The plan's dev types are the frozen shared ones (types.rs): `ServiceMode` (with a fourth mode for a cron
@@ -430,7 +430,15 @@ fn decide(service: &mut ServiceView, inputs: &DevInputs) {
     }
     let reload = match (&command, &set_command, &found) {
         (None, _, _) => DevReload::None,
-        (Some(_), Some(_), _) => DevReload::Watches,
+        // A set command reloads as the same rule says of a found one.
+        (Some(c), Some(_), _) => reload_class(
+            c,
+            detection
+                .launch
+                .as_ref()
+                .and_then(|l| l.framework.as_deref()),
+            Some(files.as_ref()),
+        ),
         (Some(_), None, Some(found)) => found.reload,
         (Some(_), None, None) => DevReload::None,
     };
@@ -457,6 +465,7 @@ fn decide(service: &mut ServiceView, inputs: &DevInputs) {
         for each in &mut found.candidates {
             if Some(&each.command) == command.as_ref() {
                 each.chosen = true;
+                each.reload = reload;
             }
         }
     }
@@ -1134,12 +1143,13 @@ pub(crate) mod tests {
                 ("python main.py", "launch", DevReload::None, false)
             ]
         );
+        // A start command of the service's own runs instead of launch's dev command, restarted on an edit.
         let script = on(with_build(plan(), "api", run_sh()), &none, python());
         assert_eq!(
             row(&script, "api"),
             (
                 Some(RestartsOnEdit),
-                Some("python main.py"),
+                Some("./run.sh"),
                 Some(DevReload::None)
             )
         );
@@ -1262,5 +1272,89 @@ pub(crate) mod tests {
             Some(&files),
         );
         assert_eq!(cmd(of(&asked, "sweep")), Some("node --watch sweep.js"));
+    }
+
+    // Two services from one repo with a dev script: the one with no start command of its own runs the dev script;
+    // the one whose start command is its own runs that and is restarted on an edit; a command set by a request
+    // reloads as the same rule says.
+    #[test]
+    fn a_services_own_start_command_and_a_set_command_reload_by_the_rule() {
+        let worker_start = r#"node -e "setInterval(() => console.log('worker alive'), 5000)""#;
+        let files = |_: &str| -> Box<dyn DevFiles> {
+            Box::new(Tree(
+                [(
+                    "package.json".to_string(),
+                    r#"{"scripts":{"dev":"node --watch server.js","start":"node server.js"}}"#
+                        .to_string(),
+                )]
+                .into_iter()
+                .collect(),
+            ))
+        };
+        let with_dev = LaunchSaid::Ok {
+            service: Some(Box::new(LaunchService {
+                dev: Some("npm run dev".into()),
+                ..Default::default()
+            })),
+            ms: None,
+        };
+        let launches: HashMap<String, LaunchSaid> = ["/project/web", "/project/worker"]
+            .into_iter()
+            .map(|c| (c.to_string(), with_dev.clone()))
+            .collect();
+        let two = PlanView {
+            root: "/project".into(),
+            services: vec![code("web", "npm start"), code("worker", worker_start)],
+        };
+        let made = run(
+            two,
+            &DevState::default(),
+            PlanMode::Dev,
+            &launches,
+            false,
+            Some(&files),
+        );
+        assert_eq!(
+            row(&made, "web"),
+            (Some(DevServer), Some("npm run dev"), Some(Watches))
+        );
+        assert_eq!(
+            row(&made, "worker"),
+            (
+                Some(RestartsOnEdit),
+                Some(worker_start),
+                Some(DevReload::None)
+            )
+        );
+
+        let asked = |command: &str| {
+            let made = dev(plan(), &set("api", Some(command), false));
+            let api = of(&made, "api");
+            let candidate = api.dev_found.as_ref().unwrap().candidates[0].reload;
+            let (mode, command, reload) = row(&made, "api");
+            ((mode, command.map(str::to_string), reload), candidate)
+        };
+        assert_eq!(
+            asked(worker_start),
+            (
+                (
+                    Some(RestartsOnEdit),
+                    Some(worker_start.to_string()),
+                    Some(DevReload::None)
+                ),
+                DevReload::None
+            )
+        );
+        assert_eq!(
+            asked("node --watch src/index.ts"),
+            (
+                (
+                    Some(DevServer),
+                    Some("node --watch src/index.ts".to_string()),
+                    Some(Watches)
+                ),
+                Watches
+            )
+        );
     }
 }
