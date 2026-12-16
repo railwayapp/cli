@@ -383,7 +383,7 @@ static PIP_INSTALL: LazyLock<Regex> =
     LazyLock::new(|| pattern::compile(r"^pip install -r [\w./-]+$"));
 
 /// The install of a service's dependencies as it can run in its dev container, where the source is mounted
-/// read-only and the dependency directory is the container's own: the same install with the lockfile left
+/// and the dependency directory is the container's own: the same install with the person's lockfile left
 /// unwritten. `install` is launch's; `runs` is the command the service runs. None for a form not known to
 /// work that way (a manifest change is then a real image build). Pure.
 pub fn install_in_place(install: Option<&str>, runs: Option<&str>) -> Option<String> {

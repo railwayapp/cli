@@ -611,7 +611,7 @@ mod client {
         };
         let pid = engine.pid().await?;
         engine.ask("POST", "/v1/down", Some(&json!({}))).await?;
-        eprintln!("The services are stopped. Stopping the local engine.");
+        eprintln!("Stopping the local engine.");
         if !terminate(pid) {
             bail!("the local engine (process {pid}) could not be asked to stop");
         }
@@ -624,6 +624,26 @@ mod client {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        // The engine's answer is not taken as the proof: whatever of the project still runs once it is gone is
+        // stopped here, so "stopped" is said only of what Docker shows stopped. The workspace's lock can outlive the
+        // engine's socket by a moment, so a refusal is tried again briefly.
+        let began = Instant::now();
+        loop {
+            let state = paths.state.clone();
+            let swept = tokio::task::spawn_blocking(move || stop_left_containers(&state))
+                .await
+                .context("the stop of the project's containers did not finish")?;
+            match swept {
+                Ok(_) => break,
+                Err(_) if began.elapsed() < Duration::from_secs(5) => {
+                    tokio::time::sleep(Duration::from_millis(200)).await
+                }
+                Err(why) => {
+                    bail!("The local engine stopped, but the project's containers were not: {why}")
+                }
+            }
+        }
+        eprintln!("The services are stopped.");
         Ok(())
     }
 
@@ -661,16 +681,16 @@ mod client {
         };
         let identity = engine.ask("GET", "/v1", None).await?;
         let state = engine.ask("GET", "/v1/status", None).await?;
-        let (status, job) = engine.call("GET", "/v1/up", None).await?;
-        let job = if status == 200 {
-            job.get("job").cloned()
+        let (status, reply) = engine.call("GET", "/v1/up", None).await?;
+        let (job, not_running) = if status == 200 {
+            (reply.get("job").cloned(), reply.get("notRunning").cloned())
         } else {
-            None
+            (None, None)
         };
-        Ok(json!({ "engine": identity, "state": state, "bringUp": job }))
+        Ok(json!({ "engine": identity, "state": state, "bringUp": job, "notRunning": not_running }))
     }
 
-    fn render_status(paths: &Paths, said: &Value) -> String {
+    pub(super) fn render_status(paths: &Paths, said: &Value) -> String {
         use std::fmt::Write;
         let mut out = String::new();
         let Some(pid) = said["engine"].get("pid") else {
@@ -740,7 +760,11 @@ mod client {
         let _ = writeln!(out, "{:width$}  {:10}  ADDRESS", "SERVICE", "STATE");
         for (name, progress) in &job.services {
             let address = addresses.get(name).map(String::as_str).unwrap_or("");
-            let _ = writeln!(out, "{name:width$}  {:10}  {address}", progress.phase);
+            // What its containers do now, when that is not running well: the bring-up's word is of its own end.
+            let phase = said["notRunning"][name]
+                .as_str()
+                .unwrap_or(progress.phase.as_str());
+            let _ = writeln!(out, "{name:width$}  {phase:10}  {address}");
         }
         out
     }
@@ -1246,5 +1270,29 @@ mod tests {
                 .unwrap_err()
                 .contains("  error: build failed\n")
         );
+    }
+
+    // A service the bring-up said ready whose container has stopped is said by its container, not as ready.
+    #[test]
+    fn status_says_a_stopped_service_by_its_container() {
+        use super::client::render_status;
+        use crate::commands::stack_engine::Paths;
+        use serde_json::json;
+        let paths = Paths {
+            project: "/w/site".into(),
+            state: "/w/site/.railway/local".into(),
+            work: "/w/site/.railway/local/workspace".into(),
+            socket: "/tmp/s.sock".into(),
+            quiet: None,
+        };
+        let job = json!({ "state": "done", "step": "done", "services": {
+            "postgres": { "phase": "ready" }, "web": { "phase": "ready" } } });
+        let said = json!({ "engine": { "pid": 7 }, "state": { "lock": "open" }, "bringUp": job,
+            "notRunning": { "web": "exited 1" } });
+        let text = render_status(&paths, &said);
+        assert!(text.contains("postgres  ready"), "{text}");
+        assert!(text.contains("web       exited 1"), "{text}");
+        let said = json!({ "engine": { "pid": 7 }, "state": { "lock": "open" }, "bringUp": job, "notRunning": null });
+        assert!(render_status(&paths, &said).contains("web       ready"));
     }
 }

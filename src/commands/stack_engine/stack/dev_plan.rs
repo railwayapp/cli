@@ -62,8 +62,8 @@ pub fn mode_of(
     }
 }
 
-/// The directories a mounted service keeps from its image must exist in the source directory (the mount is read-only
-/// and the container cannot make its own mount point there: it fails to start). Each missing one is made empty.
+/// The directories a mounted service keeps from its image must exist in the source directory. Each missing one is made
+/// empty here, as the person running the engine, so Docker does not make it as root in their checkout.
 /// Returns the ones made, relative to the root.
 pub fn make_kept_mount_points(plan: &types::LocalPlan) -> Vec<String> {
     let mut made = Vec::new();

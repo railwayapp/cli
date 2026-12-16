@@ -685,7 +685,10 @@ fn render_service(
     }
     let mut mounted = Vec::new();
     if let (Some(dev), Some(build)) = (dev, service.build.as_ref()) {
-        mounted.push(format!("{}:{}:ro", build.context, dev.mount));
+        // Writable, as the checkout is to a dev server on a laptop: Astro (`.astro`), Next (`.next`) and others write
+        // generated files into the project as they start, and fail on a read-only one. The kept directories stay the
+        // container's own volumes over it.
+        mounted.push(format!("{}:{}", build.context, dev.mount));
         let base = dev.mount.trim_end_matches('/');
         mounted.extend(dev.keep.iter().map(|name| format!("{base}/{name}")));
     }
@@ -2608,7 +2611,7 @@ mod tests {
         );
     }
 
-    // "dev mode: render mounts the source read-only over the image's, keeps the image's
+    // "dev mode: render mounts the source writable over the image's, keeps the image's
     // directories as the container's own volumes, runs the dev command exec'd, and labels the mode"
     #[test]
     fn dev_mode_render_mounts_keeps_execs_and_labels() {
@@ -2645,7 +2648,7 @@ mod tests {
         assert_eq!(
             volumes[volumes.len() - 3..].to_vec(),
             vec![
-                format!("{context}:/app:ro"),
+                format!("{context}:/app"),
                 "/app/node_modules".into(),
                 "/app/dist".into()
             ]
@@ -2667,7 +2670,7 @@ mod tests {
                 pre.volumes
                     .as_ref()
                     .unwrap()
-                    .contains(&format!("{context}:/app:ro"))
+                    .contains(&format!("{context}:/app"))
             );
         }
         // No dev command (the restart floor): the mount, and the production start command.
@@ -2682,7 +2685,7 @@ mod tests {
         let f = floor.get(&key).unwrap();
         assert_eq!(
             f.volumes.as_ref().unwrap().last().unwrap(),
-            &format!("{context}:/app:ro")
+            &format!("{context}:/app")
         );
         assert_eq!(f.entrypoint, before.get(&key).unwrap().entrypoint);
         assert_eq!(
