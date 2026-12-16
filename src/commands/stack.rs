@@ -1205,6 +1205,22 @@ mod tests {
             body(&["stack", "dev", "worker", "--", "npm run worker"]),
             json!({ "command": "npm run worker" })
         );
+        // A start command with quotes, as a shell splits it after `--`, runs exactly as written: the shell line
+        // sent splits back to the same words; pasted as one argument, it is sent as it is.
+        let start = r#"node -e "setInterval(() => console.log('worker alive'), 5000)""#;
+        let words = shlex::split(start).unwrap();
+        let mut typed = vec!["stack", "dev", "worker", "--"];
+        typed.extend(words.iter().map(String::as_str));
+        let sent = body(&typed);
+        assert_eq!(sent, json!({ "command": start }));
+        assert_eq!(
+            shlex::split(sent["command"].as_str().unwrap()).unwrap(),
+            words
+        );
+        assert_eq!(
+            body(&["stack", "dev", "worker", "--", start]),
+            json!({ "command": start })
+        );
         assert_eq!(
             body(&["stack", "dev", "web", "--forbid"]),
             json!({ "forbid": true })
