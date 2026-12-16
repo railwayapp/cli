@@ -220,6 +220,10 @@ pub(super) struct DesiredResource {
     pub(super) group_id: Option<String>,
     pub(super) tracing: Option<Value>,
     pub(super) cdn: Option<Value>,
+    #[serde(default)]
+    pub(super) image: Option<String>,
+    #[serde(default)]
+    pub(super) cluster_role: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]

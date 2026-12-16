@@ -932,6 +932,12 @@ fn render_graph_as_railway(
     )
 }
 
+/// The image of a database that runs as part of an HA cluster.
+fn cluster_image(resource: &runner::DesiredResource) -> Option<&str> {
+    resource.cluster_role.as_ref()?;
+    resource.image.as_deref()
+}
+
 fn render_graph_as_railway_following(
     graph: &runner::DesiredGraph,
     preserve_variables: bool,
@@ -1002,6 +1008,14 @@ fn render_graph_as_railway_following(
     }
     if !function_files.is_empty() {
         imports.push("fn");
+    }
+    if lang == AuthoringLang::TypeScript
+        && graph
+            .resources
+            .iter()
+            .any(|resource| cluster_image(resource).is_some())
+    {
+        imports.push("database");
     }
     if graph.resources.iter().any(|resource| {
         resource.r#type == "database" && resource.engine.as_deref() == Some("postgres")
@@ -1116,11 +1130,30 @@ fn render_graph_as_railway_following(
                     } else if let Some(region) = region {
                         args.push(region_arg(lang, region));
                     }
-                    out.push_str(&assign_stmt(
-                        lang,
-                        &var_name,
-                        &call_helper(lang, helper, &args),
-                    ));
+                    // An HA member runs the cluster's image, not the engine default.
+                    let call = match cluster_image(resource) {
+                        Some(image) if lang == AuthoringLang::TypeScript => {
+                            let mut config = serde_json::Map::new();
+                            config.insert("image".to_string(), serde_json::json!(image));
+                            if let Some(region) = region {
+                                config.insert("region".to_string(), serde_json::json!(region));
+                            }
+                            if let Some(volume) = &resource.volume {
+                                config.insert("volume".to_string(), volume.clone());
+                            }
+                            call_helper(
+                                lang,
+                                "database",
+                                &[
+                                    ts_string(&resource.name),
+                                    ts_string(helper),
+                                    ts_value(&serde_json::Value::Object(config)),
+                                ],
+                            )
+                        }
+                        _ => call_helper(lang, helper, &args),
+                    };
+                    out.push_str(&assign_stmt(lang, &var_name, &call));
                     render_database_deploy_overrides(
                         resource.deploy.as_ref(),
                         &var_name,
@@ -2905,6 +2938,8 @@ mod tests {
             tracing: None,
             cdn: None,
             kind: None,
+            image: None,
+            cluster_role: None,
         }
     }
 
@@ -2930,6 +2965,8 @@ mod tests {
             tracing: None,
             cdn: None,
             kind: None,
+            image: None,
+            cluster_role: None,
         }
     }
 
@@ -2939,6 +2976,30 @@ mod tests {
             resources: vec![database_resource("postgres", "postgres", networking)],
         };
         render_graph_as_railway(&graph, true, AuthoringLang::TypeScript, true)
+    }
+
+    #[test]
+    fn pull_renderer_keeps_the_image_of_an_ha_member() {
+        let patroni = "ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni:18";
+        let mut member = database_resource("Postgres-2", "postgres", None);
+        member.image = Some(patroni.to_string());
+        member.cluster_role = Some("replica".to_string());
+        let mut standalone = database_resource("Postgres", "postgres", None);
+        standalone.image = Some("ghcr.io/railwayapp-templates/postgres-ssl:18".to_string());
+        let rendered = render_graph_as_railway(
+            &graph_of(vec![member, standalone]),
+            true,
+            AuthoringLang::TypeScript,
+            true,
+        );
+        assert!(
+            rendered.contains(&format!(
+                "database(\"Postgres-2\", \"postgres\", {{ image: \"{patroni}\""
+            )),
+            "{rendered}"
+        );
+        assert!(rendered.contains("postgres(\"Postgres\""), "{rendered}");
+        assert!(rendered.contains("import { database,"), "{rendered}");
     }
 
     #[test]

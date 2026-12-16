@@ -808,6 +808,14 @@ fn variable_to_config(value: &Value, resource_names_by_id: &Map<String, Value>) 
     }
 }
 
+/// Railway's HA role for a cluster member (`root`, `replica`, `internal`, `edge`).
+/// Import-only: the diff uses it to leave what the cluster owns alone.
+fn copy_cluster_role(service: &Value, node: &mut Value) {
+    if let Some(role) = field_str(service, "clusterRole") {
+        node["clusterRole"] = json!(role);
+    }
+}
+
 fn database_engine_from_image(image: &str) -> Option<&'static str> {
     let image = parse_image_ref(image)?;
     match image.path.rsplit('/').next()? {
@@ -957,6 +965,7 @@ pub fn environment_config_to_graph(
                     "deploy": service.get("deploy").cloned().unwrap_or(Value::Null),
                     "volumeMounts": service.get("volumeMounts").cloned().unwrap_or(Value::Null),
                 }));
+                copy_cluster_role(service, &mut node);
                 // Set after the prune: an alert threshold is an empty object
                 // (`"80": {}`), and pruning it would read every alert as absent.
                 let volume = database_volume_config(service, config.get("volumes"));
@@ -1077,6 +1086,7 @@ pub fn environment_config_to_graph(
                         .unwrap_or(group_id)
                 );
             }
+            copy_cluster_role(service, &mut node);
             resources.push(node);
         }
     }
