@@ -826,6 +826,8 @@ fn new_service(name: &str) -> runner::DesiredResource {
         tracing: None,
         cdn: None,
         kind: None,
+        image: None,
+        cluster_role: None,
     }
 }
 
@@ -2092,6 +2094,8 @@ healthcheckPath = "/"
             tracing: None,
             cdn: None,
             kind: None,
+            image: None,
+            cluster_role: None,
         }
     }
 

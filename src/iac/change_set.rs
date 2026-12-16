@@ -261,6 +261,13 @@ pub fn diff_graphs_following(
             previous["address"] = json!(address);
         }
         let previous = &previous;
+        let pinned;
+        let resource = if is_cluster_member(previous) {
+            pinned = pin_cluster_managed_fields(previous, resource, &mut diagnostics);
+            &pinned
+        } else {
+            resource
+        };
         if let Some(follow) = follow.filter(|follow| follow.in_pr_environment) {
             if let Some(message) = pr_branch_pin_error(previous, resource, follow.pr_repo) {
                 diagnostics.push(Diagnostic {
@@ -354,6 +361,13 @@ pub fn diff_graphs_following(
             )
         })
         .collect();
+    let cluster_nodes: std::collections::HashSet<String> = options
+        .current
+        .resources
+        .iter()
+        .filter(|resource| is_cluster_node(resource))
+        .map(resource_addr)
+        .collect();
     for resource in &options.current.resources {
         let address = paired_address(resource, &desired_by);
         if desired_by.contains_key(&address) {
@@ -362,6 +376,14 @@ pub fn diff_graphs_following(
         if p != super::partial::PROJECT_PARTIAL
             && owner_of(options.owners, &address) != Some(p.as_str())
         {
+            continue;
+        }
+        // Replicas, coordinators and proxies belong to their HA cluster, not the file.
+        let mounted_by_cluster_node = resource_type(resource) == "volume"
+            && options.current.edges.iter().any(|edge| {
+                edge.kind == "mount" && edge.to == address && cluster_nodes.contains(&edge.from)
+            });
+        if is_cluster_node(resource) || mounted_by_cluster_node {
             continue;
         }
         if resource_type(resource) == "volume" {
@@ -415,6 +437,68 @@ pub fn diff_graphs_following(
     }
 
     change_set_result(changes, diagnostics, options.partial, declared)
+}
+
+/// Part of an HA cluster, root included.
+fn is_cluster_member(resource: &Value) -> bool {
+    field_str(resource, "clusterRole").is_some()
+}
+
+/// A cluster's replica, coordinator or proxy: created and removed with the cluster.
+fn is_cluster_node(resource: &Value) -> bool {
+    field_str(resource, "clusterRole").is_some_and(|role| role != "root")
+}
+
+/// HA conversion owns a member's image and start command; keep the live ones so
+/// a file written before the conversion (or pulled from it) can't undo it.
+fn pin_cluster_managed_fields(
+    previous: &Value,
+    resource: &Value,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Value {
+    let mut pinned = resource.clone();
+    let live_image = field_str(previous, "image")
+        .or_else(|| field_str(previous.get("source").unwrap_or(&Value::Null), "image"));
+    let authored_image = field_str(resource, "image")
+        .or_else(|| field_str(resource.get("source").unwrap_or(&Value::Null), "image"));
+    let live_start = previous
+        .get("deploy")
+        .and_then(|deploy| deploy.get("startCommand"));
+    let authored_start = resource
+        .get("deploy")
+        .and_then(|deploy| deploy.get("startCommand"));
+    let mut kept = Vec::new();
+    if let Some(image) = live_image.filter(|image| authored_image.is_some_and(|a| a != *image)) {
+        if pinned.get("image").is_some() {
+            pinned["image"] = json!(image);
+        }
+        pinned["source"] = match previous.get("source").filter(|source| source.is_object()) {
+            Some(source) => source.clone(),
+            None => json!({ "type": "image", "image": image }),
+        };
+        kept.push("image");
+    }
+    if authored_start.is_some_and(|start| Some(start) != live_start) {
+        if let Some(deploy) = pinned.get_mut("deploy").and_then(Value::as_object_mut) {
+            match live_start {
+                Some(start) => deploy.insert("startCommand".into(), start.clone()),
+                None => deploy.remove("startCommand"),
+            };
+        }
+        kept.push("start command");
+    }
+    if !kept.is_empty() {
+        diagnostics.push(Diagnostic {
+            severity: "warning".into(),
+            path: format!("resources.{}", resource_addr(resource)),
+            message: format!(
+                "{} is part of an HA cluster, which manages its {}. The file's value is ignored.",
+                resource_name(resource),
+                kept.join(" and ")
+            ),
+        });
+    }
+    pinned
 }
 
 /// A Railway-managed database and a plain service with the same name are the
