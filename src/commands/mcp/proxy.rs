@@ -82,6 +82,8 @@ struct LocalState {
     roots: std::sync::Mutex<HashMap<String, String>>,
     /// When each sandbox was last kept alive by a local call.
     heartbeats: sandbox_tools::Heartbeats,
+    /// Sandboxes hosted tool results named this session: id to environment.
+    seen: std::sync::Mutex<HashMap<String, String>>,
     /// Local calls in flight, by request id: firing one cancels its call.
     inflight: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
@@ -998,6 +1000,7 @@ async fn consume_response(
         if learn_tools {
             relay_listing(state, body.trim(), out).await;
         } else {
+            remember_sandbox(&state.local, body.trim());
             emit_json_line(body.trim(), out);
         }
         Ok(())
@@ -1094,7 +1097,33 @@ async fn relay_sse_event(state: &ProxyState, raw: &[u8], out: &Out, learn_tools:
     if learn_tools {
         relay_listing(state, &payload, out).await;
     } else {
+        remember_sandbox(&state.local, &payload);
         emit_json_line(&payload, out);
+    }
+}
+
+/// Keep the sandbox a hosted tool result names (`structuredContent.sandbox`
+/// with `id` and `environmentId`), so a local tool can reach a sandbox the
+/// hosted tools just made.
+fn remember_sandbox(local: &LocalState, payload: &str) {
+    if !payload.contains("environmentId") {
+        return;
+    }
+    let Ok(msg) = serde_json::from_str::<JsonValue>(payload) else {
+        return;
+    };
+    let Some(sandbox) = msg.pointer("/result/structuredContent/sandbox") else {
+        return;
+    };
+    if let (Some(id), Some(environment)) = (
+        sandbox.get("id").and_then(JsonValue::as_str),
+        sandbox.get("environmentId").and_then(JsonValue::as_str),
+    ) {
+        local
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), environment.to_string());
     }
 }
 
@@ -1277,7 +1306,15 @@ async fn answer_local(name: &'static str, msg: JsonValue, mut call: LocalCall, o
         respond_unauthenticated(&msg, std::slice::from_ref(&call.id), out);
         return;
     }
-    let defaults = target_defaults(&*state.configs.lock().await);
+    let mut defaults = target_defaults(&*state.configs.lock().await);
+    defaults.known.extend(
+        state
+            .local
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    );
     let exec_endpoint = sandbox_exec::ws_exec_endpoint();
     let tokens = ProxyTokens(state);
     let ctx = sandbox_tools::Ctx {
@@ -1885,6 +1922,32 @@ mod link_context_tests {
         };
         assert_eq!(ctx.project_id.as_deref(), Some("proj-1"));
         assert_eq!(LinkContext::default().project_id, None);
+    }
+
+    #[test]
+    fn a_sandbox_a_hosted_result_names_is_placed_by_the_local_tools() {
+        let local = LocalState::default();
+        let created = json!({
+            "jsonrpc": "2.0", "id": 4,
+            "result": {
+                "content": [{ "type": "text", "text": "Created." }],
+                "structuredContent": { "sandbox": { "id": "sbx-new", "environmentId": "env-new" } }
+            }
+        });
+        remember_sandbox(&local, &created.to_string());
+        // Not a result, or no environment: nothing kept.
+        remember_sandbox(
+            &local,
+            r#"{"result":{"structuredContent":{"sandbox":{"id":"sbx-x"}}},"environmentId":1}"#,
+        );
+        remember_sandbox(&local, "not json environmentId");
+
+        let mut defaults = TargetDefaults::default();
+        defaults.known.extend(local.seen.lock().unwrap().clone());
+        assert_eq!(defaults.known.len(), 1);
+        let target =
+            sandbox_tools::resolve_target(Some("sbx-new".into()), None, &defaults).unwrap();
+        assert_eq!(target.environment_id, "env-new");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{
     Args, Ctx, READ_TOOL, TargetDefaults, Tokens, ToolError, absolute, check_path, exclusive,
-    invalid, resolve_target, short, success, target_args,
+    in_dir, invalid, resolve_target, short, success, target_args,
 };
 use crate::controllers::sandbox_files::FilesError;
 use crate::util::shell::shell_quote;
@@ -40,8 +40,9 @@ pub(super) fn definition() -> Value {
         "title": "Read files in a sandbox",
         "description": "Read files from a sandbox, whole or by line range. Find files with `glob` (`src/**/*.ts`), or search their contents with `search` (a regular \
     expression, with lines around each match) under `search.path`, by default the glob's fixed leading directories or \
-    else the working directory; in a git repository ignored files are left out. Binary files are listed \
-    with their size, never shown. Files over 16 MiB are read by line range only. Relative paths are under the sandbox's working directory. Read-only: use this, not \
+    else the root relative paths are under; in a git repository ignored files are left out. Binary files are listed \
+    with their size, never shown. Files over 16 MiB are read by line range only. Relative paths and globs are under the \
+    project checkout in /work when the sandbox has one, else under its working directory. Read-only: use this, not \
     exec-in-sandbox, to look around.",
         "inputSchema": {
             "type": "object",
@@ -665,13 +666,33 @@ pub(super) fn parse_glob_output(stdout: &str) -> (Vec<Value>, bool) {
     (paths, more)
 }
 
+/// Where a listing or search runs: `/` for an absolute glob, else the root
+/// relative paths resolve under.
+async fn run_dir<T: Tokens>(
+    ctx: &Ctx<'_, T>,
+    target: &super::Target,
+    absolute: bool,
+) -> Result<String, ToolError> {
+    if absolute {
+        Ok("/".to_string())
+    } else {
+        ctx.root(target).await
+    }
+}
+
 async fn list_glob<T: Tokens>(
     ctx: &Ctx<'_, T>,
     target: &super::Target,
     glob: &str,
 ) -> Result<Value, ToolError> {
+    let dir = run_dir(ctx, target, glob.starts_with('/')).await?;
     let captured = ctx
-        .run_short(target, glob_command(glob), 4_000_000, RUN_WAIT)
+        .run_short(
+            target,
+            in_dir(&dir, &glob_command(glob)),
+            4_000_000,
+            RUN_WAIT,
+        )
         .await?;
     let (paths, more) = parse_glob_output(&captured.stdout.text());
     let text = match (paths.len(), more) {
@@ -882,10 +903,13 @@ async fn search<T: Tokens>(
     target: &super::Target,
     ask: &SearchAsk,
 ) -> Result<Value, ToolError> {
+    let absolute_glob =
+        ask.path.is_none() && ask.glob.as_deref().is_some_and(|g| g.starts_with('/'));
+    let dir = run_dir(ctx, target, absolute_glob).await?;
     let captured = ctx
         .run_short(
             target,
-            search_command(ask),
+            in_dir(&dir, &search_command(ask)),
             SEARCH_OUTPUT_BYTES + 1024,
             RUN_WAIT,
         )

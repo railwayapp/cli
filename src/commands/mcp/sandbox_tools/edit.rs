@@ -17,7 +17,8 @@ use super::{
 pub(super) const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
 
 const DESCRIPTION: &str = "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
-    Every edit is checked before any is written. Relative paths are under the sandbox's working directory. To run \
+    Every edit is checked before any is written. Relative paths are under the \
+    project checkout in /work when the sandbox has one, else under its working directory. To run \
     commands use exec-in-sandbox.";
 
 pub(super) fn definition() -> Value {

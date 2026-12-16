@@ -180,6 +180,40 @@ impl Tail {
     }
 }
 
+/// Where a sandbox keeps the projects its stack runs: one checkout each.
+const WORK_ROOT: &str = "/work";
+
+/// Prints the checkout under `$1` whose stack state
+/// (`.railway/local/engine.json`) was written last, else the working
+/// directory.
+const WORKSPACE_ROOT_SCRIPT: &str = r#"f=$(ls -1t -- "$1"/*/.railway/local/engine.json 2>/dev/null | head -n 1); if [ -n "$f" ]; then printf '%s\n' "${f%/.railway/local/engine.json}"; else pwd; fi"#;
+
+/// A short command that prints the sandbox's stack workspace, else its
+/// working directory. Read its answer with [`root_of`].
+pub fn workspace_root_command() -> String {
+    format!(
+        "sh -c {} sh {WORK_ROOT}",
+        crate::util::shell::shell_quote(WORKSPACE_ROOT_SCRIPT)
+    )
+}
+
+/// The directory [`workspace_root_command`] printed.
+pub fn root_of(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with('/'))
+        .map(str::to_string)
+}
+
+/// Whether a directory [`workspace_root_command`] printed is a stack
+/// workspace (and not the working directory).
+pub fn is_stack_workspace(root: &str) -> bool {
+    root.strip_prefix(WORK_ROOT)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| !name.is_empty())
+}
+
 /// One command run for a caller that is not a terminal: nothing is printed,
 /// output is kept, and the call returns at a deadline with the command still
 /// running in its durable session.
