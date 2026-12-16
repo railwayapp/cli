@@ -425,7 +425,9 @@ pub struct DevDetection {
 }
 
 /// The candidates, in order: launch's dev command when it reloads by itself; the engine's watch form of the declared
-/// start command; launch's dev command that does not reload. No answer from launch: no second rule set. Pure.
+/// start command; launch's dev command that does not reload. A service whose declared start command is its own (not
+/// the repo's start) runs that before launch's dev command: its watch form, else the command as is. No answer from
+/// launch: no second rule set. Pure.
 pub fn detect_dev(said: &LaunchSaid, files: &dyn DevFiles, start: Option<&str>) -> DevDetection {
     let service = match said {
         LaunchSaid::Ok { service, .. } => service.as_deref(),
@@ -447,10 +449,35 @@ pub fn detect_dev(said: &LaunchSaid, files: &dyn DevFiles, start: Option<&str>) 
         })
     });
     let watch = watch_form_of(start, files);
-    let ordered = if theirs.as_ref().is_some_and(|t| t.reload != DevReload::None) {
-        [theirs, watch]
-    } else {
-        [watch, theirs]
+    // A start command of the service's own (not the repo's start) runs instead of launch's dev command that
+    // reloads by itself: its watch form, else the command itself.
+    let repo_start = json_object(files.read("package.json")).and_then(|pkg| {
+        pkg.get("scripts")?
+            .get("start")?
+            .as_str()
+            .map(str::to_string)
+    });
+    let own_start = start
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !PM_START.is_match(s))
+        .filter(|s| repo_start.as_deref().map(str::trim) != Some(*s));
+    let reloads = theirs.as_ref().is_some_and(|t| t.reload != DevReload::None);
+    let ordered = match own_start {
+        Some(own) if reloads => {
+            let as_is = DevCommand {
+                command: own.to_string(),
+                reload: reload_class(
+                    own,
+                    service.and_then(|s| s.framework.as_deref()),
+                    Some(files),
+                ),
+                rule: "the service's own start command".into(),
+                by: DevBy::Ours,
+            };
+            [watch.or(Some(as_is)), None]
+        }
+        _ if reloads => [theirs, watch],
+        _ => [watch, theirs],
     };
     let mut candidates: Vec<DevCommand> = Vec::new();
     for each in ordered.into_iter().flatten() {
@@ -667,6 +694,58 @@ mod tests {
         assert_eq!(
             reload_class("vite-node run.ts", None, None),
             DevReload::None
+        );
+    }
+
+    // A start command of the service's own runs instead of the repo's dev script: its watch form, else as is
+    // (restarted on an edit); with no start command, or the repo's own start, the dev script comes first as before.
+    #[test]
+    fn a_services_own_start_command_over_the_repos_dev_script() {
+        let repo = tree(&[
+            (
+                "package.json",
+                r#"{"scripts":{"dev":"tsx watch server.ts","start":"node server.js"}}"#,
+            ),
+            ("server.js", ""),
+            ("worker.js", ""),
+        ]);
+        let launch = LaunchSaid::Ok {
+            service: Some(Box::new(LaunchService {
+                dev: Some("npm run dev".into()),
+                ..Default::default()
+            })),
+            ms: None,
+        };
+        let first = |start: Option<&str>| {
+            detect_dev(&launch, &repo, start)
+                .candidates
+                .first()
+                .map(|c| (c.command.clone(), c.reload))
+        };
+        let worker = r#"node -e "setInterval(() => console.log('worker alive'), 5000)""#;
+        assert_eq!(first(Some(worker)), Some((worker.into(), DevReload::None)));
+        assert_eq!(
+            detect_dev(&launch, &repo, Some(worker)).candidates.len(),
+            1,
+            "the repo's dev script is not used for it"
+        );
+        for start in [
+            None,
+            Some(""),
+            Some("npm start"),
+            Some("pnpm start"),
+            Some("bun run start"),
+            Some("node server.js"),
+        ] {
+            assert_eq!(
+                first(start),
+                Some(("npm run dev".into(), DevReload::Watches)),
+                "{start:?}"
+            );
+        }
+        assert_eq!(
+            first(Some("node worker.js")),
+            Some(("node --watch worker.js".into(), DevReload::Watches))
         );
     }
 

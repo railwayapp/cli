@@ -2695,4 +2695,54 @@ mod tests {
             "the edit's failure says the replace"
         );
     }
+
+    // A command set by a request that does not watch its own files is restarted on an edit; one that does is left
+    // to reload itself.
+    #[tokio::test]
+    async fn a_set_command_is_restarted_on_an_edit_unless_it_watches() {
+        use crate::commands::stack_engine::devmode::plan::tests::{dev, plan};
+        use crate::commands::stack_engine::devmode::state::{DevSet, DevState};
+        let edit_under = |command: &str| {
+            let state = DevState {
+                set: Some(
+                    [(
+                        "api".to_string(),
+                        DevSet {
+                            command: Some(command.into()),
+                            forbid: false,
+                            at: None,
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..DevState::default()
+            };
+            classify_edit(
+                &paths(&["api/src/index.ts"]),
+                &dev(plan(), &state),
+                Some(".railway"),
+            )
+            .targets
+        };
+        let plain = reloading("api", Some(1400));
+        let ran = sync(
+            &edit_under(r#"node -e "setInterval(() => console.log('worker alive'), 5000)""#),
+            &plain,
+            SyncOptions::since(1100),
+        )
+        .await;
+        assert_eq!(ran.synced["api"].how, SyncedHow::Restarted);
+        assert!(restarted_any(&plain));
+
+        let watching = reloading("api", Some(1400));
+        let ran = sync(
+            &edit_under("node --watch src/index.ts"),
+            &watching,
+            SyncOptions::since(1100),
+        )
+        .await;
+        assert_eq!(ran.synced["api"].how, SyncedHow::ReloadSeen);
+        assert!(!restarted_any(&watching));
+    }
 }

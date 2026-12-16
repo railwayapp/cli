@@ -20,7 +20,7 @@ use super::*;
     hide = true,
     subcommand_required = true,
     arg_required_else_help = true,
-    after_help = "Examples:\n\n  railway stack up -d\n  railway stack status\n  railway stack logs web -f\n  railway stack exec web -- ls -la\n  railway stack job sweep\n  railway stack down"
+    after_help = "Examples:\n\n  railway stack up -d\n  railway stack status\n  railway stack logs web -f\n  railway stack exec web -- ls -la\n  railway stack job sweep\n  railway stack dev worker -- node worker.js\n  railway stack down"
 )]
 pub struct Args {
     #[clap(subcommand)]
@@ -42,6 +42,11 @@ enum Command {
     Exec(ExecArgs),
     /// Run a cron service's job once now, and exit with its exit code
     Job(JobArgs),
+    /// Set the command a service runs here, run it as built, or go back to the engine's choice
+    #[clap(
+        after_help = "Examples:\n\n  railway stack dev worker -- node worker.js\n  railway stack dev web --forbid\n  railway stack dev worker --clear"
+    )]
+    Dev(DevArgs),
     /// Run the local engine in the foreground (for Railway's tools)
     #[clap(
         hide = true,
@@ -147,6 +152,34 @@ struct JobArgs {
     dir: Option<PathBuf>,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Debug, Parser)]
+#[clap(group(clap::ArgGroup::new("what").required(true).args(["command", "forbid", "clear"])))]
+struct DevArgs {
+    /// The service
+    service: String,
+
+    /// The command the service runs, after `--`
+    #[clap(last = true, value_name = "COMMAND")]
+    command: Vec<String>,
+
+    /// Run the service as built, with no dev command
+    #[clap(long)]
+    forbid: bool,
+
+    /// Go back to the command the engine chooses
+    #[clap(long)]
+    clear: bool,
+
+    /// The project's directory (default: the current directory)
+    #[clap(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+
+    /// Print the engine's answer as JSON
+    #[clap(long)]
+    json: bool,
+}
+
 pub use platform::{RelayArgs, ServeArgs, capabilities, relay, serve};
 
 pub async fn command(args: Args) -> Result<()> {
@@ -189,7 +222,7 @@ mod client {
     };
     pub use crate::commands::stack_engine::{RelayArgs, ServeArgs, relay, serve};
 
-    use super::{Command, DirArgs, ExecArgs, JobArgs, LogsArgs, StatusArgs, UpArgs};
+    use super::{Command, DevArgs, DirArgs, ExecArgs, JobArgs, LogsArgs, StatusArgs, UpArgs};
 
     /// What `railway version --json` says of the engine: what `serve --version-json` prints.
     pub fn capabilities() -> Value {
@@ -204,6 +237,7 @@ mod client {
             Command::Logs(args) => logs(args).await,
             Command::Exec(args) => exec(args).await,
             Command::Job(args) => job(args).await,
+            Command::Dev(args) => dev(args).await,
             Command::Serve(_) | Command::Relay(_) => Ok(()),
         }
     }
@@ -833,6 +867,78 @@ mod client {
         }
     }
 
+    // ---- dev -----------------------------------------------------------------------------------------------------
+
+    async fn dev(args: DevArgs) -> Result<()> {
+        let paths = project_paths(args.dir.clone())?;
+        let engine = Engine::find(&paths)
+            .await
+            .with_context(|| no_engine(&paths))?;
+        let path = format!("/v1/services/{}/dev", segment(&args.service));
+        let reply = engine.ask("PUT", &path, Some(&dev_body(&args)?)).await?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&reply)?);
+        }
+        let said = dev_said(&reply);
+        if !args.json {
+            match &said {
+                Ok(text) => print!("{text}"),
+                Err(text) => eprint!("{text}"),
+            }
+        }
+        match said {
+            Ok(_) => Ok(()),
+            Err(_) => bail!("{} was not set", args.service),
+        }
+    }
+
+    /// The body of `PUT /v1/services/<service>/dev`: one word is a whole command line; more are quoted for a shell.
+    pub(super) fn dev_body(args: &DevArgs) -> Result<Value> {
+        if args.forbid {
+            return Ok(json!({ "forbid": true }));
+        }
+        if args.clear {
+            return Ok(json!({ "clear": true }));
+        }
+        let command = match args.command.as_slice() {
+            [one] => one.clone(),
+            many => shlex::try_join(many.iter().map(String::as_str))
+                .context("the command cannot be quoted for a shell")?,
+        };
+        Ok(json!({ "command": command }))
+    }
+
+    /// What the engine says the service now runs, in plain lines; `Err` when it was not set or did not come up.
+    pub(super) fn dev_said(reply: &Value) -> std::result::Result<String, String> {
+        use std::fmt::Write;
+        let mut out = String::new();
+        if let Some(error) = reply["error"].as_str() {
+            return Err(format!("{error}\n"));
+        }
+        let service = reply["service"].as_str().unwrap_or("the service");
+        let mode = reply["mode"].as_str().unwrap_or("unknown");
+        let _ = writeln!(out, "{service}: {mode}");
+        if let Some(command) = reply["command"].as_str() {
+            let _ = writeln!(out, "  runs: {command}");
+        }
+        if let Some(chosen) = reply["chosen"].as_str() {
+            let _ = writeln!(out, "  why: {chosen}");
+        }
+        if let Some(fell) = reply["fellBack"].as_str() {
+            let _ = writeln!(out, "  fell back: {fell}");
+        }
+        for line in reply["lines"].as_array().into_iter().flatten() {
+            if let Some(line) = line.as_str() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if reply["ok"] == json!(true) {
+            Ok(out)
+        } else {
+            Err(out)
+        }
+    }
+
     // ---- job -----------------------------------------------------------------------------------------------------
 
     /// The engine runs the job to its end (or to the call's limit) and answers once, with all its output: there is
@@ -1047,5 +1153,82 @@ mod tests {
         let (_, exec) = stack.subcommand().unwrap();
         let command: Vec<&String> = exec.get_many::<String>("command").unwrap().collect();
         assert_eq!(command, ["ls", "-la"]);
+    }
+
+    // `dev` takes a service and one of a command after `--`, `--forbid` or `--clear`; the engine's route gets the
+    // command as one shell line, and its answer is said plainly.
+    #[test]
+    fn dev_sets_a_command_forbids_or_clears() {
+        use super::client::{dev_body, dev_said};
+        use clap::FromArgMatches;
+        use serde_json::json;
+        for words in [
+            &["stack", "dev", "worker"][..],
+            &["stack", "dev", "worker", "--forbid", "--clear"],
+            &[
+                "stack",
+                "dev",
+                "worker",
+                "--clear",
+                "--",
+                "node",
+                "worker.js",
+            ],
+        ] {
+            assert!(
+                crate::build_args()
+                    .try_get_matches_from(std::iter::once("railway").chain(words.iter().copied()))
+                    .is_err(),
+                "{words:?}"
+            );
+        }
+        let body = |words: &[&str]| {
+            let matches = parse(words);
+            let (_, stack) = matches.subcommand().unwrap();
+            let (name, dev) = stack.subcommand().unwrap();
+            assert_eq!(name, "dev");
+            dev_body(&super::DevArgs::from_arg_matches(dev).unwrap()).unwrap()
+        };
+        assert_eq!(
+            body(&[
+                "stack",
+                "dev",
+                "worker",
+                "--",
+                "node",
+                "-e",
+                "console.log('worker alive')"
+            ]),
+            json!({ "command": "node -e \"console.log('worker alive')\"" })
+        );
+        assert_eq!(
+            body(&["stack", "dev", "worker", "--", "npm run worker"]),
+            json!({ "command": "npm run worker" })
+        );
+        assert_eq!(
+            body(&["stack", "dev", "web", "--forbid"]),
+            json!({ "forbid": true })
+        );
+        assert_eq!(
+            body(&["stack", "dev", "web", "--clear"]),
+            json!({ "clear": true })
+        );
+
+        let set = json!({ "ok": true, "service": "worker", "mode": "restarts on edit", "command": "node worker.js", "chosen": "set by a request: node worker.js" });
+        assert_eq!(
+            dev_said(&set),
+            Ok("worker: restarts on edit\n  runs: node worker.js\n  why: set by a request: node worker.js\n".to_string())
+        );
+        let unknown = json!({ "ok": false, "error": "no service named nope in this slice" });
+        assert_eq!(
+            dev_said(&unknown),
+            Err("no service named nope in this slice\n".to_string())
+        );
+        let failed = json!({ "ok": false, "service": "worker", "mode": "restarts on edit", "lines": ["error: build failed"] });
+        assert!(
+            dev_said(&failed)
+                .unwrap_err()
+                .contains("  error: build failed\n")
+        );
     }
 }
