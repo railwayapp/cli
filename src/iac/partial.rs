@@ -51,13 +51,43 @@ pub fn nameless_file_message() -> String {
     "This environment already has named IaC partials. Export `const partial = \"<name>\"` from this file instead of managing the whole project.".to_string()
 }
 
+/// Whether an apply must run with no changes so the server records ownership.
+/// Only named partials are recorded: the server never stores whole-project
+/// (`*`) ownership, so a whole-project file has nothing to claim.
 pub fn needs_partial_claim_apply(
     declared: &[String],
     owners: Option<&IacPartials>,
     partial: Option<&str>,
 ) -> bool {
     let p = effective_partial(partial);
+    if p == PROJECT_PARTIAL {
+        return false;
+    }
     declared
         .iter()
         .any(|address| owner_of(owners, address) != Some(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_named_partials_claim_unowned_resources() {
+        let declared = vec!["service.api".to_string()];
+        let empty = IacPartials::new();
+        assert!(!needs_partial_claim_apply(&declared, Some(&empty), None));
+        assert!(needs_partial_claim_apply(
+            &declared,
+            Some(&empty),
+            Some("web")
+        ));
+
+        let owned = IacPartials::from([("service.api".to_string(), "web".to_string())]);
+        assert!(!needs_partial_claim_apply(
+            &declared,
+            Some(&owned),
+            Some("web")
+        ));
+    }
 }
