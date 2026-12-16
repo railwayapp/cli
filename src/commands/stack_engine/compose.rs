@@ -568,6 +568,22 @@ pub fn escape(value: &str) -> String {
     value.replace('$', "$$")
 }
 
+/// The `NODE_ENV` a dev-mode service runs with when its variables leave it unset, empty or `production`.
+pub const DEV_NODE_ENV: &str = "development";
+
+/// A dev-mode service's variables as its container gets them: `NODE_ENV` is `development` unless the variables give
+/// it some other value than `production`. A built image carries `NODE_ENV=production` for deploys (Railpack bakes it
+/// in), and a dev server run under it (Vite, Astro) watches no files and sends no live reload. On a laptop
+/// `npm run dev` runs with it unset, and `next dev` and Vite take that as `development`.
+pub fn with_dev_node_env(environment: &mut IndexMap<String, String>) {
+    if matches!(
+        environment.get("NODE_ENV").map(String::as_str),
+        None | Some("") | Some("production")
+    ) {
+        environment.insert("NODE_ENV".into(), DEV_NODE_ENV.into());
+    }
+}
+
 fn labels(pairs: &[(&str, &str)]) -> IndexMap<String, String> {
     pairs
         .iter()
@@ -645,7 +661,7 @@ fn render_service(
     services: &mut IndexMap<String, ComposeService>,
     keys: &mut Keys,
 ) {
-    let environment: IndexMap<String, String> = service
+    let mut environment: IndexMap<String, String> = service
         .env
         .iter()
         .map(|(name, entry)| (name.to_string(), escape(&entry.value)))
@@ -664,6 +680,9 @@ fn render_service(
     } else {
         None
     };
+    if dev.is_some() {
+        with_dev_node_env(&mut environment);
+    }
     let mut mounted = Vec::new();
     if let (Some(dev), Some(build)) = (dev, service.build.as_ref()) {
         mounted.push(format!("{}:{}:ro", build.context, dev.mount));
@@ -2691,6 +2710,64 @@ mod tests {
         );
     }
 
+    // A dev-mode service runs its dev command as on a laptop: NODE_ENV is `development` unless the variables give
+    // another value than `production`, overriding the `production` a built image carries (under which a Vite or
+    // Astro dev server sends no live reload). A service run from its image keeps its variables as given.
+    #[test]
+    fn dev_mode_runs_with_node_env_development() {
+        let golden = demo();
+        let mut made = golden.plan.clone();
+        let at = made
+            .services
+            .iter()
+            .position(|s| s.build.is_some() && s.cron.is_none() && s.kind != "database")
+            .unwrap();
+        let key = made.services[at].key.clone();
+        let entry = |value: &str| crate::commands::stack_engine::types::VarEntry {
+            value: value.into(),
+            origin: crate::commands::stack_engine::types::Origin::Config,
+            detail: None,
+            masked: None,
+        };
+        let node_env = |made: &LocalPlan| -> Option<String> {
+            render(made, &golden.env, &golden.options)
+                .compose
+                .services
+                .get(&key)
+                .unwrap()
+                .environment
+                .as_ref()
+                .unwrap()
+                .get("NODE_ENV")
+                .cloned()
+        };
+
+        // Run from the image: as the variables say, nothing added.
+        made.services[at].env.remove("NODE_ENV");
+        assert_eq!(node_env(&made), None);
+        made.services[at]
+            .env
+            .insert("NODE_ENV".into(), entry("production"));
+        assert_eq!(node_env(&made).as_deref(), Some("production"));
+
+        made.services[at].dev = Some(plan::DevSpec {
+            command: Some("astro dev --host 0.0.0.0".into()),
+            reload: crate::commands::stack_engine::types::Reload::Watches,
+            mount: "/app".into(),
+            keep: vec!["node_modules".into()],
+            install: None,
+        });
+        assert_eq!(node_env(&made).as_deref(), Some(DEV_NODE_ENV));
+        made.services[at].env.remove("NODE_ENV");
+        assert_eq!(node_env(&made).as_deref(), Some(DEV_NODE_ENV));
+        made.services[at].env.insert("NODE_ENV".into(), entry(""));
+        assert_eq!(node_env(&made).as_deref(), Some(DEV_NODE_ENV));
+        made.services[at]
+            .env
+            .insert("NODE_ENV".into(), entry("test"));
+        assert_eq!(node_env(&made).as_deref(), Some("test"));
+    }
+
     fn v<T: Serialize>(x: &T) -> Value {
         serde_json::to_value(x).unwrap()
     }
@@ -2764,9 +2841,17 @@ mod tests {
         for service in plan.services.iter().filter(|s| s.kind != "database") {
             let mine = services.get(&service.key).unwrap();
             let theirs = dev.compose.services.get(&service.key).unwrap();
+            // The same variables, but the dev command's NODE_ENV (see `with_dev_node_env`).
+            let mut given = theirs.environment.clone().unwrap();
+            if service.dev.is_some() && service.build.is_some() {
+                match service.env.get("NODE_ENV") {
+                    Some(entry) => given.insert("NODE_ENV".into(), escape(&entry.value)),
+                    None => given.shift_remove("NODE_ENV"),
+                };
+            }
             assert_eq!(
                 v(&mine.environment),
-                v(&theirs.environment),
+                v(&Some(given)),
                 "{}: the same variables",
                 service.key
             );
