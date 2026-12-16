@@ -1772,25 +1772,29 @@ mod protocol {
     #[tokio::test]
     async fn relative_paths_and_globs_resolve_in_the_stack_workspace() {
         // The root the sandbox prints: its stack workspace, else its working
-        // directory (run here, on a stand-in for /work).
-        let run = |root: &std::path::Path| {
-            let command = crate::controllers::sandbox_exec::workspace_root_command()
-                .replace(" sh /work", &format!(" sh {}", root.display()));
-            let out = std::process::Command::new("sh")
-                .args(["-c", &command])
-                .current_dir(root)
-                .output()
-                .unwrap();
-            crate::controllers::sandbox_exec::root_of(&String::from_utf8_lossy(&out.stdout))
-                .unwrap()
-        };
-        let work = tempfile::tempdir().unwrap();
-        let work = work.path().canonicalize().unwrap();
-        std::fs::create_dir_all(work.join("other")).unwrap();
-        assert_eq!(run(&work), work.display().to_string());
-        std::fs::create_dir_all(work.join("app/.railway/local")).unwrap();
-        std::fs::write(work.join("app/.railway/local/engine.json"), "{}").unwrap();
-        assert_eq!(run(&work), work.join("app").display().to_string());
+        // directory (run here, on a stand-in for /work). The command is POSIX
+        // sh for a Linux sandbox; a Windows host's sh rewrites the paths.
+        #[cfg(unix)]
+        {
+            let run = |root: &std::path::Path| {
+                let command = crate::controllers::sandbox_exec::workspace_root_command()
+                    .replace(" sh /work", &format!(" sh {}", root.display()));
+                let out = std::process::Command::new("sh")
+                    .args(["-c", &command])
+                    .current_dir(root)
+                    .output()
+                    .unwrap();
+                crate::controllers::sandbox_exec::root_of(&String::from_utf8_lossy(&out.stdout))
+                    .unwrap()
+            };
+            let work = tempfile::tempdir().unwrap();
+            let work = work.path().canonicalize().unwrap();
+            std::fs::create_dir_all(work.join("other")).unwrap();
+            assert_eq!(run(&work), work.display().to_string());
+            std::fs::create_dir_all(work.join("app/.railway/local")).unwrap();
+            std::fs::write(work.join("app/.railway/local/engine.json"), "{}").unwrap();
+            assert_eq!(run(&work), work.join("app").display().to_string());
+        }
 
         // A listing and a search run from it; an absolute glob from `/`.
         let h = Harness::new().await;
