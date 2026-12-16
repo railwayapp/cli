@@ -4681,3 +4681,78 @@ fn pulled_ha_cluster_plans_nothing() {
     assert!(result.changes.is_empty(), "{:?}", result.changes);
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
 }
+
+#[test]
+fn mongo_ha_root_keeps_its_image_and_start_after_conversion() {
+    let mongo_ha = "ghcr.io/railwayapp-templates/mongo-ha/mongo:8.0";
+    let current = environment_config_to_graph(
+        &json!({
+            "services": {
+                "m-1": {
+                    "source": { "image": mongo_ha },
+                    "clusterRole": "root",
+                    "haTemplateCode": "mongo-ha",
+                    "volumeMounts": { "vol-1": { "mountPath": "/data/db" } }
+                },
+                "m-2": {
+                    "source": { "image": mongo_ha },
+                    "clusterRole": "replica",
+                    "parentServiceId": "m-1",
+                    "volumeMounts": { "vol-2": { "mountPath": "/data/db" } }
+                }
+            },
+            "volumes": {
+                "vol-1": { "sizeMB": 5000, "region": "us-west2" },
+                "vol-2": { "sizeMB": 5000, "region": "us-west2" }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[
+                ("m-1", "mongo"),
+                ("m-2", "mongo-2"),
+            ]),
+            volume_names_by_id: super::compiler::map_from_str(&[
+                ("vol-1", "mongo-volume"),
+                ("vol-2", "mongo-2-volume"),
+            ]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[
+                ("m-1", "tpl"),
+                ("m-2", "tpl"),
+            ]),
+            ..Default::default()
+        },
+    );
+    // The pre-conversion file: stock image plus a custom start script.
+    let mut desired_mongo = json!({
+        "address": "database.mongo", "type": "database", "kind": "database",
+        "engine": "mongo", "name": "mongo", "image": "mongo:8.0",
+        "source": image("mongo:8.0"),
+        "deploy": { "startCommand": "bash -c ./init.sh" },
+    });
+    desired_mongo["defaultMountPath"] = json!("/data/db");
+    let result = diff(&current, &graph_from(vec![desired_mongo]));
+    assert!(result.changes.is_empty(), "{:?}", result.changes);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("image and start command")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn omitted_start_command_does_not_clear_an_ha_members() {
+    let current = postgres_ha_project();
+    let result = diff(&current, &graph_from(vec![postgres("Postgres", None)]));
+    assert!(
+        !result
+            .changes
+            .iter()
+            .any(|c| c.to_string().contains("startCommand")),
+        "{:?}",
+        result.changes
+    );
+}
