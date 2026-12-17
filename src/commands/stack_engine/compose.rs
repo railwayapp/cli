@@ -223,6 +223,8 @@ pub struct ComposeService {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_search: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_hosts: Option<Vec<String>>,
 }
 
@@ -1067,11 +1069,18 @@ fn restart_by_label(services: &mut IndexMap<String, ComposeService>) {
     }
 }
 
-/// The container network's own DNS servers and extra hosts, given to every container.
+/// The container network's own DNS servers and extra hosts, given to every container, and no search domains.
+///
+/// With the machine's search domains (`railway.internal` on Railway), a name Docker's resolver does not hold, such as
+/// a service whose container is stopped, is asked again as `<name>.railway.internal` and answered by the environment's
+/// own service. `.` is Docker's way of saying none.
 fn with_network_options(
     services: &mut IndexMap<String, ComposeService>,
     options: &ContainerNetwork,
 ) {
+    for service in services.values_mut() {
+        service.dns_search = Some(vec![".".into()]);
+    }
     if let Some(dns) = options.dns.as_ref().filter(|d| !d.is_empty()) {
         for service in services.values_mut() {
             service.dns = Some(dns.clone());
@@ -2425,6 +2434,24 @@ mod tests {
         assert!(isolated.compose.services.len() > 5);
         for (name, service) in isolated.compose.services.iter() {
             assert_eq!(service.dns.as_ref().unwrap(), &named, "{name}");
+        }
+    }
+
+    // A stopped service's short name must not resolve through the machine's search domains to the environment's own
+    // service: the router and every other container resolve names on the project's network only.
+    #[test]
+    fn no_container_resolves_through_the_machines_search_domains() {
+        for name in golden_names() {
+            let golden = load(&name);
+            let rendered = render(&golden.plan, &golden.env, &golden.options);
+            assert!(rendered.compose.services.contains_key(ROUTER_KEY), "{name}");
+            for (key, service) in rendered.compose.services.iter() {
+                assert_eq!(
+                    service.dns_search.as_deref(),
+                    Some(&[".".to_string()][..]),
+                    "{name}: {key}"
+                );
+            }
         }
     }
 
