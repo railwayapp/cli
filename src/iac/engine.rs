@@ -524,31 +524,57 @@ fn record_apply_outcome(apply_result: &Value, diagnostics: &mut Vec<Value>) -> b
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let failed_changes = changes
+    let failed = changes
         .iter()
         .filter(|change| change.get("status").and_then(Value::as_str) == Some("failed"))
-        .map(|change| {
-            change
-                .get("summary")
-                .or_else(|| change.get("path"))
-                .or_else(|| change.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("change")
-                .to_string()
+        .collect::<Vec<_>>();
+    let failed_labels = failed
+        .iter()
+        .filter_map(|change| {
+            ["summary", "path"]
+                .iter()
+                .find_map(|key| {
+                    change
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_string)
         })
         .collect::<Vec<_>>();
-    let succeeded = matches!(status, "applied" | "staged") && failed_changes.is_empty();
+    let succeeded = matches!(status, "applied" | "staged") && failed.is_empty();
     if succeeded {
         return true;
     }
-    let message = if failed_changes.is_empty() {
-        format!("Apply finished with status {status}")
-    } else {
-        format!(
-            "Apply finished with status {status}; failed changes: {}",
-            failed_changes.join(", ")
-        )
-    };
+    // Backboard puts the reason in `diagnostics`; per-change entries often carry no label.
+    let reasons = apply_result
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|d| {
+                    d.get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| d.as_str())
+                })
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut message = format!("Apply finished with status {status}");
+    if !reasons.is_empty() {
+        message.push_str(&format!(": {}", reasons.join("; ")));
+    }
+    if !failed_labels.is_empty() {
+        message.push_str(&format!(" (failed changes: {})", failed_labels.join(", ")));
+    } else if !failed.is_empty() {
+        let n = failed.len();
+        message.push_str(&format!(
+            " ({n} change{} failed)",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
     diagnostics.push(json!({
         "severity": "error",
         "code": "APPLY_FAILED",
@@ -1159,6 +1185,27 @@ mod tests {
         );
         assert_eq!(wire["ok"], false);
         assert!(has_apply_failed_diagnostic(&wire));
+    }
+
+    #[test]
+    fn failed_apply_shows_backboard_reason_not_unlabeled_changes() {
+        let wire = wire_after_apply(
+            true,
+            json!({
+                "status": "failed",
+                "diagnostics": [{ "message": "Restore the volume before mounting it; it is scheduled for deletion.", "workflowId": "w" }],
+                "changes": [
+                    { "kind": "change", "path": null, "summary": null, "status": "failed" },
+                    { "kind": "change", "path": null, "summary": null, "status": "failed" }
+                ]
+            }),
+        );
+        assert_eq!(wire["ok"], false);
+        let message = wire["diagnostics"][0]["message"].as_str().unwrap();
+        assert_eq!(
+            message,
+            "Apply finished with status failed: Restore the volume before mounting it; it is scheduled for deletion. (2 changes failed)"
+        );
     }
 
     #[test]
