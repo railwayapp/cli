@@ -391,7 +391,15 @@ pub const WORKSPACE_HOLD_FILE: &str = "engine.hold";
 /// kernel releases it when the process ends however it ends, so it never names a process that is gone, and no
 /// process has to be recognised by its command line for it to hold.
 #[derive(Debug)]
-pub struct WorkspaceHold(#[allow(dead_code)] std::fs::File);
+pub struct WorkspaceHold(std::fs::File);
+
+impl Drop for WorkspaceHold {
+    /// Unlock rather than only close: a child being spawned on another thread shares the open file until it execs,
+    /// and the lock lives until every holder of it closes. Unlocking lets go at once.
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 /// The workspace's lock for this process: `Ok(None)` while another process holds it.
 pub fn hold_workspace(state_dir: &Path) -> std::io::Result<Option<WorkspaceHold>> {
