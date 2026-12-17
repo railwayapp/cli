@@ -398,15 +398,27 @@ fn read_only_variables(
     // The URLs are read under the names the credential was found under.
     let read_only_public_key = credential.variables().database_public_url;
     let read_only_private_key = credential.variables().database_url;
+    let (public_key, private_key) = connection_url_keys(database_type);
     if !variables.contains_key(read_only_public_key)
         && !variables.contains_key(read_only_private_key)
     {
-        return Err(
-            RailwayError::ConnectionVariableNotFound(read_only_private_key.to_string()).into(),
-        );
+        // A cluster member carries the user and the password and no URL: the
+        // cluster's read-only URL is its proxy's. The member is reached at
+        // its own private address as the read-only user. Never at a public
+        // one: a public read-only URL exists only where someone added it.
+        let at_own_address = variables
+            .get(private_key)
+            .filter(|own| !host_is_tcp_proxy(own))
+            .and_then(|own| credential.url_at(own));
+        let Some(url) = at_own_address else {
+            return Err(RailwayError::ConnectionVariableNotFound(
+                read_only_private_key.to_string(),
+            )
+            .into());
+        };
+        variables.insert(read_only_private_key.to_string(), url);
     }
 
-    let (public_key, private_key) = connection_url_keys(database_type);
     for (key, read_only_key) in [
         (public_key, read_only_public_key),
         (private_key, read_only_private_key),
@@ -999,10 +1011,61 @@ mod test {
         assert!(error.contains("no read-only credential"));
         assert!(error.contains("--yes"));
 
-        // The password without either URL: the variable that is missing is named.
+        // The password with no URL of any kind: the variable that is missing
+        // is named.
         let error = read_only_variables(
             &DatabaseType::PostgreSQL,
-            postgres_variables(&[("READONLY_POSTGRES_PASSWORD", "s3cr3t")]),
+            [("READONLY_POSTGRES_PASSWORD", "s3cr3t")]
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            RailwayError::ConnectionVariableNotFound("READONLY_DATABASE_URL".to_string())
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn read_only_reaches_a_cluster_member_at_its_own_private_address() {
+        // A member carries the user and the password; the URL is the proxy's.
+        let variables = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            postgres_variables(&[
+                ("READONLY_POSTGRES_USER", "reporting"),
+                ("READONLY_POSTGRES_PASSWORD", "s3cr3t"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            variables.get("DATABASE_URL").map(String::as_str),
+            Some("postgresql://reporting:s3cr3t@db.railway.internal:5432/railway")
+        );
+        // Its public URL logs in as the read and write user: it is not used,
+        // and no read-only one is made up from it. The member is tunnelled to.
+        assert!(!variables.contains_key("DATABASE_PUBLIC_URL"));
+        assert!(!has_public_proxy(&DatabaseType::PostgreSQL, &variables));
+        assert!(!variables.values().any(|value| value.contains("own")));
+    }
+
+    #[test]
+    fn read_only_never_makes_a_public_url_from_the_database_s_own() {
+        // A private URL that was pointed at the TCP proxy is a public one.
+        let error = read_only_variables(
+            &DatabaseType::PostgreSQL,
+            [
+                ("READONLY_POSTGRES_PASSWORD", "s3cr3t"),
+                (
+                    "DATABASE_URL",
+                    "postgresql://postgres:own@monorail.proxy.rlwy.net:55555/railway",
+                ),
+            ]
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
         )
         .unwrap_err()
         .to_string();

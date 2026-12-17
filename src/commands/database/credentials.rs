@@ -163,6 +163,17 @@ impl ReadOnlyCredential {
         self.variables
     }
 
+    /// `own_url` with this credential in the place of the database's own
+    /// user and password: the same host, port and database, logged in as the
+    /// read-only user. None for a URL that cannot carry a login.
+    pub(crate) fn url_at(&self, own_url: &str) -> Option<String> {
+        let mut url = url::Url::parse(own_url).ok()?;
+        url.host_str()?;
+        url.set_username(&self.user).ok()?;
+        url.set_password(Some(&self.password)).ok()?;
+        Some(url.into())
+    }
+
     /// One `NAME=value` line per variable the credential has.
     fn kv_lines(&self) -> Vec<String> {
         [
