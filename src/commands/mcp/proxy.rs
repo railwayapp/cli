@@ -252,10 +252,11 @@ struct SessionMeta {
     /// Request ids whose arguments the proxy completed, so the outgoing request
     /// can declare it. Cleared as each is sent.
     injected_ids: HashSet<String>,
-    /// The last `tools/list` passed on carried the local sandbox tools (the
-    /// hosted `create-sandbox` was in it). Until then a call naming one is
-    /// forwarded like any other.
-    local_tools_listed: bool,
+    /// The last `tools/list` passed on left the local sandbox tools out (the
+    /// hosted `create-sandbox` was not in it). Before any listing they are
+    /// answered here: a harness may call a tool it listed through an earlier
+    /// proxy process, or one that never lists.
+    local_tools_withheld: bool,
     /// The hosted `tools/list` being read, page by page.
     listing: sandbox_tools::Listing,
 }
@@ -474,10 +475,11 @@ pub async fn serve_proxy() -> Result<()> {
 }
 
 /// The local sandbox tool a message calls, when the proxy answers it itself:
-/// the last listing carried the local tools and no hosted tool has that name.
+/// the last listing did not leave the local tools out and no hosted tool has
+/// that name.
 fn routes_locally(session: &SessionMeta, msg: &JsonValue) -> Option<&'static str> {
     let name = sandbox_tools::local_call_name(msg)?;
-    (session.local_tools_listed && !session.tool_params.contains_key(name)).then_some(name)
+    (!session.local_tools_withheld && !session.tool_params.contains_key(name)).then_some(name)
 }
 
 fn session_result(state: &ProxyState) -> Result<()> {
@@ -1140,7 +1142,7 @@ async fn relay_listing(state: &ProxyState, payload: &str, out: &Out) {
         record_tool_params(&mut session, &parsed);
         // Decided on the listing's last page, over all its pages.
         if let Some(merged) = session.listing.page(&mut parsed) {
-            session.local_tools_listed = !merged.listed.is_empty();
+            session.local_tools_withheld = merged.listed.is_empty();
             for name in merged.shadowed {
                 eprintln!(
                     "railway mcp proxy: the hosted {name} tool is used in place of the local one"
@@ -1951,13 +1953,17 @@ mod link_context_tests {
     }
 
     #[test]
-    fn local_tool_calls_are_answered_here_only_when_listed_and_not_hosted() {
+    fn local_tool_calls_are_answered_here_unless_withheld_or_hosted() {
         let call = json!({
             "jsonrpc": "2.0", "id": 9, "method": "tools/call",
             "params": { "name": "exec-in-sandbox", "arguments": { "command": "ls" } }
         });
         let mut session = SessionMeta::default();
-        // Not listed (create-sandbox was absent): forwarded.
+        // No listing seen in this process: answered here.
+        assert_eq!(routes_locally(&session, &call), Some("exec-in-sandbox"));
+
+        // Withheld (create-sandbox was absent): forwarded.
+        session.local_tools_withheld = true;
         assert_eq!(routes_locally(&session, &call), None);
 
         let mut listing = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [
@@ -1965,7 +1971,7 @@ mod link_context_tests {
             { "name": "sandbox-fork", "inputSchema": { "properties": {} } }
         ] } });
         record_tool_params(&mut session, &listing);
-        session.local_tools_listed = !sandbox_tools::merge_into_listing(&mut listing)
+        session.local_tools_withheld = sandbox_tools::merge_into_listing(&mut listing)
             .listed
             .is_empty();
         assert_eq!(routes_locally(&session, &call), Some("exec-in-sandbox"));
@@ -2425,17 +2431,17 @@ mod session_health_tests {
 
         relay_listing(&state, &listing(&["list-services"]), &tx).await;
         assert_eq!(listed(&mut rx), vec!["list-services"]);
-        assert!(!state.session.lock().await.local_tools_listed);
+        assert!(state.session.lock().await.local_tools_withheld);
 
         // The gated tools alone (no create-sandbox) add nothing.
         relay_listing(&state, &listing(&["list-services", "sandbox-fork"]), &tx).await;
         assert_eq!(listed(&mut rx).len(), 2);
-        assert!(!state.session.lock().await.local_tools_listed);
+        assert!(state.session.lock().await.local_tools_withheld);
 
         // Master's ungated tools: listed.
         relay_listing(&state, &listing(&["list-services", "create-sandbox"]), &tx).await;
         assert_eq!(listed(&mut rx).len(), 5);
-        assert!(state.session.lock().await.local_tools_listed);
+        assert!(!state.session.lock().await.local_tools_withheld);
 
         relay_listing(
             &state,
@@ -2445,7 +2451,7 @@ mod session_health_tests {
         .await;
         assert_eq!(listed(&mut rx).len(), 6);
         let session = state.session.lock().await;
-        assert!(session.local_tools_listed);
+        assert!(!session.local_tools_withheld);
         // Only the hosted tools' parameters are learned.
         assert!(session.tool_params.contains_key("sandbox-fork"));
         assert!(!session.tool_params.contains_key("exec-in-sandbox"));
