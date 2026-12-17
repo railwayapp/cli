@@ -68,6 +68,7 @@ fn go_helper_ident(name: &str) -> &'static str {
         "mysql" => "Mysql",
         "redis" => "Redis",
         "mongo" => "Mongo",
+        "database" => "Database",
         "preserve" => "Preserve",
         "service" => "ServiceNamed",
         "fn" => "Fn",

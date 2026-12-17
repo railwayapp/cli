@@ -943,9 +943,41 @@ fn database_image(resource: &runner::DesiredResource) -> Option<&str> {
 
 /// Whether pull writes this database through its engine helper (`postgres()`)
 /// rather than `database()` with the image it runs.
-fn uses_engine_helper(resource: &runner::DesiredResource, lang: AuthoringLang) -> bool {
-    resource.r#type == "database"
-        && (lang != AuthoringLang::TypeScript || database_image(resource).is_none())
+fn uses_engine_helper(resource: &runner::DesiredResource) -> bool {
+    resource.r#type == "database" && database_image(resource).is_none()
+}
+
+/// The last argument of `database()`: the image, with what the engine helper
+/// would have taken in that language.
+fn database_image_config(
+    lang: AuthoringLang,
+    image: &str,
+    region: Option<&str>,
+    volume: Option<&serde_json::Value>,
+) -> String {
+    match lang {
+        AuthoringLang::TypeScript => {
+            let mut config = serde_json::Map::new();
+            config.insert("image".to_string(), serde_json::json!(image));
+            if let Some(region) = region {
+                config.insert("region".to_string(), serde_json::json!(region));
+            }
+            if let Some(volume) = volume {
+                config.insert("volume".to_string(), volume.clone());
+            }
+            ts_value(&serde_json::Value::Object(config))
+        }
+        AuthoringLang::Python => {
+            let mut fields = vec![format!("image={image:?}")];
+            fields.extend(region.map(|region| format!("region={region:?}")));
+            fields.join(", ")
+        }
+        AuthoringLang::Go => {
+            let mut fields = vec![format!("\"image\": {image:?}")];
+            fields.extend(region.map(|region| format!("\"region\": {region:?}")));
+            format!("map[string]any{{{}}}", fields.join(", "))
+        }
+    }
 }
 
 fn render_graph_as_railway_following(
@@ -1019,32 +1051,37 @@ fn render_graph_as_railway_following(
     if !function_files.is_empty() {
         imports.push("fn");
     }
-    if lang == AuthoringLang::TypeScript
-        && graph
-            .resources
-            .iter()
-            .any(|resource| database_image(resource).is_some())
+    if graph
+        .resources
+        .iter()
+        .any(|resource| database_image(resource).is_some())
     {
         imports.push("database");
     }
     if graph.resources.iter().any(|resource| {
-        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("postgres")
+        uses_engine_helper(resource) && resource.engine.as_deref() == Some("postgres")
     }) {
         imports.push("postgres");
     }
-    if graph.resources.iter().any(|resource| {
-        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("redis")
-    }) {
+    if graph
+        .resources
+        .iter()
+        .any(|resource| uses_engine_helper(resource) && resource.engine.as_deref() == Some("redis"))
+    {
         imports.push("redis");
     }
-    if graph.resources.iter().any(|resource| {
-        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("mysql")
-    }) {
+    if graph
+        .resources
+        .iter()
+        .any(|resource| uses_engine_helper(resource) && resource.engine.as_deref() == Some("mysql"))
+    {
         imports.push("mysql");
     }
-    if graph.resources.iter().any(|resource| {
-        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("mongo")
-    }) {
+    if graph
+        .resources
+        .iter()
+        .any(|resource| uses_engine_helper(resource) && resource.engine.as_deref() == Some("mongo"))
+    {
         imports.push("mongo");
     }
     imports.sort();
@@ -1142,26 +1179,21 @@ fn render_graph_as_railway_following(
                     }
                     // The image the database runs, not the engine default.
                     let call = match database_image(resource) {
-                        Some(image) if lang == AuthoringLang::TypeScript => {
-                            let mut config = serde_json::Map::new();
-                            config.insert("image".to_string(), serde_json::json!(image));
-                            if let Some(region) = region {
-                                config.insert("region".to_string(), serde_json::json!(region));
-                            }
-                            if let Some(volume) = &resource.volume {
-                                config.insert("volume".to_string(), volume.clone());
-                            }
-                            call_helper(
-                                lang,
-                                "database",
-                                &[
-                                    ts_string(&resource.name),
-                                    ts_string(helper),
-                                    ts_value(&serde_json::Value::Object(config)),
-                                ],
-                            )
-                        }
-                        _ => call_helper(lang, helper, &args),
+                        Some(image) => call_helper(
+                            lang,
+                            "database",
+                            &[
+                                ts_string(&resource.name),
+                                ts_string(helper),
+                                database_image_config(
+                                    lang,
+                                    image,
+                                    region,
+                                    resource.volume.as_ref(),
+                                ),
+                            ],
+                        ),
+                        None => call_helper(lang, helper, &args),
                     };
                     out.push_str(&assign_stmt(lang, &var_name, &call));
                     render_database_deploy_overrides(
@@ -3001,12 +3033,11 @@ mod tests {
         redis.image = Some(sentinel.to_string());
         let mut standalone = database_resource("Postgres", "postgres", None);
         standalone.image = Some(stock.to_string());
-        let rendered = render_graph_as_railway(
-            &graph_of(vec![member, redis, standalone]),
-            true,
-            AuthoringLang::TypeScript,
-            true,
-        );
+        standalone.deploy = Some(json!({
+            "multiRegionConfig": { "us-west2": { "numReplicas": 1 } }
+        }));
+        let graph = graph_of(vec![member, redis, standalone]);
+        let rendered = render_graph_as_railway(&graph, true, AuthoringLang::TypeScript, true);
         for (name, engine, image) in [
             ("Postgres-2", "postgres", patroni),
             ("Redis", "redis", sentinel),
@@ -3024,6 +3055,33 @@ mod tests {
             rendered.contains("import { database, defineRailway, project, service }"),
             "{rendered}"
         );
+
+        let python = render_graph_as_railway(&graph, true, AuthoringLang::Python, true);
+        for line in [
+            format!("Postgres2 = database(\"Postgres-2\", \"postgres\", image=\"{patroni}\")"),
+            format!("Redis = database(\"Redis\", \"redis\", image=\"{sentinel}\")"),
+            format!(
+                "Postgres = database(\"Postgres\", \"postgres\", image=\"{stock}\", region=\"us-west2\")"
+            ),
+            "from railway_sdk import database, define_railway, project, service".to_string(),
+        ] {
+            assert!(python.contains(&line), "{line}\n{python}");
+        }
+
+        let go = render_graph_as_railway(&graph, true, AuthoringLang::Go, true);
+        for line in [
+            format!(
+                "railway.Database(\"Postgres-2\", \"postgres\", map[string]any{{\"image\": \"{patroni}\"}})"
+            ),
+            format!(
+                "railway.Database(\"Redis\", \"redis\", map[string]any{{\"image\": \"{sentinel}\"}})"
+            ),
+            format!(
+                "railway.Database(\"Postgres\", \"postgres\", map[string]any{{\"image\": \"{stock}\", \"region\": \"us-west2\"}})"
+            ),
+        ] {
+            assert!(go.contains(&line), "{line}\n{go}");
+        }
     }
 
     #[test]
