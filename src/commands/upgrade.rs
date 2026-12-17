@@ -175,6 +175,13 @@ fn verification_path(method: InstallMethod, executable: &std::path::Path) -> std
                 }
             }
         }
+    } else if method == InstallMethod::Mise
+        && let Some(installs) = executable
+            .ancestors()
+            .find(|path| path.ends_with("installs"))
+        && let (Some(data), Some(binary)) = (installs.parent(), executable.file_name())
+    {
+        return data.join("shims").join(binary);
     } else if method == InstallMethod::Scoop {
         if let Some(app) = executable.ancestors().find(|path| {
             path.file_name().is_some_and(|name| name == "railway")

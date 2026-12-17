@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
     Homebrew,
+    Mise,
     Npm,
     Bun,
     Cargo,
@@ -20,6 +21,12 @@ impl InstallMethod {
         // Homebrew symlink) is followed to /usr/local/Cellar/… and
         // correctly classified as Homebrew rather than Shell.
         let exe_path = exe_path.canonicalize().unwrap_or(exe_path);
+
+        if exe_path.ancestors().any(|path| {
+            path.ends_with("mise/installs/railway") || path.ends_with(".mise/installs/railway")
+        }) {
+            return InstallMethod::Mise;
+        }
 
         let path_str = exe_path.to_string_lossy().to_lowercase();
 
@@ -122,6 +129,7 @@ impl InstallMethod {
     pub fn name(&self) -> &'static str {
         match self {
             InstallMethod::Homebrew => "Homebrew",
+            InstallMethod::Mise => "Mise",
             InstallMethod::Npm => "npm",
             InstallMethod::Bun => "Bun",
             InstallMethod::Cargo => "Cargo",
@@ -145,6 +153,7 @@ impl InstallMethod {
         matches!(
             self,
             InstallMethod::Homebrew
+                | InstallMethod::Mise
                 | InstallMethod::Npm
                 | InstallMethod::Bun
                 | InstallMethod::Cargo
@@ -232,9 +241,10 @@ impl InstallMethod {
             InstallMethod::Npm | InstallMethod::Bun | InstallMethod::Scoop => {
                 "Notification only (binary not writable)"
             }
-            InstallMethod::Homebrew | InstallMethod::Cargo | InstallMethod::Unknown => {
-                "Notification only (manual upgrade)"
-            }
+            InstallMethod::Homebrew
+            | InstallMethod::Cargo
+            | InstallMethod::Mise
+            | InstallMethod::Unknown => "Notification only (manual upgrade)",
         }
     }
 
@@ -242,6 +252,10 @@ impl InstallMethod {
     pub fn package_manager_command(&self) -> Option<(&'static str, Vec<&'static str>)> {
         match self {
             InstallMethod::Homebrew => Some(("brew", vec!["upgrade", "railway"])),
+            InstallMethod::Mise => Some((
+                "mise",
+                vec!["upgrade", "railway", "--minimum-release-age", "0s"],
+            )),
             InstallMethod::Npm => Some(("npm", vec!["update", "-g", "@railway/cli"])),
             InstallMethod::Bun => Some(("bun", vec!["update", "-g", "@railway/cli"])),
             InstallMethod::Cargo => Some(("cargo", vec!["install", "railwayapp", "--locked"])),
