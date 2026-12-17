@@ -1034,7 +1034,8 @@ pub(super) fn print_response_with_options_and_next(
     for diagnostic in &response.diagnostics {
         let text = diagnostic_line(diagnostic);
         if diagnostic.severity == "error" {
-            println!("{} {}", "Error".red().bold(), text.red());
+            // stderr, so scripts that capture it keep the reason.
+            eprintln!("{} {}", "Error".red().bold(), text.red());
         } else {
             println!("{} {}", "Warning".yellow().bold(), text.yellow());
         }
