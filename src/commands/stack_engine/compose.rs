@@ -1287,6 +1287,11 @@ fn caddyfile_of(plan: &LocalPlan, token: Option<&str>, hold: Option<u32>) -> Str
         .map(String::from)
         .to_vec();
     let router = &plan.router;
+    let canvas_sites: Vec<String> = router
+        .canvas_sites
+        .iter()
+        .map(|site| format!("http://{}:{}", site.host, site.listen))
+        .collect();
     for route in &router.routes {
         let proxy: Vec<String> = vec![
             "\t\tdynamic a {".into(),
@@ -1361,17 +1366,15 @@ fn caddyfile_of(plan: &LocalPlan, token: Option<&str>, hold: Option<u32>) -> Str
             lines.extend(fail_open(&proxy));
             lines.push("}".into());
             lines.push(String::new());
-            lines.extend(held_site(
-                &format!(
-                    "http://{}:{}",
-                    local_hold_host(&route.upstream),
-                    router.port
-                ),
-                &route.upstream,
-                &proxy,
-                hold,
-                &others,
-            ));
+            let local = format!(
+                "http://{}:{}",
+                local_hold_host(&route.upstream),
+                router.port
+            );
+            // A service keyed like the project's slug would claim the canvas's `<slug>.localhost`; the canvas keeps it.
+            if !canvas_sites.contains(&local) {
+                lines.extend(held_site(&local, &route.upstream, &proxy, hold, &others));
+            }
             continue;
         }
         if let (Some(hold), false) = (hold, route.external) {
@@ -1389,13 +1392,7 @@ fn caddyfile_of(plan: &LocalPlan, token: Option<&str>, hold: Option<u32>) -> Str
         lines.push("}".into());
         lines.push(String::new());
     }
-    let sites = router
-        .canvas_sites
-        .iter()
-        .map(|site| format!("http://{}:{}", site.host, site.listen))
-        .collect::<Vec<_>>()
-        .join(", ");
-    lines.push(format!("{sites} {{"));
+    lines.push(format!("{} {{", canvas_sites.join(", ")));
     let mut hosts: Vec<String> = Vec::new();
     for site in &router.canvas_sites {
         if !hosts.contains(&site.host) {
@@ -3179,6 +3176,55 @@ mod tests {
                 .matches("forward_auth")
                 .count(),
             6
+        );
+    }
+
+    // Caddy refuses a file that declares a site twice, so a service keyed like the project's slug leaves
+    // `<slug>.localhost` to the canvas; every other public service keeps its `<key>.localhost`.
+    #[test]
+    fn a_service_keyed_like_the_project_leaves_its_localhost_to_the_canvas() {
+        let code = |key: &str| serde_json::json!({ "key": key, "name": key, "kind": "code", "image": "x", "replicas": 1, "restart": "no", "privateDomain": format!("{key}.railway.internal") });
+        let route = |key: &str, listen: u32| serde_json::json!({ "domain": "", "upstream": key, "port": 8080, "host": format!("{key}-x.up.example.app"), "listen": listen, "external": true });
+        let plan: LocalPlan = serde_json::from_value(super::hand_plan(serde_json::json!({
+            "slug": "cookie-clicker",
+            "root": "/p",
+            "services": [code("cookie-clicker"), code("api")],
+            "router": {
+                "key": "railway-router",
+                "port": 80,
+                "routes": [route("cookie-clicker", 8101), route("api", 8102)],
+                "canvasUrl": "https://canvas-x.up.example.app",
+                "canvasSites": [
+                    { "host": "cookie-clicker.localhost", "listen": 80, "external": false },
+                    { "host": "canvas-x.up.example.app", "listen": 8104, "external": true }
+                ]
+            }
+        })))
+        .unwrap();
+        let held = caddyfile(&plan, Some("token"), Some(41763));
+        let addresses: Vec<&str> = held
+            .lines()
+            .filter_map(|line| line.strip_suffix(" {"))
+            .filter(|line| !line.starts_with('\t'))
+            .flat_map(|line| line.split(", "))
+            .collect();
+        let mut unique = addresses.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), addresses.len(), "{addresses:?}");
+        for address in [
+            "http://cookie-clicker-x.up.example.app:8101",
+            "http://api-x.up.example.app:8102",
+            "http://api.localhost:80",
+            "http://cookie-clicker.localhost:80",
+            "http://canvas-x.up.example.app:8104",
+        ] {
+            assert!(addresses.contains(&address), "{address} in {addresses:?}");
+        }
+        assert!(
+            held.contains(
+                "http://cookie-clicker.localhost:80, http://canvas-x.up.example.app:8104 {"
+            )
         );
     }
 
