@@ -934,7 +934,7 @@ pub(crate) enum CreateReport {
     Json,
 }
 
-/// How long `create` waits for a sandbox to reach RUNNING. The SDK's
+/// How long `create` waits for a sandbox to become usable. The SDK's
 /// readiness timeout (railway-ts-sdk `READINESS_TIMEOUT_MS`, 5 minutes).
 const READY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// First gap between readiness polls, doubled up to [`POLL_MAX`]. A sandbox
@@ -945,7 +945,9 @@ const POLL_MAX: Duration = Duration::from_secs(2);
 /// What a sandbox status means for a create that is waiting on it.
 #[derive(Debug, PartialEq, Eq)]
 enum Readiness {
-    Running,
+    /// Usable now. A sleeping sandbox counts: the next exec, SSH session or
+    /// request wakes it.
+    Ready,
     Waiting,
     /// It will never run; the message says why.
     Failed(&'static str),
@@ -955,7 +957,7 @@ enum Readiness {
 /// wait going; the timeout bounds it.
 fn readiness(status: &str) -> Readiness {
     match status {
-        "RUNNING" => Readiness::Running,
+        "RUNNING" | "SLEEPING" => Readiness::Ready,
         "FAILED" => Readiness::Failed("failed to start"),
         "DESTROYING" | "DESTROYED" => Readiness::Failed("was destroyed while starting"),
         _ => Readiness::Waiting,
@@ -993,7 +995,7 @@ async fn wait_until_running(
         .ok_or_else(|| anyhow!("Sandbox {id} disappeared while starting."))?;
         let status = status_text(&sandbox.status);
         match readiness(&status) {
-            Readiness::Running => return Ok(sandbox),
+            Readiness::Ready => return Ok(sandbox),
             Readiness::Failed(what) => bail!("Sandbox {id} {what}."),
             Readiness::Waiting => {}
         }
@@ -1131,7 +1133,7 @@ pub(crate) async fn create_and_store(
     );
     configs.write()?;
 
-    let running = if wait && readiness(&status_text(&sandbox.status)) != Readiness::Running {
+    let running = if wait && readiness(&status_text(&sandbox.status)) != Readiness::Ready {
         match wait_until_running(client, &backboard, &environment_id, &sandbox.id).await {
             Ok(running) => Some(running),
             Err(e) => {
@@ -1809,7 +1811,7 @@ async fn list(
         println!(
             "{marker} {:<38}  {:<10}  {:<10}  {:<16}",
             node.id,
-            format!("{:?}", node.status),
+            status_text(&node.status),
             node.region,
             node.created_at.format("%Y-%m-%d %H:%M").to_string()
         );
@@ -2342,20 +2344,20 @@ async fn forward(
         }
 
         match fetch_sandbox_status(client, configs, &environment_id, &sandbox_id).await {
-            Ok(Some(queries::sandbox::SandboxStatus::RUNNING)) => {
+            // SSH wakes a sleeping sandbox, so it reconnects like a running one.
+            Ok(Some(status)) if matches!(status.as_str(), "RUNNING" | "SLEEPING") => {
                 let delay = FORWARD_RECONNECT_DELAY * 2u32.saturating_pow(quick_failures.min(4));
                 eprintln!(
-                    "\n{} Forward dropped (ssh exit code {exit_code}); sandbox {} is still running — reconnecting in {}s...",
+                    "\n{} Forward dropped (ssh exit code {exit_code}); sandbox {} is {} — reconnecting in {}s...",
                     "⚠".yellow(),
                     short_id.bold(),
+                    status.to_lowercase(),
                     delay.as_secs()
                 );
                 tokio::time::sleep(delay).await;
             }
             Ok(status) => {
-                let status = status
-                    .map(|s| format!("{s:?}"))
-                    .unwrap_or_else(|| "GONE".to_string());
+                let status = status.unwrap_or_else(|| "GONE".to_string());
                 eprintln!(
                     "\nForward ended: sandbox {short_id} is {status}.\n\
                     Start a fresh one with `railway sandbox create` or `railway sandbox fork`."
@@ -2388,17 +2390,18 @@ async fn forward(
     Ok(())
 }
 
-/// Best-effort status read used to decide whether a dropped forward should
-/// reconnect. `Ok(None)` means the API answered but the sandbox is gone.
+/// Best-effort status read, as the API spells it ("RUNNING"), used to decide
+/// whether a dropped forward should reconnect. `Ok(None)` means the API
+/// answered but the sandbox is gone.
 async fn fetch_sandbox_status(
     client: &reqwest::Client,
     configs: &Configs,
     environment_id: &str,
     sandbox_id: &str,
-) -> Result<Option<queries::sandbox::SandboxStatus>> {
+) -> Result<Option<String>> {
     Ok(fetch_sandbox(client, configs, environment_id, sandbox_id)
         .await?
-        .map(|s| s.status))
+        .map(|s| status_text(&s.status)))
 }
 
 /// Read one sandbox. `Ok(None)` means the API answered but it is gone.
@@ -2862,7 +2865,9 @@ mod tests {
 
     #[test]
     fn readiness_stops_on_running_and_on_states_that_never_run() {
-        assert_eq!(readiness("RUNNING"), Readiness::Running);
+        for status in ["RUNNING", "SLEEPING"] {
+            assert_eq!(readiness(status), Readiness::Ready);
+        }
         assert_eq!(readiness("CREATING"), Readiness::Waiting);
         assert_eq!(readiness("FUTURE_STATE"), Readiness::Waiting);
         assert_eq!(readiness("FAILED"), Readiness::Failed("failed to start"));
