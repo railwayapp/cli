@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+from harness_ports import OPENCODE, free_ports
+
 BOOTSTRAP = Path(__file__).resolve().parents[1] / 'src/commands/cloud_agent/opencode.py'
 # Production uses /proc PID start times and socket tables. macOS CI exercises
 # the same lifecycle using ps and lsof, keeping the production bootstrap
@@ -119,13 +121,7 @@ class BootstrapTests(unittest.TestCase):
         (self.home / '.opencode/bin').mkdir(parents=True)
         self.write_runtime('2.0.8')
         self.harness = 'opencode'
-        with socket.socket() as sock, socket.socket() as code, socket.socket() as custom:
-            sock.bind(('127.0.0.1', 0))
-            code.bind(('127.0.0.1', 0))
-            custom.bind(('127.0.0.1', 0))
-            self.port = sock.getsockname()[1]
-            self.code_port = code.getsockname()[1]
-            self.custom_port = custom.getsockname()[1]
+        self.port, self.code_port, self.custom_port = free_ports(OPENCODE, 3)
         self.env = {key: value for key, value in os.environ.items() if not key.startswith(('OPENCODE_', 'RAILWAY_PUBLIC_DOMAIN', 'RAILWAY_CODE_PORT', 'XDG_DATA_HOME'))}
         self.env['RAILWAY_FACTORY_VM_ID'] = 'vm-source'
         self.env[f'RAILWAY_PUBLIC_DOMAIN_{self.port}'] = 'app-test.up.railway.app'

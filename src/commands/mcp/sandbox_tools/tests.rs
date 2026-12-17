@@ -506,6 +506,13 @@ mod wrapper {
             .trim()
             .parse()
             .unwrap();
+        // The command can print before the wrapper records itself; a stop
+        // before that finds no wrapper and only leaves its `.stop` mark.
+        let record = runs.join(format!("{SESSION}.pid"));
+        assert!(
+            wait_gone(|| !record.exists(), Duration::from_secs(5)).await,
+            "the wrapper never recorded itself"
+        );
         (child, pid)
     }
 

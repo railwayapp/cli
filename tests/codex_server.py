@@ -12,6 +12,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from harness_ports import CODEX, free_ports
+
 SOURCE = Path(__file__).resolve().parents[1] / "src/commands/cloud_agent/codex.py"
 spec = importlib.util.spec_from_file_location("codex_bootstrap", SOURCE)
 bootstrap = importlib.util.module_from_spec(spec)
@@ -99,13 +101,7 @@ else:
     print('installation output stays in update.log')
 ''')
         npm.chmod(0o700)
-        with socket.socket() as sock, socket.socket() as code, socket.socket() as custom:
-            sock.bind(("127.0.0.1", 0))
-            code.bind(("127.0.0.1", 0))
-            custom.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
-            self.code_port = code.getsockname()[1]
-            self.custom_port = custom.getsockname()[1]
+        self.port, self.code_port, self.custom_port = free_ports(CODEX, 3)
         self.root = self.home / ".railway/codex"
         self.token = "a" * 43
         environment = {key: value for key, value in os.environ.items()

@@ -1269,8 +1269,19 @@ impl Session {
         }
     }
 
+    /// Turn the fixture tty's echo on or off. With it on, every line comes
+    /// back twice: the tty's echo at once, `cat`'s copy whenever `cat` runs.
+    /// [`Self::wait_for_output`] can then match the echo while copies are
+    /// still arriving and moving the screen.
+    #[cfg(unix)]
+    pub fn echo_for_test(&self, on: bool) {
+        set_echo(self.master.as_ref(), on);
+    }
+
     /// A session backed by a local `cat` instead of ssh, so the state machine
-    /// around sessions can be tested without a relay or a network.
+    /// around sessions can be tested without a relay or a network. Echo is off
+    /// on Unix: each line comes back once, so the last line sent is the last
+    /// output.
     pub fn for_test(agent_id: &str, agent_name: &str) -> Result<Self> {
         let pty = NativePtySystem::default().openpty(PtySize {
             rows: 24,
@@ -1278,6 +1289,8 @@ impl Session {
             pixel_width: 0,
             pixel_height: 0,
         })?;
+        #[cfg(unix)]
+        set_echo(pty.master.as_ref(), false);
         let child = pty.slave.spawn_command(CommandBuilder::new("cat"))?;
         drop(pty.slave);
         let parser = Arc::new(Mutex::new(pane_parser(24, 80, 4000)));
@@ -1332,6 +1345,25 @@ impl Session {
             size: (24, 80),
             scroll: 0,
         })
+    }
+}
+
+/// Termios on the master applies to the pty's line discipline, so this holds
+/// for whatever runs on the slave, set before or after it starts.
+#[cfg(all(test, unix))]
+fn set_echo(master: &dyn portable_pty::MasterPty, on: bool) {
+    use nix::libc;
+    let fd = master.as_raw_fd().expect("a unix pty master has a fd");
+    // SAFETY: `fd` is the live master; `termios` is plain data tcgetattr fills.
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(fd, &mut termios), 0, "tcgetattr");
+        if on {
+            termios.c_lflag |= libc::ECHO;
+        } else {
+            termios.c_lflag &= !libc::ECHO;
+        }
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &termios), 0, "tcsetattr");
     }
 }
 
@@ -2202,6 +2234,7 @@ assert (size.lines, size.columns) == (30, 100)
     #[test]
     fn the_kitty_encoding_goes_out_on_the_wire() {
         let mut session = Session::for_test("ca", "test").unwrap();
+        session.echo_for_test(true);
         session.kitty_keys.store(true, Ordering::Relaxed);
         session.send_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
         for _ in 0..40 {
@@ -2213,7 +2246,7 @@ assert (size.lines, size.columns) == (30, 100)
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // `cat` echoes what it was sent, so the emulator shows the sequence
+        // The tty echoes what it was sent, so the emulator shows the sequence
         // (ESC swallowed) — proof the CSI-u bytes went out, not `\r`.
         assert!(
             session
