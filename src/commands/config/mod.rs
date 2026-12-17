@@ -932,10 +932,20 @@ fn render_graph_as_railway(
     )
 }
 
-/// The image of a database that runs as part of an HA cluster.
-fn cluster_image(resource: &runner::DesiredResource) -> Option<&str> {
-    resource.cluster_role.as_ref()?;
+/// The image a database runs. Pull writes it for every database, in or out of
+/// a cluster: a helper alone states its own default image and major.
+fn database_image(resource: &runner::DesiredResource) -> Option<&str> {
+    if resource.r#type != "database" {
+        return None;
+    }
     resource.image.as_deref()
+}
+
+/// Whether pull writes this database through its engine helper (`postgres()`)
+/// rather than `database()` with the image it runs.
+fn uses_engine_helper(resource: &runner::DesiredResource, lang: AuthoringLang) -> bool {
+    resource.r#type == "database"
+        && (lang != AuthoringLang::TypeScript || database_image(resource).is_none())
 }
 
 fn render_graph_as_railway_following(
@@ -1013,27 +1023,27 @@ fn render_graph_as_railway_following(
         && graph
             .resources
             .iter()
-            .any(|resource| cluster_image(resource).is_some())
+            .any(|resource| database_image(resource).is_some())
     {
         imports.push("database");
     }
     if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("postgres")
+        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("postgres")
     }) {
         imports.push("postgres");
     }
     if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("redis")
+        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("redis")
     }) {
         imports.push("redis");
     }
     if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("mysql")
+        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("mysql")
     }) {
         imports.push("mysql");
     }
     if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("mongo")
+        uses_engine_helper(resource, lang) && resource.engine.as_deref() == Some("mongo")
     }) {
         imports.push("mongo");
     }
@@ -1130,8 +1140,8 @@ fn render_graph_as_railway_following(
                     } else if let Some(region) = region {
                         args.push(region_arg(lang, region));
                     }
-                    // An HA member runs the cluster's image, not the engine default.
-                    let call = match cluster_image(resource) {
+                    // The image the database runs, not the engine default.
+                    let call = match database_image(resource) {
                         Some(image) if lang == AuthoringLang::TypeScript => {
                             let mut config = serde_json::Map::new();
                             config.insert("image".to_string(), serde_json::json!(image));
@@ -2979,27 +2989,41 @@ mod tests {
     }
 
     #[test]
-    fn pull_renderer_keeps_the_image_of_an_ha_member() {
+    fn pull_renderer_writes_the_image_every_database_runs() {
         let patroni = "ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni:18";
+        let sentinel = "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:7.2";
+        let stock = "ghcr.io/railwayapp-templates/postgres-ssl:17";
         let mut member = database_resource("Postgres-2", "postgres", None);
         member.image = Some(patroni.to_string());
         member.cluster_role = Some("replica".to_string());
+        // Outside a cluster, on another major than the helper's default.
+        let mut redis = database_resource("Redis", "redis", None);
+        redis.image = Some(sentinel.to_string());
         let mut standalone = database_resource("Postgres", "postgres", None);
-        standalone.image = Some("ghcr.io/railwayapp-templates/postgres-ssl:18".to_string());
+        standalone.image = Some(stock.to_string());
         let rendered = render_graph_as_railway(
-            &graph_of(vec![member, standalone]),
+            &graph_of(vec![member, redis, standalone]),
             true,
             AuthoringLang::TypeScript,
             true,
         );
+        for (name, engine, image) in [
+            ("Postgres-2", "postgres", patroni),
+            ("Redis", "redis", sentinel),
+            ("Postgres", "postgres", stock),
+        ] {
+            assert!(
+                rendered.contains(&format!(
+                    "database(\"{name}\", \"{engine}\", {{ image: \"{image}\""
+                )),
+                "{rendered}"
+            );
+        }
+        // No helper is called, so none is imported.
         assert!(
-            rendered.contains(&format!(
-                "database(\"Postgres-2\", \"postgres\", {{ image: \"{patroni}\""
-            )),
+            rendered.contains("import { database, defineRailway, project, service }"),
             "{rendered}"
         );
-        assert!(rendered.contains("postgres(\"Postgres\""), "{rendered}");
-        assert!(rendered.contains("import { database,"), "{rendered}");
     }
 
     #[test]
