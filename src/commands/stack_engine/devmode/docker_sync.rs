@@ -452,11 +452,16 @@ impl SyncDeps for DockerSync {
             Vec::new()
         };
         let differs = if inspected.status == 0 {
-            let env: Vec<(String, String)> = service
+            let mut env: indexmap::IndexMap<String, String> = service
                 .env
                 .iter()
                 .map(|(name, entry)| (name.to_string(), entry.value.clone()))
                 .collect();
+            // As the container was given them (compose.rs `render_service`).
+            if service.dev.is_some() && service.build.is_some() {
+                compose::with_dev_node_env(&mut env);
+            }
+            let env: Vec<(String, String)> = env.into_iter().collect();
             env_against_running(&env, &held)
         } else {
             Vec::new()

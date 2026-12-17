@@ -951,6 +951,13 @@ impl Lifecycle {
     pub fn callers_up(&self, ok: bool, reason: Option<&str>) -> Obj {
         let mut out = Obj::new();
         let mut st = self.st();
+        // An up that went well started the services, so they are no longer stopped, awaited or not: kept, the record
+        // would hold the router and make the next `/down` answer "already" while the services run.
+        if st.awaiting_up.is_some() && st.stopped.is_some() && ok {
+            drop(st);
+            self.set_stopped(None);
+            st = self.st();
+        }
         // A caller's own up after `/down`: it started the services, so they are no longer stopped.
         if st.awaiting_up.is_none() && st.stopped.is_some() && ok {
             drop(st);
@@ -1365,6 +1372,27 @@ pub(crate) mod tests {
         assert!(core.state().get("bringUpFailed").is_none());
         assert_eq!(core.callers_up(true, None)["ready"], json!(true));
         assert!(core.awaiting_gate().is_none() && core.state().get("awaitingUp").is_none());
+    }
+    // Stopped by `/down`, then brought up by the daemon's own bring-up: the services run, so the stop is forgotten
+    // (in memory and on the disk) and the next `/down` stops them rather than answering "already".
+    #[tokio::test]
+    pub(crate) async fn an_own_bring_up_after_down_is_not_stopped() {
+        let s = scratch();
+        let core = make(options(&s, None), &Arc::new(Fake::default()));
+        core.set_stopped(Some(super::super::down::Stopped {
+            since: 1,
+            services: vec!["web".into()],
+        }));
+        core.own_up_began();
+        assert_eq!(core.callers_up(true, None)["ready"], json!(true));
+        assert!(core.st().stopped.is_none());
+        assert!(
+            !core
+                .opts
+                .state_dir
+                .join(super::super::down::STOPPED_FILE)
+                .exists()
+        );
     }
     // A failed first bring-up of the daemon's own: with no change nothing builds; the next
     // change builds again, as later generations do; bringUpFailed is said until a build goes well, then ready.

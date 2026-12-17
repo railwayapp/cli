@@ -893,7 +893,7 @@ impl Steps<'_> {
         // Builds: once per distinct build (the same source, builder and settings is one image), all in parallel.
         self.build_images(&mut plan, reapply).await?;
         // Dev mode, decided again now that each image is built: with each image's facts, what
-        // the container keeps from its image over the read-only source (its dependencies, its build output) is known; a
+        // the container keeps from its image over the mounted source (its dependencies, its build output) is known; a
         // kept directory's mount point is made in the source.
         if dev_mode == super::types::PlanMode::Dev {
             stack.annotate(state_dir, &mut plan, dev_mode);
@@ -1872,6 +1872,68 @@ impl BringUps {
         }
         Some(job)
     }
+
+    /// The services the job brought up ready whose containers are not running well now, by name: why, from Docker's
+    /// own listing of the applied project. Empty while the job runs, or when the containers cannot be listed.
+    async fn gone_bad(&self, job: &BringUpJob) -> BTreeMap<String, String> {
+        if job.state == JobState::Running {
+            return BTreeMap::new();
+        }
+        let applied: Option<Value> =
+            super::base::file::read_json(&self.state_dir.join("compose.json"));
+        let Some(applied) = applied else {
+            return BTreeMap::new();
+        };
+        let Some(slug) = applied["name"].as_str().filter(|s| !s.is_empty()) else {
+            return BTreeMap::new();
+        };
+        // A cron service runs only at its runs: no container of it is expected to be up.
+        let cron: HashSet<String> = applied["services"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, service)| !service["labels"]["dev.railway.local.cron"].is_null())
+            .map(|(key, _)| key.clone())
+            .collect();
+        match self.stack.containers(slug).await {
+            Ok(rows) => gone_bad(job, &rows, &cron),
+            Err(_) => BTreeMap::new(),
+        }
+    }
+}
+
+/// Of the services a bring-up said ready, each whose containers are not running well now, by name: "restarting",
+/// "exited N", "unhealthy" (its healthcheck fails) or "stopped" (no container of it is there). A service one of whose
+/// containers runs and does not fail its healthcheck is well; a cron service (`cron`, by key) is never said. Pure.
+pub fn gone_bad(
+    job: &BringUpJob,
+    rows: &[ContainerRow],
+    cron: &HashSet<String>,
+) -> BTreeMap<String, String> {
+    let mut gone = BTreeMap::new();
+    for (name, progress) in &job.services {
+        if progress.phase != Phase::Ready || cron.contains(&progress.key) {
+            continue;
+        }
+        let mine: Vec<&ContainerRow> = rows.iter().filter(|r| r.service == progress.key).collect();
+        if mine
+            .iter()
+            .any(|r| r.state == "running" && r.health != "unhealthy")
+        {
+            continue;
+        }
+        let why = if mine.iter().any(|r| r.state == "restarting") {
+            "restarting".to_string()
+        } else if mine.iter().any(|r| r.state == "running") {
+            "unhealthy".to_string()
+        } else if let Some(row) = mine.iter().find(|r| r.state == "exited") {
+            format!("exited {}", row.exit_code)
+        } else {
+            "stopped".to_string()
+        };
+        gone.insert(name.clone(), why);
+    }
+    gone
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2004,20 +2066,30 @@ async fn from_document(
         .as_str()
         .unwrap_or_default();
     let slug = super::plan::project_slug(name, None);
-    // A port a running container of this stack holds stays its own.
-    let running: HashSet<String> = match bring_ups.stack.containers(&slug).await {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|r| r.state == "running")
-            .map(|r| r.service)
-            .collect(),
-        Err(error) => {
-            return Err((
-                500,
-                json!({ "ok": false, "error": format!("the stack's containers could not be listed to choose its ports: {error}") }),
-            ));
+    // A port a running container of this stack holds stays its own. The stack is the one last applied as well as the
+    // snapshot's name: a plan from the Railway file keeps the Compose project that runs, which can be named otherwise
+    // (the file's project), and with its containers unseen every port they hold read as taken and moved at each up (found:
+    // the router went from 8080 to 8880 and the address in a person's browser stopped answering).
+    let last_applied =
+        super::base::file::read_json::<Value>(&bring_ups.state_dir.join("compose.json"))
+            .and_then(|applied| applied["name"].as_str().map(str::to_string))
+            .filter(|name| !name.is_empty() && *name != slug);
+    let mut running: HashSet<String> = HashSet::new();
+    for stack in std::iter::once(&slug).chain(last_applied.as_ref()) {
+        match bring_ups.stack.containers(stack).await {
+            Ok(rows) => running.extend(
+                rows.into_iter()
+                    .filter(|r| r.state == "running")
+                    .map(|r| r.service),
+            ),
+            Err(error) => {
+                return Err((
+                    500,
+                    json!({ "ok": false, "error": format!("the stack's containers could not be listed to choose its ports: {error}") }),
+                ));
+            }
         }
-    };
+    }
     let state_dir = bring_ups.state_dir.clone();
     let start_snapshot = state_dir.join(snapshot::START_SNAPSHOT_FILE);
     // `--truth file` beside the snapshot: the workspace's Railway file decides what runs (railway_file.rs).
@@ -2163,10 +2235,14 @@ pub async fn answer_in_order(
     } else {
         let Some(given) = body.get("plan") else {
             return match bring_ups.last().await {
-                Some(job) => (
-                    200,
-                    json!({ "ok": job.state != JobState::Failed, "job": job }),
-                ),
+                Some(job) => {
+                    let mut reply = json!({ "ok": job.state != JobState::Failed, "job": job });
+                    let gone = bring_ups.gone_bad(&job).await;
+                    if !gone.is_empty() {
+                        reply["notRunning"] = json!(gone);
+                    }
+                    (200, reply)
+                }
                 None => (
                     404,
                     json!({ "ok": false, "error": "no bring-up has been asked of this daemon: send { plan } to start one" }),
@@ -3265,5 +3341,73 @@ pub(crate) mod tests {
             scrub("pw=secret-for-db.POSTGRES_PASSWORD;", &secrets),
             "pw=•••;"
         );
+    }
+
+    // A service the bring-up said ready but whose container has since exited, crash-loops or fails its healthcheck is
+    // said by what its container does now; one running well, one not said ready, and a cron service are not.
+    #[test]
+    fn a_ready_service_whose_container_stopped_is_said_not_running() {
+        let progress = |key: &str, phase: Phase| ServiceProgress {
+            key: key.into(),
+            phase,
+            detail: None,
+        };
+        let mut job = BringUpJob {
+            id: "j".into(),
+            plan: "p".into(),
+            state: JobState::Done,
+            started_at: String::new(),
+            ended_at: None,
+            step: "done".into(),
+            services: IndexMap::new(),
+            changes: None,
+            classified: None,
+            notes: Vec::new(),
+            failure: None,
+            stopped_short: None,
+        };
+        for (name, key, phase) in [
+            ("web", "web", Phase::Ready),
+            ("api", "api", Phase::Ready),
+            ("worker", "worker", Phase::Ready),
+            ("cache", "cache", Phase::Ready),
+            ("gone", "gone", Phase::Ready),
+            ("sweep", "sweep", Phase::Ready),
+            ("late", "late", Phase::Failed),
+            ("two", "two", Phase::Ready),
+        ] {
+            job.services.insert(name.into(), progress(key, phase));
+        }
+        let row = |service: &str, state: &str, health: &str, exit_code: i64| ContainerRow {
+            id: format!("{service}-{state}"),
+            service: service.into(),
+            name: format!("p-{service}-1"),
+            state: state.into(),
+            health: health.into(),
+            exit_code,
+            config_hash: None,
+        };
+        let rows = vec![
+            row("web", "exited", "", 1),
+            row("api", "running", "healthy", 0),
+            row("worker", "restarting", "", 1),
+            row("cache", "running", "unhealthy", 0),
+            row("late", "exited", "", 1),
+            row("sweep", "exited", "", 0),
+            row("two", "exited", "", 137),
+            row("two", "running", "", 0),
+        ];
+        let cron: HashSet<String> = ["sweep".to_string()].into();
+        let gone = gone_bad(&job, &rows, &cron);
+        let want: BTreeMap<String, String> = [
+            ("web", "exited 1"),
+            ("worker", "restarting"),
+            ("cache", "unhealthy"),
+            ("gone", "stopped"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(gone, want);
     }
 }

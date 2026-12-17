@@ -925,7 +925,7 @@ impl DockerStack {
             _ => {
                 // The image's facts, asked for every built service in dev mode after the builds: a record written
                 // before it kept the image's facts has none, and without them
-                // nothing is kept from the image over the read-only source (its node_modules hidden, the dev command
+                // nothing is kept from the image over the mounted source (its node_modules hidden, the dev command
                 // falls back). They are read from the image once and kept in its record.
                 if record.app.is_none()
                     && service.dev.is_some()

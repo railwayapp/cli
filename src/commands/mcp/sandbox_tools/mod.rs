@@ -704,7 +704,10 @@ impl<T: Tokens> Ctx<'_, T> {
         }
     }
 
-    /// The sandbox's working directory, read once per sandbox.
+    /// Where relative paths resolve in the sandbox
+    /// ([`sandbox_exec::workspace_root_command`]). A
+    /// project checkout is kept for the sandbox once found; the working
+    /// directory is read again next time, as a checkout may appear later.
     async fn root(&self, target: &Target) -> Result<String, ToolError> {
         if let Some(root) = self
             .roots
@@ -715,28 +718,35 @@ impl<T: Tokens> Ctx<'_, T> {
             return Ok(root.clone());
         }
         let captured = self
-            .run_short(target, "pwd".into(), 8 * 1024, Duration::from_secs(20))
+            .run_short(
+                target,
+                sandbox_exec::workspace_root_command(),
+                8 * 1024,
+                Duration::from_secs(20),
+            )
             .await?;
         let text = captured.stdout.text();
-        let root = text
-            .lines()
-            .map(str::trim)
-            .rfind(|l| l.starts_with('/'))
-            .ok_or_else(|| {
-                ToolError::new(
-                    "sandbox_unreachable",
-                    "platform",
-                    "Could not read the sandbox's working directory.",
-                )
-                .retryable()
-            })?
-            .to_string();
-        self.roots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(target.sandbox_id.clone(), root.clone());
+        let root = sandbox_exec::root_of(&text).ok_or_else(|| {
+            ToolError::new(
+                "sandbox_unreachable",
+                "platform",
+                "Could not read the sandbox's working directory.",
+            )
+            .retryable()
+        })?;
+        if sandbox_exec::is_stack_workspace(&root) {
+            self.roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(target.sandbox_id.clone(), root.clone());
+        }
         Ok(root)
     }
+}
+
+/// `command`, run from `dir`.
+pub(crate) fn in_dir(dir: &str, command: &str) -> String {
+    format!("cd {} && {command}", crate::util::shell::shell_quote(dir))
 }
 
 /// `path` as the sandbox names it: absolute paths as given, relative ones

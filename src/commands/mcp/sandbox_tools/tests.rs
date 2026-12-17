@@ -156,7 +156,8 @@ fn the_local_tools_read_the_same_with_or_without_the_gated_tools() {
     assert_eq!(
         edit["description"],
         "Change files in a sandbox: replace an exact string, write a whole file, delete or rename. \
-Every edit is checked before any is written. Relative paths are under the sandbox's working directory. To run \
+Every edit is checked before any is written. Relative paths are under the \
+project checkout in /work when the sandbox has one, else under its working directory. To run \
 commands use exec-in-sandbox."
     );
     let mut inputs: Vec<&String> = edit["inputSchema"]["properties"]
@@ -1104,7 +1105,7 @@ mod protocol {
         }
         let exit = |code: i64| json!({ "type": "exit", "data": { "exit_code": code } });
 
-        if command == "pwd" {
+        if command == crate::controllers::sandbox_exec::workspace_root_command() {
             out(&mut tx, 0x01, b"/work/app\n").await;
             text(&mut tx, exit(0)).await;
         } else if command.contains(".stop") && command.contains("echo lost") {
@@ -1766,5 +1767,46 @@ mod protocol {
             )
             .await;
         assert_eq!(code_of(&missing), "not_found");
+    }
+
+    #[tokio::test]
+    async fn relative_paths_and_globs_resolve_in_the_stack_workspace() {
+        // The root the sandbox prints: its stack workspace, else its working
+        // directory (run here, on a stand-in for /work). The command is POSIX
+        // sh for a Linux sandbox; a Windows host's sh rewrites the paths.
+        #[cfg(unix)]
+        {
+            let run = |root: &std::path::Path| {
+                let command = crate::controllers::sandbox_exec::workspace_root_command()
+                    .replace(" sh /work", &format!(" sh {}", root.display()));
+                let out = std::process::Command::new("sh")
+                    .args(["-c", &command])
+                    .current_dir(root)
+                    .output()
+                    .unwrap();
+                crate::controllers::sandbox_exec::root_of(&String::from_utf8_lossy(&out.stdout))
+                    .unwrap()
+            };
+            let work = tempfile::tempdir().unwrap();
+            let work = work.path().canonicalize().unwrap();
+            std::fs::create_dir_all(work.join("other")).unwrap();
+            assert_eq!(run(&work), work.display().to_string());
+            std::fs::create_dir_all(work.join("app/.railway/local")).unwrap();
+            std::fs::write(work.join("app/.railway/local/engine.json"), "{}").unwrap();
+            assert_eq!(run(&work), work.join("app").display().to_string());
+        }
+
+        // A listing and a search run from it; an absolute glob from `/`.
+        let h = Harness::new().await;
+        h.call(READ_TOOL, json!({ "glob": "src/**/*.ts" })).await;
+        h.call(READ_TOOL, json!({ "search": { "pattern": "two" } }))
+            .await;
+        h.call(READ_TOOL, json!({ "glob": "/etc/*.conf" })).await;
+        let commands = h.seen.commands.lock().unwrap().clone();
+        let runs: Vec<&String> = commands.iter().filter(|c| c.starts_with("cd ")).collect();
+        assert_eq!(runs.len(), 3, "{commands:?}");
+        assert!(runs[0].starts_with("cd /work/app && sh -c "));
+        assert!(runs[1].starts_with("cd /work/app && sh -c "));
+        assert!(runs[2].starts_with("cd / && sh -c "));
     }
 }
