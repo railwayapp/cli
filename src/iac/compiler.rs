@@ -816,7 +816,7 @@ fn copy_cluster_role(service: &Value, node: &mut Value) {
     }
 }
 
-fn database_engine_from_image(image: &str) -> Option<&'static str> {
+pub(super) fn database_engine_from_image(image: &str) -> Option<&'static str> {
     let image = parse_image_ref(image)?;
     match image.path.rsplit('/').next()? {
         "postgres" | "postgresql" | "postgres-ssl" | "postgres-patroni" => Some("postgres"),

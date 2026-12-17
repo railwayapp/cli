@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::controllers::database_engines::image_tag_version;
 use crate::controllers::regions::BucketRegion;
 
 use super::functions::{
@@ -2840,9 +2841,26 @@ fn is_equivalent_database_source(previous: &Value, after: &Value) -> bool {
     if resource_type(previous) != "database" || !after.is_object() {
         return false;
     }
-    field_str(after, "type") == Some("image")
-        && normalize_image_tag(field_str(after, "image").unwrap_or(""))
-            == normalize_image_tag(field_str(previous, "image").unwrap_or(""))
+    if field_str(after, "type") != Some("image") {
+        return false;
+    }
+    let desired = field_str(after, "image").unwrap_or("");
+    let running = field_str(previous, "image").unwrap_or("");
+    normalize_image_tag(desired) == normalize_image_tag(running)
+        || is_same_engine_and_major(desired, running)
+}
+
+/// A database outside an HA cluster can run Railway's image of its engine
+/// (`mongo-ha/mongo:8.0`, `redis-ha/redis-sentinel:8.2`). Against a helper's
+/// `mongo:8` or `redis:8.2` that is the same engine at the same major, not a
+/// move to the stock image.
+fn is_same_engine_and_major(desired: &str, running: &str) -> bool {
+    let engine = super::compiler::database_engine_from_image;
+    let major = |image: &str| image_tag_version(Some(image)).map(|version| version.major);
+    engine(desired).is_some()
+        && engine(desired) == engine(running)
+        && major(desired).is_some()
+        && major(desired) == major(running)
 }
 
 fn is_preserved_variable(value: &Value) -> bool {
