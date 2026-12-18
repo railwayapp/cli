@@ -208,10 +208,13 @@ repeated flags, and service references such as `DB_URL=postgres.DATABASE_URL` or
 `DB_URL=${{postgres.DATABASE_URL}}`. Quote the latter in a shell. Repeat
 `--env-file` to load files; `--variable` overrides matching file entries.
 
-`--no-account-tokens` keeps your own GitHub and Railway tokens out of a new VM:
-no `GH_TOKEN` or `RAILWAY_API_TOKEN` in its environment or shells, and its git
-uses only the Railway GitHub App. It applies at creation, so `railway code`
-needs an explicit `--new` with it; `ca create` takes it as is.
+`--as-railway` creates an agent that runs as Railway instead of as you: it gets
+none of your tokens (no `GH_TOKEN` or `RAILWAY_API_TOKEN`), its Railway access
+is limited to its own project and environment, and its git uses only the
+Railway GitHub App. It belongs to the project, so everyone in the project can
+open it, including anything `railway code` signs in with on it. It applies at
+creation, so `railway code` needs an explicit `--new` with it; `ca create`
+takes it as is.
 
 Local clients request their code endpoint automatically. When configuring one
 explicitly on `railway code` or `ca start`, `--code-endpoint` and `--code-port`

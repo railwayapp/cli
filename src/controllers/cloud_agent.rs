@@ -402,7 +402,7 @@ pub async fn create(
                 cloud_agent_checkpoint_id: options.checkpoint_id,
                 // Backboard picks the bootstrap; the CLI never configures one.
                 agent_bootstrap_id: None,
-                account_tokens: account_tokens(options.no_account_tokens),
+                identity: identity(options.as_railway),
             },
         },
     )
@@ -424,16 +424,18 @@ pub async fn create(
 pub struct CreateOptions {
     pub code_port: Option<u16>,
     pub checkpoint_id: Option<String>,
-    pub no_account_tokens: bool,
+    pub as_railway: bool,
 }
 
-/// `accountTokens` for a create: NONE when asked, otherwise omitted so the
-/// server's default applies and servers without the field never see it.
-pub fn account_tokens(
-    no_account_tokens: bool,
-) -> Option<mutations::cloud_agent_create::CloudAgentAccountTokens> {
-    no_account_tokens.then_some(mutations::cloud_agent_create::CloudAgentAccountTokens::NONE)
+/// `identity` for a create: RAILWAY when asked, otherwise omitted so the
+/// server's default (the caller) applies.
+pub fn identity(as_railway: bool) -> Option<mutations::cloud_agent_create::CloudAgentIdentity> {
+    as_railway.then_some(mutations::cloud_agent_create::CloudAgentIdentity::RAILWAY)
 }
+
+/// Printed once an agent created with `--as-railway` exists.
+pub const AS_RAILWAY_NOTE: &str =
+    "Runs as Railway: no tokens of yours, and everyone in this project can open it";
 
 pub fn parse_code_port(value: &str) -> std::result::Result<u16, String> {
     value
@@ -937,7 +939,7 @@ mod tests {
                 assert!(input.get("codeEndpoint").is_none());
                 assert!(input.get("cloudAgentCheckpointId").is_none());
             }
-            assert!(input.get("accountTokens").is_none());
+            assert!(input.get("identity").is_none());
         }
     }
 

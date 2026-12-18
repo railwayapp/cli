@@ -330,9 +330,9 @@ pub struct LaunchArgs {
     #[clap(long = "env-file", value_name = "PATH", help_heading = "VM creation")]
     env_files: Vec<std::path::PathBuf>,
 
-    /// Keep your GitHub and Railway tokens out of the new VM (no GH_TOKEN or RAILWAY_API_TOKEN; requires --new)
+    /// Run the new VM as Railway: none of your GitHub or Railway tokens, and everyone in the project can open it (requires --new)
     #[clap(long, requires = "new", help_heading = "VM creation")]
-    no_account_tokens: bool,
+    as_railway: bool,
 
     /// Environment name or ID (defaults to the linked environment)
     #[clap(long, short, help_heading = "Target")]
@@ -515,7 +515,7 @@ impl LaunchArgs {
                     || self.code_port.is_some()
                     || !self.variables.is_empty()
                     || !self.env_files.is_empty()
-                    || self.no_account_tokens
+                    || self.as_railway
                     || self.refresh_auth
                     || self.remote_dir.is_some()
                 {
@@ -563,7 +563,7 @@ impl LaunchArgs {
             && !self.code_endpoint
             && self.code_port.is_none()
             && self.env_files.is_empty()
-            && !self.no_account_tokens
+            && !self.as_railway
             && self.agent_args.is_empty()
             && self.remote_dir.is_none()
             && self.remote_agent.is_none()
@@ -2648,10 +2648,10 @@ async fn resolve_agent(
     // or unusable. Creating is reserved for an empty inventory or explicit --new.
     if let Some(id) = candidate {
         // Unlike --variable, this flag is a promise about the VM: reusing one
-        // that may hold the caller's tokens would quietly break it.
-        if args.no_account_tokens {
+        // that runs as the caller, with their tokens, would quietly break it.
+        if args.as_railway {
             bail!(
-                "--no-account-tokens applies only to a new agent, and this launch would reuse agent {id}. Run `railway code --new --no-account-tokens` instead."
+                "--as-railway applies only to a new agent, and this launch would reuse agent {id}. Run `railway code --new --as-railway` instead."
             );
         }
         let agent = ca::get(client, &backboard, environment_id, &id)
@@ -2690,7 +2690,7 @@ async fn resolve_agent(
                 cloud_agent_checkpoint_id: None,
                 // Backboard picks the bootstrap; the CLI never configures one.
                 agent_bootstrap_id: None,
-                account_tokens: ca::account_tokens(args.no_account_tokens),
+                identity: ca::identity(args.as_railway),
             },
         },
     )
@@ -2720,6 +2720,9 @@ async fn resolve_agent(
     {
         Ok((running, probe_master)) => {
             progress.note(&format!("Created agent {}", running.name));
+            if args.as_railway {
+                progress.note(ca::AS_RAILWAY_NOTE);
+            }
             Ok((running, true, probe_master))
         }
         Err(e) => {
@@ -3980,19 +3983,19 @@ mod tests {
         }
     }
 
-    /// The flag needs `--new` and reaches the create as NONE. Without it the
-    /// field stays off the wire, so the server's default applies.
+    /// The flag needs `--new` and reaches the create as RAILWAY. Without it
+    /// the field stays off the wire, so the server's default applies.
     #[tokio::test]
-    async fn no_account_tokens_needs_new_and_reaches_the_create() {
-        assert!(LaunchArgs::try_parse_from(["code", "--no-account-tokens"]).is_err());
-        for no_account_tokens in [false, true] {
+    async fn as_railway_needs_new_and_reaches_the_create() {
+        assert!(LaunchArgs::try_parse_from(["code", "--as-railway"]).is_err());
+        for as_railway in [false, true] {
             let server = MockBackboard::spawn();
             let dir = tempfile::tempdir().unwrap();
             let mut configs = server.configs(&dir);
             server.stub_graphql_error("CloudAgentCreate", "creation reached");
             let mut argv = vec!["code", "--claude", "--new", "--name", "fresh"];
-            if no_account_tokens {
-                argv.push("--no-account-tokens");
+            if as_railway {
+                argv.push("--as-railway");
             }
             let args = LaunchArgs::try_parse_from(argv).unwrap();
             let error = resolve_agent(
@@ -4011,24 +4014,24 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("creation reached"), "{error}");
             let request = &server.variables_for("CloudAgentCreate")[0]["input"];
-            if no_account_tokens {
-                assert_eq!(request["accountTokens"], "NONE");
+            if as_railway {
+                assert_eq!(request["identity"], "RAILWAY");
             } else {
-                assert!(request.get("accountTokens").is_none());
+                assert!(request.get("identity").is_none());
             }
         }
     }
 
-    /// Reusing a VM that may hold the caller's tokens would break the flag's
-    /// promise, so a selected agent stops the launch before any request.
+    /// Reusing a VM that runs as the caller would break the flag's promise,
+    /// so a selected agent stops the launch before any request.
     #[tokio::test]
-    async fn no_account_tokens_never_reuses_an_agent() {
+    async fn as_railway_never_reuses_an_agent() {
         let server = MockBackboard::spawn();
         let dir = tempfile::tempdir().unwrap();
         let mut configs = server.configs(&dir);
         let args = LaunchArgs {
             agent_id: Some("existing".into()),
-            no_account_tokens: true,
+            as_railway: true,
             ..Default::default()
         };
         let error = resolve_agent(
@@ -4045,7 +4048,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("--no-account-tokens"), "{error}");
+        assert!(error.to_string().contains("--as-railway"), "{error}");
         assert!(server.requests().is_empty());
     }
 

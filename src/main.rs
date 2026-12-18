@@ -1086,7 +1086,7 @@ mod cli_tests {
                     vec!["--claude", "--refresh-auth"],
                     vec!["--codex", "--variable", "A=b"],
                     vec!["--codex", "--env-file", ".env"],
-                    vec!["--codex", "--new", "--no-account-tokens"],
+                    vec!["--codex", "--new", "--as-railway"],
                     vec!["--claude", "-p", "proj", "-e", "env"],
                 ] {
                     let args: Vec<&str> = std::iter::once(name).chain(flags).collect();

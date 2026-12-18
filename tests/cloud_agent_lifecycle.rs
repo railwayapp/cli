@@ -321,12 +321,12 @@ fn create_uses_directory_link_before_preferences_and_flags_before_link() {
 }
 
 #[test]
-fn create_sends_account_tokens_only_when_asked() {
+fn create_sends_identity_only_when_asked() {
     let server = Backboard::new(vec![], None, "RUNNING");
     let home = tempfile::tempdir().unwrap();
     for (flags, expected) in [
         (vec![], None),
-        (vec!["--no-account-tokens"], Some(json!("NONE"))),
+        (vec!["--as-railway"], Some(json!("RAILWAY"))),
     ] {
         let target = ["--project", "explicit", "--environment", "production"];
         let args = [vec!["create", "--json"], target.to_vec(), flags].concat();
@@ -338,9 +338,9 @@ fn create_sends_account_tokens_only_when_asked() {
             .rev()
             .find(|r| r["operationName"] == "CloudAgentCreate")
             .expect("create was sent");
-        // Absent, not null, so servers without the field never see it.
+        // Absent, not null, so the server's default (the caller) applies.
         assert_eq!(
-            create["variables"]["input"].get("accountTokens"),
+            create["variables"]["input"].get("identity"),
             expected.as_ref()
         );
     }
