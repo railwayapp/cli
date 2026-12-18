@@ -1,5 +1,8 @@
 name: Create Release
 
+# Cuts a release by hand, like Auto Release does: a version-only commit on top
+# of the current master commit, tagged with the next version, and release.yml
+# dispatched for it. Runs on master only. Nothing is pushed to master.
 on:
   workflow_dispatch:
     inputs:
@@ -17,47 +20,33 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+permissions:
+  contents: write # push the release tag
+  actions: write # dispatch release.yml
+
 jobs:
   create-release:
-    name: Bump Version & Publish
+    name: Tag & Dispatch Release
     runs-on: ubuntu-latest
     steps:
+      - name: Require master
+        if: github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::Create Release runs from master only, not $GITHUB_REF"
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: master
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_TOKEN }}
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-release
-        run: cargo install cargo-release
-
-      - name: Configure git
+      - name: Tag and dispatch the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUMP: ${{ inputs.bump }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Bump version and create tag
-        id: bump
-        run: |
-          # Get current version
-          CURRENT_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          echo "Current version: $CURRENT_VERSION"
-
-          # Run cargo release (bumps version, updates package.json, commits, tags)
-          cargo release ${{ inputs.bump }} --no-publish --no-push --no-confirm --execute
-
-          # Get new version
-          NEW_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          echo "New version: $NEW_VERSION"
-          echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
-
-      # Publishing (crates.io, npm, binaries) is handled by release.yml
-      # which triggers on the tag push below
-      - name: Push changes and tag
-        run: |
-          git pull --rebase origin master
-          git push origin master
-          git push origin "v${{ steps.bump.outputs.version }}"
+          # A version-only commit on top of master, tagged; master is not pushed.
+          TAG=$(scripts/release/tag-release.sh "$BUMP")
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref master -f tag="$TAG"
+          echo "Dispatched release.yml for $TAG"
