@@ -65,6 +65,23 @@ RAILWAY_TOKEN=xxx railway up
 
 See [Tokens](https://docs.railway.com/integrations/api#creating-a-token) for more information.
 
+## Early Access
+
+Run `railway early-access` from any directory to see your membership and
+available features. It uses your Railway login or personal `RAILWAY_API_TOKEN`
+even when `RAILWAY_TOKEN` is set. Each command accepts `--json`.
+
+```bash
+railway early-access list --json
+railway early-access join
+railway early-access enable RAILQL
+railway early-access disable RAILQL
+railway early-access leave
+```
+
+Railway may manage a feature through a rollout and reject individual changes.
+Use `railway flag` for your application's feature flags.
+
 ## Agent Setup
 
 Configure Railway agent support for AI coding tools:

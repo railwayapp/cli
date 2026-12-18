@@ -28,6 +28,7 @@ pub mod dev;
 pub mod docs;
 pub mod domain;
 pub mod down;
+pub mod early_access;
 pub mod environment;
 pub mod flag;
 pub mod functions;

@@ -70,6 +70,7 @@ commands!(
     domain,
     docs,
     down,
+    early_access as "early-access",
     environment(env),
     flag(flags),
     init,
