@@ -114,6 +114,11 @@ pub struct CreateArgs {
     #[clap(long = "env-file", value_name = "PATH")]
     env_files: Vec<std::path::PathBuf>,
 
+    /// Run the agent as Railway: none of your GitHub or Railway tokens, and
+    /// everyone in the project can open it
+    #[clap(long)]
+    as_railway: bool,
+
     /// Return as soon as the agent is requested, without waiting for it to
     /// finish booting
     #[clap(long)]
@@ -394,6 +399,7 @@ pub async fn create(args: CreateArgs) -> Result<()> {
         ca::CreateOptions {
             code_port: args.code_port.or(args.code_endpoint.then_some(4096)),
             checkpoint_id: args.from_checkpoint,
+            as_railway: args.as_railway,
         },
     )
     .await
@@ -446,6 +452,9 @@ pub async fn create(args: CreateArgs) -> Result<()> {
     }
 
     print!("{}", render_created(&created_report(&agent, &placement)));
+    if args.as_railway {
+        println!("{}", ca::AS_RAILWAY_NOTE.dimmed());
+    }
     Ok(())
 }
 

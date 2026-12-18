@@ -319,3 +319,29 @@ fn create_uses_directory_link_before_preferences_and_flags_before_link() {
             .starts_with("AgentBootstrap")
     }));
 }
+
+#[test]
+fn create_sends_identity_only_when_asked() {
+    let server = Backboard::new(vec![], None, "RUNNING");
+    let home = tempfile::tempdir().unwrap();
+    for (flags, expected) in [
+        (vec![], None),
+        (vec!["--as-railway"], Some(json!("RAILWAY"))),
+    ] {
+        let target = ["--project", "explicit", "--environment", "production"];
+        let args = [vec!["create", "--json"], target.to_vec(), flags].concat();
+        // The mock refuses the create; the request it saw is what matters.
+        server.run(home.path(), &args);
+        let requests = server.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .rev()
+            .find(|r| r["operationName"] == "CloudAgentCreate")
+            .expect("create was sent");
+        // Absent, not null, so the server's default (the caller) applies.
+        assert_eq!(
+            create["variables"]["input"].get("identity"),
+            expected.as_ref()
+        );
+    }
+}
