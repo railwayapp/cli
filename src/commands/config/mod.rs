@@ -932,10 +932,52 @@ fn render_graph_as_railway(
     )
 }
 
-/// The image of a database that runs as part of an HA cluster.
-fn cluster_image(resource: &runner::DesiredResource) -> Option<&str> {
-    resource.cluster_role.as_ref()?;
+/// The image a database runs. Pull writes it for every database, in or out of
+/// a cluster: a helper alone states its own default image and major.
+fn database_image(resource: &runner::DesiredResource) -> Option<&str> {
+    if resource.r#type != "database" {
+        return None;
+    }
     resource.image.as_deref()
+}
+
+/// Whether pull writes this database through its engine helper (`postgres()`)
+/// rather than `database()` with the image it runs.
+fn uses_engine_helper(resource: &runner::DesiredResource) -> bool {
+    resource.r#type == "database" && database_image(resource).is_none()
+}
+
+/// The last argument of `database()`: the image, with what the engine helper
+/// would have taken in that language.
+fn database_image_config(
+    lang: AuthoringLang,
+    image: &str,
+    region: Option<&str>,
+    volume: Option<&serde_json::Value>,
+) -> String {
+    match lang {
+        AuthoringLang::TypeScript => {
+            let mut config = serde_json::Map::new();
+            config.insert("image".to_string(), serde_json::json!(image));
+            if let Some(region) = region {
+                config.insert("region".to_string(), serde_json::json!(region));
+            }
+            if let Some(volume) = volume {
+                config.insert("volume".to_string(), volume.clone());
+            }
+            ts_value(&serde_json::Value::Object(config))
+        }
+        AuthoringLang::Python => {
+            let mut fields = vec![format!("image={image:?}")];
+            fields.extend(region.map(|region| format!("region={region:?}")));
+            fields.join(", ")
+        }
+        AuthoringLang::Go => {
+            let mut fields = vec![format!("\"image\": {image:?}")];
+            fields.extend(region.map(|region| format!("\"region\": {region:?}")));
+            format!("map[string]any{{{}}}", fields.join(", "))
+        }
+    }
 }
 
 fn render_graph_as_railway_following(
@@ -1009,32 +1051,37 @@ fn render_graph_as_railway_following(
     if !function_files.is_empty() {
         imports.push("fn");
     }
-    if lang == AuthoringLang::TypeScript
-        && graph
-            .resources
-            .iter()
-            .any(|resource| cluster_image(resource).is_some())
+    if graph
+        .resources
+        .iter()
+        .any(|resource| database_image(resource).is_some())
     {
         imports.push("database");
     }
     if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("postgres")
+        uses_engine_helper(resource) && resource.engine.as_deref() == Some("postgres")
     }) {
         imports.push("postgres");
     }
-    if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("redis")
-    }) {
+    if graph
+        .resources
+        .iter()
+        .any(|resource| uses_engine_helper(resource) && resource.engine.as_deref() == Some("redis"))
+    {
         imports.push("redis");
     }
-    if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("mysql")
-    }) {
+    if graph
+        .resources
+        .iter()
+        .any(|resource| uses_engine_helper(resource) && resource.engine.as_deref() == Some("mysql"))
+    {
         imports.push("mysql");
     }
-    if graph.resources.iter().any(|resource| {
-        resource.r#type == "database" && resource.engine.as_deref() == Some("mongo")
-    }) {
+    if graph
+        .resources
+        .iter()
+        .any(|resource| uses_engine_helper(resource) && resource.engine.as_deref() == Some("mongo"))
+    {
         imports.push("mongo");
     }
     imports.sort();
@@ -1130,28 +1177,23 @@ fn render_graph_as_railway_following(
                     } else if let Some(region) = region {
                         args.push(region_arg(lang, region));
                     }
-                    // An HA member runs the cluster's image, not the engine default.
-                    let call = match cluster_image(resource) {
-                        Some(image) if lang == AuthoringLang::TypeScript => {
-                            let mut config = serde_json::Map::new();
-                            config.insert("image".to_string(), serde_json::json!(image));
-                            if let Some(region) = region {
-                                config.insert("region".to_string(), serde_json::json!(region));
-                            }
-                            if let Some(volume) = &resource.volume {
-                                config.insert("volume".to_string(), volume.clone());
-                            }
-                            call_helper(
-                                lang,
-                                "database",
-                                &[
-                                    ts_string(&resource.name),
-                                    ts_string(helper),
-                                    ts_value(&serde_json::Value::Object(config)),
-                                ],
-                            )
-                        }
-                        _ => call_helper(lang, helper, &args),
+                    // The image the database runs, not the engine default.
+                    let call = match database_image(resource) {
+                        Some(image) => call_helper(
+                            lang,
+                            "database",
+                            &[
+                                ts_string(&resource.name),
+                                ts_string(helper),
+                                database_image_config(
+                                    lang,
+                                    image,
+                                    region,
+                                    resource.volume.as_ref(),
+                                ),
+                            ],
+                        ),
+                        None => call_helper(lang, helper, &args),
                     };
                     out.push_str(&assign_stmt(lang, &var_name, &call));
                     render_database_deploy_overrides(
@@ -2979,27 +3021,67 @@ mod tests {
     }
 
     #[test]
-    fn pull_renderer_keeps_the_image_of_an_ha_member() {
+    fn pull_renderer_writes_the_image_every_database_runs() {
         let patroni = "ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni:18";
+        let sentinel = "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:7.2";
+        let stock = "ghcr.io/railwayapp-templates/postgres-ssl:17";
         let mut member = database_resource("Postgres-2", "postgres", None);
         member.image = Some(patroni.to_string());
         member.cluster_role = Some("replica".to_string());
+        // Outside a cluster, on another major than the helper's default.
+        let mut redis = database_resource("Redis", "redis", None);
+        redis.image = Some(sentinel.to_string());
         let mut standalone = database_resource("Postgres", "postgres", None);
-        standalone.image = Some("ghcr.io/railwayapp-templates/postgres-ssl:18".to_string());
-        let rendered = render_graph_as_railway(
-            &graph_of(vec![member, standalone]),
-            true,
-            AuthoringLang::TypeScript,
-            true,
-        );
+        standalone.image = Some(stock.to_string());
+        standalone.deploy = Some(json!({
+            "multiRegionConfig": { "us-west2": { "numReplicas": 1 } }
+        }));
+        let graph = graph_of(vec![member, redis, standalone]);
+        let rendered = render_graph_as_railway(&graph, true, AuthoringLang::TypeScript, true);
+        for (name, engine, image) in [
+            ("Postgres-2", "postgres", patroni),
+            ("Redis", "redis", sentinel),
+            ("Postgres", "postgres", stock),
+        ] {
+            assert!(
+                rendered.contains(&format!(
+                    "database(\"{name}\", \"{engine}\", {{ image: \"{image}\""
+                )),
+                "{rendered}"
+            );
+        }
+        // No helper is called, so none is imported.
         assert!(
-            rendered.contains(&format!(
-                "database(\"Postgres-2\", \"postgres\", {{ image: \"{patroni}\""
-            )),
+            rendered.contains("import { database, defineRailway, project, service }"),
             "{rendered}"
         );
-        assert!(rendered.contains("postgres(\"Postgres\""), "{rendered}");
-        assert!(rendered.contains("import { database,"), "{rendered}");
+
+        let python = render_graph_as_railway(&graph, true, AuthoringLang::Python, true);
+        for line in [
+            format!("Postgres2 = database(\"Postgres-2\", \"postgres\", image=\"{patroni}\")"),
+            format!("Redis = database(\"Redis\", \"redis\", image=\"{sentinel}\")"),
+            format!(
+                "Postgres = database(\"Postgres\", \"postgres\", image=\"{stock}\", region=\"us-west2\")"
+            ),
+            "from railway_sdk import database, define_railway, project, service".to_string(),
+        ] {
+            assert!(python.contains(&line), "{line}\n{python}");
+        }
+
+        let go = render_graph_as_railway(&graph, true, AuthoringLang::Go, true);
+        for line in [
+            format!(
+                "railway.Database(\"Postgres-2\", \"postgres\", map[string]any{{\"image\": \"{patroni}\"}})"
+            ),
+            format!(
+                "railway.Database(\"Redis\", \"redis\", map[string]any{{\"image\": \"{sentinel}\"}})"
+            ),
+            format!(
+                "railway.Database(\"Postgres\", \"postgres\", map[string]any{{\"image\": \"{stock}\", \"region\": \"us-west2\"}})"
+            ),
+        ] {
+            assert!(go.contains(&line), "{line}\n{go}");
+        }
     }
 
     #[test]
