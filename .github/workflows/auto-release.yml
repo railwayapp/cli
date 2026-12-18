@@ -5,9 +5,10 @@ name: Auto Release
 # type comes from the labels of the PRs merged since the last tag.
 #
 # Master takes only PRs authorized through railway-verify, so this workflow
-# pushes nothing to it. It tags the merged master commit and dispatches
-# release.yml for that tag. The version lives in the tags; Cargo.toml and
-# package.json are set from the tag at build time.
+# pushes nothing to it. It makes one commit on top of the merged master commit
+# that only sets the version, tags it, pushes the tag alone and dispatches
+# release.yml for it (scripts/release/tag-release.sh). The tag's source
+# archive carries the right version, for Homebrew and other source builds.
 on:
   push:
     branches: [master]
@@ -187,11 +188,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUMP: ${{ steps.release-type.outputs.bump }}
         run: |
-          TAG=$(scripts/release/next-version.sh "$BUMP")
-          SHA=$(git rev-parse HEAD)
-          echo "Tagging $SHA as $TAG ($BUMP)"
-          git tag "$TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
+          # A version-only commit on top of master, tagged; master is not pushed.
+          TAG=$(scripts/release/tag-release.sh "$BUMP")
           # A tag pushed with GITHUB_TOKEN starts no workflow, and release.yml
           # does not listen for tags anyway: dispatch it on master.
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref master -f tag="$TAG"

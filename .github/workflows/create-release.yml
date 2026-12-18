@@ -1,8 +1,8 @@
 name: Create Release
 
-# Cuts a release by hand: tags the current master commit with the next
-# version and dispatches release.yml for it, like Auto Release does. Runs on
-# master only. Nothing is pushed to master.
+# Cuts a release by hand, like Auto Release does: a version-only commit on top
+# of the current master commit, tagged with the next version, and release.yml
+# dispatched for it. Runs on master only. Nothing is pushed to master.
 on:
   workflow_dispatch:
     inputs:
@@ -46,10 +46,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUMP: ${{ inputs.bump }}
         run: |
-          TAG=$(scripts/release/next-version.sh "$BUMP")
-          SHA=$(git rev-parse HEAD)
-          echo "Tagging $SHA as $TAG ($BUMP)"
-          git tag "$TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
+          # A version-only commit on top of master, tagged; master is not pushed.
+          TAG=$(scripts/release/tag-release.sh "$BUMP")
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref master -f tag="$TAG"
           echo "Dispatched release.yml for $TAG"

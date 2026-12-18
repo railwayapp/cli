@@ -2,7 +2,8 @@ name: Release
 
 # Dispatched by Auto Release or Create Release after they push the tag, never
 # by a tag push: pushing a v* tag by hand publishes nothing. Runs from master
-# only, and only for a tag on master's history, so what ships is what was
+# only, and only for a tag that is a master commit plus the version and
+# nothing else (scripts/release/check-tag.sh), so what ships is what was
 # merged through railway-verify. The jobs that publish run in the `release`
 # environment, which only master can deploy to.
 on:
@@ -50,20 +51,9 @@ jobs:
             echo "::error::Release runs from master only, not $GITHUB_REF"
             exit 1
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag must be vX.Y.Z, got '$TAG'"
-            exit 1
-          fi
-          if ! git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null; then
-            echo "::error::Tag $TAG does not exist"
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "refs/tags/$TAG" origin/master; then
-            echo "::error::Tag $TAG is not on master"
-            exit 1
-          fi
+          # A commit on master plus the version, and nothing else.
+          scripts/release/check-tag.sh "$TAG"
           echo "CLI_VERSION=$TAG" >> "$GITHUB_ENV"
-          echo "Releasing $TAG at $(git rev-parse "refs/tags/$TAG^{commit}")"
 
       - name: Build Changelog
         id: build_changelog
@@ -143,11 +133,6 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 1
 
-      - name: Set the version from the tag
-        shell: bash
-        run: scripts/release/set-version.sh "${CLI_VERSION#v}"
-        env:
-          CLI_VERSION: ${{ needs.create-release.outputs.railway_version }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -247,11 +232,6 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
-      - name: Set the version from the tag
-        run: scripts/release/set-version.sh "${CLI_VERSION#v}"
-        env:
-          CLI_VERSION: ${{ needs.create-release.outputs.railway_version }}
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -261,11 +241,10 @@ jobs:
         id: crates-auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      # --allow-dirty: the version was written into the checkout above.
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
-        run: cargo publish --allow-dirty
+        run: cargo publish
 
   publish-release:
     name: Publish Release
@@ -295,11 +274,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
-
-      - name: Set the version from the tag
-        run: scripts/release/set-version.sh "${CLI_VERSION#v}"
-        env:
-          CLI_VERSION: ${{ needs.create-release.outputs.railway_version }}
 
       - name: Use Node.js
         uses: actions/setup-node@v6
