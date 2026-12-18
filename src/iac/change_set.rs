@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::controllers::database_engines::{image_tag_version, parse_image_ref};
 use crate::controllers::regions::BucketRegion;
 
 use super::functions::{
@@ -2840,9 +2841,43 @@ fn is_equivalent_database_source(previous: &Value, after: &Value) -> bool {
     if resource_type(previous) != "database" || !after.is_object() {
         return false;
     }
-    field_str(after, "type") == Some("image")
-        && normalize_image_tag(field_str(after, "image").unwrap_or(""))
-            == normalize_image_tag(field_str(previous, "image").unwrap_or(""))
+    if field_str(after, "type") != Some("image") {
+        return false;
+    }
+    let desired = field_str(after, "image").unwrap_or("");
+    let running = field_str(previous, "image").unwrap_or("");
+    normalize_image_tag(desired) == normalize_image_tag(running)
+        || is_same_engine_and_major(desired, running)
+}
+
+/// A database outside an HA cluster can run Railway's image of its engine
+/// (`mongo-ha/mongo:8.0`, `redis-ha/redis-sentinel:8.2`). Against a helper's
+/// `mongo:8` or `redis:8.2` that is the same engine at the same major, not a
+/// move to the stock image. Another publisher's image (`bitnami/redis:8.2`) is
+/// a different image, and moving to or from it is a change.
+fn is_same_engine_and_major(desired: &str, running: &str) -> bool {
+    let engine = super::compiler::database_engine_from_image;
+    let major = |image: &str| image_tag_version(Some(image)).map(|version| version.major);
+    is_railway_or_official_image(desired)
+        && is_railway_or_official_image(running)
+        && engine(desired).is_some()
+        && engine(desired) == engine(running)
+        && major(desired).is_some()
+        && major(desired) == major(running)
+}
+
+/// The engine's official image (`redis`, `mongo`) or one Railway publishes
+/// (`ghcr.io/railwayapp-templates/...`, `railwayapp/...`): the publishers
+/// `normalize_image_tag` accepts.
+fn is_railway_or_official_image(image: &str) -> bool {
+    parse_image_ref(image).is_some_and(|image| match image.domain.as_deref() {
+        Some("ghcr.io") => image.path.starts_with("railwayapp-templates/"),
+        Some(_) => false,
+        None => {
+            let path = image.path.strip_prefix("library/").unwrap_or(&image.path);
+            !path.contains('/') || image.path.starts_with("railwayapp/")
+        }
+    })
 }
 
 fn is_preserved_variable(value: &Value) -> bool {

@@ -523,6 +523,93 @@ fn reasserts_a_custom_database_image_during_creation() {
     assert_eq!(changes[1]["after"], image(pinned_image));
 }
 
+/// A database node as a helper writes it: the engine's stock image.
+fn helper_database(name: &str, engine: &str, stock_image: &str) -> Value {
+    json!({
+        "address": format!("database.{name}"),
+        "type": "database",
+        "kind": "database",
+        "engine": engine,
+        "name": name,
+        "image": stock_image,
+        "source": image(stock_image),
+    })
+}
+
+#[test]
+fn a_helper_image_over_railways_image_of_the_same_major_plans_nothing() {
+    // Databases outside a cluster that run Railway's image of their engine: a
+    // Redis the vulnerability patch moved to redis-sentinel, the Mongo template,
+    // a Postgres or MySQL on its HA image. None carries a `clusterRole`.
+    let current = managed_db_config(json!({
+        "services": {
+            "Postgres-1": { "source": { "image": "ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni:18" } },
+            "MySQL-2": { "source": { "image": "ghcr.io/railwayapp-templates/mysql-ha/mysql:9.7" } },
+            "Redis": { "source": { "image": "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:8.2" } },
+            "MongoDB": { "source": { "image": "ghcr.io/railwayapp-templates/mongo-ha/mongo:8.0" } }
+        }
+    }));
+    let desired = graph_from(vec![
+        helper_database("Postgres-1", "postgres", "postgres:18"),
+        helper_database("MySQL-2", "mysql", "mysql:9"),
+        helper_database("Redis", "redis", "redis:8.2"),
+        helper_database("MongoDB", "mongo", "mongo:8"),
+    ]);
+    let change_set = diff(&current, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn a_database_image_of_another_major_or_engine_is_still_planned() {
+    let current = managed_db_config(json!({
+        "services": {
+            "mysql-built": { "source": { "image": "ghcr.io/railwayapp-templates/mysql-ha/mysql:8.4" } }
+        }
+    }));
+    for stated in ["mysql:9", "mariadb:8.4"] {
+        let desired = graph_from(vec![helper_database("mysql-built", "mysql", stated)]);
+        let change_set = diff(&current, &desired);
+        assert_eq!(kinds(&change_set), vec!["resource.update"], "{stated}");
+        assert_eq!(change_set.changes[0]["field"], "source", "{stated}");
+    }
+}
+
+#[test]
+fn another_publishers_image_of_the_same_engine_and_major_is_still_planned() {
+    // `bitnami/redis` and `redis` are different images. Only Railway's own
+    // image of an engine stands in for the stock one.
+    for (running, stated) in [
+        ("bitnami/redis:8.2", "redis:8.2"),
+        ("redis:8.2", "bitnami/redis:8.2"),
+        (
+            "bitnami/redis:8.2",
+            "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:8.2",
+        ),
+        (
+            "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:8.2",
+            "bitnami/redis:8.2",
+        ),
+        ("ghcr.io/acme/postgres:18", "postgres:18"),
+        ("registry.example.com/mongo-ha/mongo:8.0", "mongo:8"),
+    ] {
+        let current = managed_db_config(json!({
+            "services": { "db": { "source": { "image": running } } }
+        }));
+        let engine = super::compiler::database_engine_from_image(running).unwrap();
+        let desired = graph_from(vec![helper_database("db", engine, stated)]);
+        let change_set = diff(&current, &desired);
+        assert_eq!(
+            kinds(&change_set),
+            vec!["resource.update"],
+            "{running} -> {stated}"
+        );
+        assert_eq!(
+            change_set.changes[0]["field"], "source",
+            "{running} -> {stated}"
+        );
+    }
+}
+
 #[test]
 fn project_pin_refuses_a_different_linked_project() {
     let pinned = "11111111-1111-1111-1111-111111111111";
