@@ -357,8 +357,15 @@ pub(crate) fn auth_failure_error() -> RailwayError {
 /// config and re-check expiry after acquiring the lock: whichever process wins
 /// the lock performs the single refresh, and the others pick up its result.
 pub async fn ensure_valid_token(configs: &mut Configs) -> Result<()> {
-    // Env var tokens are not managed by us
-    if Configs::is_using_token_auth() {
+    if Configs::get_railway_token().is_some() {
+        return Ok(());
+    }
+    ensure_valid_user_token(configs).await
+}
+
+/// Account commands ignore project tokens, including when refreshing a login.
+pub async fn ensure_valid_user_token(configs: &mut Configs) -> Result<()> {
+    if Configs::get_railway_api_token().is_some() {
         return Ok(());
     }
 
