@@ -575,6 +575,42 @@ fn a_database_image_of_another_major_or_engine_is_still_planned() {
 }
 
 #[test]
+fn another_publishers_image_of_the_same_engine_and_major_is_still_planned() {
+    // `bitnami/redis` and `redis` are different images. Only Railway's own
+    // image of an engine stands in for the stock one.
+    for (running, stated) in [
+        ("bitnami/redis:8.2", "redis:8.2"),
+        ("redis:8.2", "bitnami/redis:8.2"),
+        (
+            "bitnami/redis:8.2",
+            "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:8.2",
+        ),
+        (
+            "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:8.2",
+            "bitnami/redis:8.2",
+        ),
+        ("ghcr.io/acme/postgres:18", "postgres:18"),
+        ("registry.example.com/mongo-ha/mongo:8.0", "mongo:8"),
+    ] {
+        let current = managed_db_config(json!({
+            "services": { "db": { "source": { "image": running } } }
+        }));
+        let engine = super::compiler::database_engine_from_image(running).unwrap();
+        let desired = graph_from(vec![helper_database("db", engine, stated)]);
+        let change_set = diff(&current, &desired);
+        assert_eq!(
+            kinds(&change_set),
+            vec!["resource.update"],
+            "{running} -> {stated}"
+        );
+        assert_eq!(
+            change_set.changes[0]["field"], "source",
+            "{running} -> {stated}"
+        );
+    }
+}
+
+#[test]
 fn project_pin_refuses_a_different_linked_project() {
     let pinned = "11111111-1111-1111-1111-111111111111";
     let linked = "22222222-2222-2222-2222-222222222222";
