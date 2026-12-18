@@ -14,10 +14,9 @@
 //! "healthcheck failed: it answered, and not with success, for 30 s; the likely cause is a reference that does not
 //! resolve here: ...").
 //!
-//! The trial's own bound is the wave's: a dev command not yet proven is given up when it exits, when what it printed
-//! reads as an error for 2 s and it does not answer, or after 30 s without answering (`trial::DEV_TRIAL_DEFAULT_MS`),
-//! not at the service's start budget. stack.rs `run_wave` puts every unproven dev command of the services wave on
-//! trial, the wave run again here included.
+//! The trial's own bound is its process: a dev command not yet proven is given up when it exits, never for how long
+//! it takes to answer and never at the service's start budget. stack.rs `run_wave` puts every unproven dev command of
+//! the services wave on trial, the wave run again here included.
 
 use std::path::Path;
 
@@ -76,6 +75,10 @@ pub async fn fall_back(
         };
         let (name, port) = (service.name.clone(), service.port);
         let reason = out.outcome.reason.clone();
+        // A newer `/dev` request ended the wait: nothing is held against this command, and the newer one runs next.
+        if reason.as_deref() == Some(super::trial::ENDED_BY_A_NEWER_REQUEST) {
+            break;
+        }
         // A service that does not come up healthy and references a service that is off in this slice: the reference
         // is the likely cause, and the start command on the same variables would wait the same time over again for
         // the same answer (found live: 857 s, two waits of the health check's whole budget). Said, and not tried

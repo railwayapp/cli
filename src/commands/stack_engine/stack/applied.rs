@@ -29,7 +29,12 @@ pub struct AppliedPlan {
     kept: Mutex<Option<(Stamps, Option<Planned>)>>,
     /// The running set each stack's listing last gave, by its slug.
     last_running: Mutex<HashMap<String, HashSet<String>>>,
+    /// `S/applied-plan.json` as last read, with the file's size and modification time then.
+    read: Mutex<Option<(FileStamp, Arc<LocalPlan>)>>,
 }
+
+/// A file's size and modification time: when both are as they were, the file is taken to say what it said.
+type FileStamp = (u64, Option<std::time::SystemTime>);
 
 impl AppliedPlan {
     /// The plan in use of the project at `project` whose state directory is `state`.
@@ -40,7 +45,29 @@ impl AppliedPlan {
             handed: Mutex::new(None),
             kept: Mutex::new(None),
             last_running: Mutex::new(HashMap::new()),
+            read: Mutex::new(None),
         }
+    }
+
+    /// `S/applied-plan.json` (plan.rs `read_applied_document`), parsed again only when the file changed: the router's
+    /// generation publisher and the standing check ask for the plan many times a second on a quiet stack.
+    fn applied_document(&self) -> Option<Arc<LocalPlan>> {
+        let path = self.state.join(super::super::plan::APPLIED_DOCUMENT_FILE);
+        let stamp: Option<FileStamp> = std::fs::metadata(&path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        if let Some(stamp) = stamp
+            && let Some((was, plan)) = lock(&self.read).as_ref()
+            && *was == stamp
+        {
+            return Some(plan.clone());
+        }
+        let applied = Arc::new(super::super::plan::read_applied_document(&self.state).ok()??);
+        match stamp {
+            Some(stamp) => *lock(&self.read) = Some((stamp, applied.clone())),
+            None => *lock(&self.read) = None,
+        }
+        Some(applied)
     }
 
     /// The plan as last applied, for `rebuilds`, the runner and the cron jobs (`/plan/up` sets it).
@@ -58,8 +85,7 @@ impl AppliedPlan {
         if let Some(plan) = lock(&self.handed).clone() {
             return Some(plan);
         }
-        let applied = super::super::plan::read_applied_document(&self.state).ok()??;
-        Some(Arc::new(applied))
+        self.applied_document()
     }
 
     /// Whether a caller handed a plan in (`/plan/up`): the slot is set or `S/applied-plan.json` is there. The
@@ -119,8 +145,7 @@ impl AppliedPlan {
         if let Some(plan) = lock(&self.handed).clone() {
             return Some(plan);
         }
-        let applied = super::super::plan::read_applied_document(&self.state).ok()??;
-        Some(Arc::new(applied))
+        self.applied_document()
     }
 
     /// railway_file.rs's one rule (`source`), its plan kept while the file, `applied-up.json` and the
@@ -367,5 +392,24 @@ mod tests {
         };
         assert_eq!(running_keys_of("demo", &failed, &last), known);
         assert!(running_keys_of("other", &failed, &last).is_empty());
+    }
+
+    // "the plan on record is read again only when its file changed": the same Arc while the file is as it was, a
+    // new plan once an apply wrote another.
+    #[test]
+    fn the_applied_document_is_parsed_again_only_when_it_changed() {
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let applied = AppliedPlan::new(project.path().to_path_buf(), state.path().to_path_buf());
+        assert!(applied.plan_cached().is_none());
+        let mut plan: LocalPlan =
+            serde_json::from_str(include_str!("../plan_fixtures/plans/demo.json")).unwrap();
+        super::super::super::plan::write_applied_document(state.path(), &plan).unwrap();
+        let first = applied.plan_cached().unwrap();
+        assert!(Arc::ptr_eq(&first, &applied.plan_cached().unwrap()));
+        assert!(Arc::ptr_eq(&first, &applied.plan().unwrap()));
+        plan.slug = format!("{}-next", plan.slug);
+        super::super::super::plan::write_applied_document(state.path(), &plan).unwrap();
+        assert_eq!(applied.plan_cached().unwrap().slug, plan.slug);
     }
 }

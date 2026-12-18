@@ -39,6 +39,10 @@ impl ChecksHost for CtxChecks {
         self.ctx().map_or(LockState::Open, |ctx| ctx.lock_now())
     }
 
+    fn container_events_mark(&self) -> Option<(String, u64, u64)> {
+        self.ctx()?.supervisor()?.events_mark()
+    }
+
     fn engine_holds(&self) -> Option<&'static str> {
         let ctx = self.ctx()?;
         let core = ctx.lifecycle.get()?;

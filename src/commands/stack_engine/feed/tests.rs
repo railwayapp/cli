@@ -1335,3 +1335,69 @@ fn free_text_in_the_public_document_masks_a_plain_credential() {
         "exited 1: connection refused"
     );
 }
+
+// "a quiet stack leaves its files alone": a render that changes only `updatedAt` writes nothing; any other change
+// is written.
+#[test]
+fn a_feed_document_is_written_only_when_it_says_something_new() {
+    let was =
+        r#"{"kind":"feed","updatedAt":"2026-01-01T00:00:00.000Z","phase":"ready","services":[]}"#;
+    let later =
+        r#"{"kind":"feed","updatedAt":"2026-01-01T00:00:09.000Z","phase":"ready","services":[]}"#;
+    let moved = r#"{"kind":"feed","updatedAt":"2026-01-01T00:00:09.000Z","phase":"starting","services":[]}"#;
+    assert!(same_but_updated_at(Some(was), later));
+    assert!(!same_but_updated_at(Some(was), moved));
+    assert!(!same_but_updated_at(None, later), "no file yet: written");
+    assert!(!same_but_updated_at(Some("not json"), later));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    write_feed_doc(&path, was.to_string(), 0o600);
+    let first = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_feed_doc(&path, later.to_string(), 0o600);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), first);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), was);
+    write_feed_doc(&path, moved.to_string(), 0o600);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), moved);
+}
+
+// "a front page asked again that answers the same, only later or faster, is not news"
+#[test]
+fn front_page_answers_are_the_same_whatever_their_times() {
+    let page = |state: &str, ms: u64, at: &str| FrontPage {
+        state: state.into(),
+        status: Some(200),
+        ms: Some(ms),
+        at: Some(at.into()),
+        ..Default::default()
+    };
+    let known: BTreeMap<String, FrontPage> = [("web".to_string(), page("ok", 40, "a"))].into();
+    let again: BTreeMap<String, FrontPage> = [("web".to_string(), page("ok", 900, "b"))].into();
+    let down: BTreeMap<String, FrontPage> = [("web".to_string(), page("error", 900, "b"))].into();
+    assert!(same_answers(&known, &again));
+    assert!(!same_answers(&known, &down));
+    assert!(!same_answers(&known, &BTreeMap::new()));
+}
+
+// "the front pages are asked when what answers may have changed, never on a timer alone"
+#[test]
+fn front_pages_are_asked_on_a_change_not_on_a_timer() {
+    // In step with the router, nothing moved, every answer known: not asked.
+    assert_eq!(
+        probe_turn(None, None, None, 0, false, false),
+        (false, false)
+    );
+    // A container of a route moved, or an answer is not known: asked.
+    assert_eq!(probe_turn(None, None, None, 0, true, false), (true, false));
+    assert_eq!(probe_turn(None, None, None, 0, false, true), (true, false));
+    // A new router file: asked once the router serves it.
+    assert_eq!(
+        probe_turn(Some("f2"), Some("f2"), Some("f1"), 0, false, false),
+        (true, false)
+    );
+    assert_eq!(
+        probe_turn(Some("f2"), Some("f1"), Some("f1"), 0, false, false),
+        (false, true)
+    );
+}

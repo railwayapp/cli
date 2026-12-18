@@ -300,6 +300,14 @@ fn kept_generation(kept: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether an event only says a file or directory was opened or read, not changed. Looking at the tree (adding a
+/// directory's watch, reading a `.gitignore`, the fingerprint) makes these, so counting them would have the watcher
+/// wake itself without end on a quiet workspace.
+pub fn only_read(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    matches!(kind, EventKind::Access(access) if !matches!(access, AccessKind::Close(AccessMode::Write)))
+}
+
 /// The sentinels' directory watched: a sentinel's own event wakes the flush that wrote it.
 fn watch_sentinels(inner: &Arc<Inner>, flush_dir: &Path) -> notify::Result<RecommendedWatcher> {
     let flush_inner = Arc::downgrade(inner);
@@ -388,7 +396,9 @@ impl Workspace {
         // The tree: its events go to the burst task (the watcher's own thread only sends).
         let (tx, rx) = mpsc::unbounded_channel::<PathBuf>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event {
+            if let Ok(event) = event
+                && !only_read(&event.kind)
+            {
                 for path in event.paths {
                     // The burst task has ended (the workspace closed): nobody to tell.
                     let _ = tx.send(path);
@@ -504,6 +514,29 @@ pub fn unwatched(root: &std::path::Path) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_opened_or_read_is_not_a_change_but_one_written_and_closed_is() {
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, ModifyKind,
+        };
+        for kind in [
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Access(AccessKind::Any),
+        ] {
+            assert!(only_read(&kind), "{kind:?}");
+        }
+        for kind in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Any,
+        ] {
+            assert!(!only_read(&kind), "{kind:?}");
+        }
+    }
 
     fn rules() -> MakeIgnored {
         // The scratch tree's `.gitignore` (node_modules, dist), as createIgnore reads it.

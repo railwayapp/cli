@@ -520,8 +520,57 @@ pub fn health_patience(timeout_sec: f64) -> Patience {
     }
 }
 
+/// Whether a service runs a dev command here (its own build, mounted, under a command that serves it).
+pub fn runs_dev_command(service: &LocalService) -> bool {
+    service.build.is_some()
+        && service
+            .dev
+            .as_ref()
+            .is_some_and(|dev| dev.command.is_some())
+}
+
+/// The check a service is asked with. A dev command's is its port taking a connection, with nothing sent: a dev
+/// server is up once its port answers, whatever its first page costs (a first compile can take many seconds), and it
+/// never sees a request cut off by the check. Any other service keeps its own.
+pub fn effective_healthcheck(service: &LocalService) -> Option<super::types::Healthcheck> {
+    match service.port.filter(|_| runs_dev_command(service)) {
+        Some(port) => Some(super::types::Healthcheck {
+            test: port_test(port),
+            timeout_sec: service.healthcheck.as_ref().map_or(0, |c| c.timeout_sec),
+            path: None,
+        }),
+        None => service.healthcheck.clone(),
+    }
+}
+
+const PORT_PROBE_CACHE: &str = "/tmp/.railway-port-probe";
+
+/// The command that says whether something in the container takes connections on `port`: it connects and closes,
+/// sending nothing. Pure.
+pub fn port_test(port: u16) -> String {
+    [
+        format!(r#"c="${{RAILWAY_PORT_PROBE_CACHE:-{PORT_PROBE_CACHE}}}""#),
+        r#"{ read -r t < "$c"; } 2>/dev/null || { t=none; for x in bash nc node bun python3; do if command -v "$x" >/dev/null 2>&1; then t=$x; break; fi; done; echo "$t" > "$c"; } 2>/dev/null"#.to_string(),
+        r#"case "$t" in"#.to_string(),
+        format!("bash) exec bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' ;;"),
+        format!("nc) exec nc -z -w 4 127.0.0.1 {port} ;;"),
+        format!(r#"node) exec node -e 'require("net").connect({port},"127.0.0.1").on("connect",()=>process.exit(0)).on("error",()=>process.exit(1))' ;;"#),
+        format!(r#"bun) exec bun -e 'require("net").connect({port},"127.0.0.1").on("connect",()=>process.exit(0)).on("error",()=>process.exit(1))' ;;"#),
+        format!(r#"python3) exec python3 -c 'import socket;socket.create_connection(("127.0.0.1",{port}),4).close()' ;;"#),
+        "none) exit 0 ;;".to_string(),
+        r#"*) rm -f "$c"; exit 1 ;;"#.to_string(),
+        "esac".to_string(),
+    ]
+    .join("\n")
+}
+
+/// How long Docker waits, at most, for a dev server's first answer before it counts failed checks: a day. A dev server is
+/// never failed for taking long to start; once it answered, a port that stops answering counts as for any service.
+const DEV_START_PERIOD_SEC: u64 = 86_400;
+
 fn service_healthcheck(service: &LocalService, cpus: usize) -> Option<ComposeHealthcheck> {
-    let check = service.healthcheck.as_ref()?;
+    let check = effective_healthcheck(service)?;
+    let dev = runs_dev_command(service) && service.port.is_some();
     let patience = health_patience(check.timeout_sec as f64);
     Some(ComposeHealthcheck {
         test: vec![
@@ -531,10 +580,14 @@ fn service_healthcheck(service: &LocalService, cpus: usize) -> Option<ComposeHea
         interval: format!("{HEALTH_INTERVAL_SEC}s"),
         timeout: "5s".into(),
         retries: patience.retries,
-        start_period: format!(
-            "{}s",
-            super::base::js::number_string(patience.start_period_sec)
-        ),
+        start_period: if dev {
+            format!("{DEV_START_PERIOD_SEC}s")
+        } else {
+            format!(
+                "{}s",
+                super::base::js::number_string(patience.start_period_sec)
+            )
+        },
         start_interval: format!("{}ms", health_start_interval_ms(cpus)),
     })
 }
@@ -586,6 +639,29 @@ pub fn with_dev_node_env(environment: &mut IndexMap<String, String>) {
     }
 }
 
+/// The label on each volume a dev-mode service keeps from its image: the service's key.
+pub const KEPT_LABEL: &str = "dev.railway.local.kept";
+
+/// The volumes a dev-mode service keeps from its image (its dependencies, its build output) over the mounted
+/// source, as `(volume, path in the container)`. Each is named for the image it is filled from: Docker fills an
+/// empty volume from the image once, so a container made again from the same image (a new dev command, a stop and a
+/// start) finds the volume filled and copies nothing; a new image is a new volume, filled from it.
+pub fn kept_volumes(service: &LocalService) -> Vec<(String, String)> {
+    let Some(dev) = service.dev.as_ref() else {
+        return Vec::new();
+    };
+    let base = dev.mount.trim_end_matches('/');
+    dev.keep
+        .iter()
+        .map(|name| {
+            let path = format!("{base}/{name}");
+            let id = format!("{}\n{}", service.image, path);
+            let hash = super::base::hash::sha256_hex_n(id.as_bytes(), 12);
+            (format!("kept-{}-{hash}", service.key), path)
+        })
+        .collect()
+}
+
 fn labels(pairs: &[(&str, &str)]) -> IndexMap<String, String> {
     pairs
         .iter()
@@ -631,6 +707,15 @@ pub fn render(plan: &LocalPlan, env: &RenderEnv, options: &ContainerNetwork) -> 
     }
     if plan.storage.is_some() {
         volumes.insert("railway-storage".into(), Map::new());
+    }
+    for service in plan.services.iter().filter(|s| s.build.is_some()) {
+        for (volume, _) in kept_volumes(service) {
+            let mut labels = Map::new();
+            labels.insert(KEPT_LABEL.into(), Value::String(service.key.clone()));
+            let mut spec = Map::new();
+            spec.insert("labels".into(), Value::Object(labels));
+            volumes.insert(volume, spec);
+        }
     }
 
     Rendered {
@@ -691,8 +776,11 @@ fn render_service(
         // generated files into the project as they start, and fail on a read-only one. The kept directories stay the
         // container's own volumes over it.
         mounted.push(format!("{}:{}", build.context, dev.mount));
-        let base = dev.mount.trim_end_matches('/');
-        mounted.extend(dev.keep.iter().map(|name| format!("{base}/{name}")));
+        mounted.extend(
+            kept_volumes(service)
+                .into_iter()
+                .map(|(volume, path)| format!("{volume}:{path}")),
+        );
     }
     let mut volumes: Vec<String> = service
         .volumes
@@ -2635,6 +2723,101 @@ mod tests {
         );
     }
 
+    // "a dev server is up once its port answers": a service under a dev command is checked by its port taking a
+    // connection (nothing sent, so no request is cut off), with no start period that ends in failure; its production
+    // check is left as it was for everything else.
+    #[test]
+    fn a_dev_command_is_checked_by_its_port_and_never_timed_out_at_start() {
+        let golden = demo();
+        let mut made = golden.plan.clone();
+        let at = made
+            .services
+            .iter()
+            .position(|s| s.build.is_some() && s.cron.is_none() && s.kind != "database")
+            .unwrap();
+        made.services[at].port = Some(3000);
+        made.services[at].healthcheck = Some(crate::commands::stack_engine::types::Healthcheck {
+            test: "curl".into(),
+            timeout_sec: 30,
+            path: Some("/health".into()),
+        });
+        let own = effective_healthcheck(&made.services[at]).unwrap();
+        assert_eq!(
+            own.path.as_deref(),
+            Some("/health"),
+            "no dev command: its own"
+        );
+        made.services[at].dev = Some(plan::DevSpec {
+            command: Some("vite dev".into()),
+            reload: crate::commands::stack_engine::types::Reload::Watches,
+            mount: "/app".into(),
+            keep: vec![],
+            install: None,
+        });
+        let dev = effective_healthcheck(&made.services[at]).unwrap();
+        assert_eq!(dev.path, None);
+        assert_eq!(dev.test, port_test(3000));
+        assert!(dev.test.contains("/dev/tcp/127.0.0.1/3000"));
+        assert!(!dev.test.contains("GET"), "nothing is sent");
+        let key = made.services[at].key.clone();
+        let rendered = render(&made, &golden.env, &golden.options).compose.services;
+        let check = rendered.get(&key).unwrap().healthcheck.clone().unwrap();
+        assert_eq!(check.start_period, "86400s");
+        assert!(check.test[1].contains("3000"));
+        // The restart floor (no dev command): the service's own check again.
+        made.services[at].dev.as_mut().unwrap().command = None;
+        assert_eq!(
+            effective_healthcheck(&made.services[at])
+                .unwrap()
+                .path
+                .as_deref(),
+            Some("/health")
+        );
+    }
+
+    // "a kept directory's volume is named for the image it is filled from: the same image (a new dev command, a
+    // stop and a start) finds it filled, a new image gets a new one"
+    #[test]
+    fn kept_volumes_are_named_for_their_image() {
+        let golden = demo();
+        let mut made = golden.plan.clone();
+        let at = made
+            .services
+            .iter()
+            .position(|s| s.build.is_some() && s.cron.is_none() && s.kind != "database")
+            .unwrap();
+        let spec = |command: &str| plan::DevSpec {
+            command: Some(command.into()),
+            reload: crate::commands::stack_engine::types::Reload::Watches,
+            mount: "/app/".into(),
+            keep: vec!["node_modules".into()],
+            install: None,
+        };
+        made.services[at].dev = Some(spec("vite"));
+        let first = kept_volumes(&made.services[at]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, "/app/node_modules");
+        assert!(
+            first[0]
+                .0
+                .starts_with(&format!("kept-{}-", made.services[at].key))
+        );
+        made.services[at].dev = Some(spec("vite --host 0.0.0.0"));
+        assert_eq!(
+            kept_volumes(&made.services[at]),
+            first,
+            "a new command, the same volume"
+        );
+        made.services[at].image = format!("{}-next", made.services[at].image);
+        assert_ne!(
+            kept_volumes(&made.services[at])[0].0,
+            first[0].0,
+            "a new image, a new volume"
+        );
+        made.services[at].dev = None;
+        assert!(kept_volumes(&made.services[at]).is_empty());
+    }
+
     // "dev mode: render mounts the source writable over the image's, keeps the image's
     // directories as the container's own volumes, runs the dev command exec'd, and labels the mode"
     #[test]
@@ -2666,17 +2849,25 @@ mod tests {
             keep: vec!["node_modules".into(), "dist".into()],
             install: None,
         });
-        let after = render(&made, &golden.env, &golden.options).compose.services;
+        let rendered = render(&made, &golden.env, &golden.options).compose;
+        let after = rendered.services.clone();
         let mine = after.get(&key).unwrap();
         let volumes = mine.volumes.clone().unwrap();
+        let kept = kept_volumes(&made.services[at]);
         assert_eq!(
             volumes[volumes.len() - 3..].to_vec(),
             vec![
                 format!("{context}:/app"),
-                "/app/node_modules".into(),
-                "/app/dist".into()
+                format!("{}:/app/node_modules", kept[0].0),
+                format!("{}:/app/dist", kept[1].0)
             ]
         );
+        for (volume, _) in &kept {
+            assert_eq!(
+                rendered.volumes.get(volume).unwrap()["labels"][KEPT_LABEL],
+                serde_json::json!(key)
+            );
+        }
         assert_eq!(
             mine.entrypoint.as_ref().unwrap(),
             &vec!["/bin/sh", "-c", "exec node --watch server.js"]

@@ -25,6 +25,8 @@ pub const GRACE_MS: i64 = 5000;
 pub const START_GRACE_MS: i64 = 90_000;
 /// The start bound of a service with no healthcheck at the first start after a clone's hand-over.
 pub const CLONE_START_S: u64 = 300;
+/// The start bound of a service under a dev command: a day (it is starting until it first answers).
+pub const DEV_START_BOUND_S: i64 = 86_400;
 /// How long a connection is given.
 const CONNECT_MS: u64 = 800;
 
@@ -375,6 +377,7 @@ pub fn start(checks: &Arc<Checks>) {
     handle.spawn(async move {
         let mut tracker = Tracker::new(GRACE_MS);
         let mut addresses: HashMap<String, String> = HashMap::new();
+        let mut listing = Listing::default();
         let mut paused: Option<(i64, String)> = None;
         // The first start after a clone's hand-over (the clone's own start of its whole stack): a cold start on a host
         // starting several clones is slow (173 s measured), so a service with no healthcheck is given CLONE_START_S.
@@ -403,7 +406,15 @@ pub fn start(checks: &Arc<Checks>) {
                     record_paused(&checks, since, now, &why);
                 }
             }
-            if round(&checks, &mut tracker, &mut addresses, clone_first).await {
+            if round(
+                &checks,
+                &mut tracker,
+                &mut addresses,
+                &mut listing,
+                clone_first,
+            )
+            .await
+            {
                 clone_first = false;
             }
         }
@@ -474,6 +485,7 @@ async fn round(
     checks: &Arc<Checks>,
     tracker: &mut Tracker,
     addresses: &mut HashMap<String, String>,
+    listing: &mut Listing,
     clone_first: bool,
 ) -> bool {
     let Some(plan) = checks.applied_plan.plan() else {
@@ -489,7 +501,8 @@ async fn round(
         return false;
     }
     let run = checks.docker().run;
-    let Some(rows) = super::docker::containers_listed(&run, &plan.slug).await else {
+    let mark = checks.host().container_events_mark();
+    let Some(rows) = listing.rows(&run, &plan.slug, mark).await else {
         return false;
     };
     let mut asked: Vec<String> = Vec::new();
@@ -570,6 +583,35 @@ async fn round(
     !asked.is_empty() && asked.iter().all(|key| tracker.answered_once(key))
 }
 
+/// The project's containers as last listed, and the mark of Docker's events they were listed under.
+#[derive(Default)]
+pub struct Listing {
+    rows: Option<Vec<super::docker::Container>>,
+    mark: Option<(String, u64, u64)>,
+}
+
+impl Listing {
+    /// The containers of `slug`: listed again only when Docker's events of the project said something since the last
+    /// listing (`mark` moved), or are not being had (`mark` is `None`). A round on a quiet stack asks Docker nothing.
+    pub async fn rows(
+        &mut self,
+        run: &super::docker::DockerRun,
+        slug: &str,
+        mark: Option<(String, u64, u64)>,
+    ) -> Option<Vec<super::docker::Container>> {
+        let same = mark.is_some()
+            && self.mark == mark
+            && mark.as_ref().is_some_and(|(project, _, _)| project == slug);
+        if same && let Some(rows) = &self.rows {
+            return Some(rows.clone());
+        }
+        let rows = super::docker::containers_listed(run, slug).await;
+        self.mark = rows.as_ref().and(mark);
+        self.rows = rows.clone();
+        rows
+    }
+}
+
 /// Looks up the address of each container (`name@id`) not yet known.
 async fn look_up_addresses(
     run: &super::docker::DockerRun,
@@ -627,9 +669,12 @@ async fn ask_replicas(
 /// A service's start budget in seconds, as the bring-up counts it (up.rs `start_budget`): a healthcheck's timeout
 /// and a grace, or the allowance for a service with none (longer at a clone's first start).
 fn start_bound_s(plan: &super::compose::plan::LocalPlan, key: &str, clone_first: bool) -> i64 {
-    plan.services
-        .iter()
-        .find(|s| s.key == key)
+    let service = plan.services.iter().find(|s| s.key == key);
+    // A dev server is never said not answering for taking long to start: it is starting until it first answers.
+    if service.is_some_and(super::compose::runs_dev_command) {
+        return DEV_START_BOUND_S;
+    }
+    service
         .and_then(|s| s.healthcheck.as_ref())
         .map(|h| h.timeout_sec + super::up::GRACE_SECONDS)
         .unwrap_or(if clone_first {
@@ -744,6 +789,68 @@ fn record_recovered(state_dir: &Path, key: &str, since: i64, until: i64, why: &s
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // "a round on a quiet stack asks Docker nothing": the project is listed again only when Docker's events of it
+    // moved, or are not being had.
+    #[tokio::test]
+    async fn the_project_is_listed_again_only_when_its_events_moved() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let asked = Arc::new(AtomicU32::new(0));
+        let counted = asked.clone();
+        let run: super::super::docker::DockerRun = Arc::new(move |_args: Vec<String>| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                super::super::docker::RunOut {
+                    status: 0,
+                    ..Default::default()
+                }
+            })
+        });
+        let mut listing = Listing::default();
+        let mark = |heard: u64| Some(("s".to_string(), 1, heard));
+        assert!(listing.rows(&run, "s", mark(0)).await.is_some());
+        assert!(listing.rows(&run, "s", mark(0)).await.is_some());
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "nothing happened: not listed again"
+        );
+        listing.rows(&run, "s", mark(1)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "an event: listed again");
+        listing.rows(&run, "s", None).await;
+        listing.rows(&run, "s", None).await;
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            4,
+            "no events had: listed every round"
+        );
+        listing.rows(&run, "s", mark(1)).await;
+        listing.rows(&run, "other", mark(1)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 6, "another project: listed");
+    }
+
+    // "a dev server is starting until it first answers": its start bound is not the service's budget.
+    #[test]
+    fn a_dev_server_has_no_start_bound_of_minutes() {
+        let mut plan: super::super::compose::plan::LocalPlan =
+            serde_json::from_str(include_str!("plan_fixtures/plans/demo.json")).unwrap();
+        let at = plan
+            .services
+            .iter()
+            .position(|s| s.build.is_some() && s.cron.is_none())
+            .unwrap();
+        let key = plan.services[at].key.clone();
+        let before = start_bound_s(&plan, &key, false);
+        assert!(before < DEV_START_BOUND_S);
+        plan.services[at].dev = Some(super::super::compose::plan::DevSpec {
+            command: Some("vite".into()),
+            reload: super::super::types::Reload::Watches,
+            mount: "/app".into(),
+            keep: vec![],
+            install: None,
+        });
+        assert_eq!(start_bound_s(&plan, &key, false), DEV_START_BOUND_S);
+    }
 
     // A hot reload (the port closed for two seconds) is not called a failure; a crash that leaves the dev program
     // running and the port closed is, after the grace; answering again is said up, with the outage.

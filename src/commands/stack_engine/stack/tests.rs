@@ -177,7 +177,6 @@ pub(crate) fn quick() -> StackOptions {
         pull_timeout: Duration::from_secs(5),
         direct: false,
         dead_reference_ms: follow::DEAD_REFERENCE_START_MS,
-        dev_trial_ms: 30_000,
         events: Arc::new(|_: &str| Arc::new(NoEvents) as Arc<dyn docker::EventSource>),
         router_serving: Arc::new(|_| Box::pin(async { None })),
         router_wait: Duration::ZERO,
@@ -2119,8 +2118,8 @@ pub(crate) fn on_dev_command(mut plan: LocalPlan) -> LocalPlan {
     plan
 }
 
-// "a dev command on trial is given up when it exits, when it has printed an error and does not
-// answer, or after 30 s; never at the service's start bound", in the wave itself.
+// "a dev command on trial is given up when it exits; never for taking long, never at the service's start bound", in
+// the wave itself.
 #[tokio::test]
 pub(crate) async fn a_dev_command_on_trial_is_given_up_at_its_first_exit_not_retried() {
     let state = tempfile::tempdir().unwrap();
@@ -2150,8 +2149,10 @@ pub(crate) async fn a_dev_command_on_trial_is_given_up_at_its_first_exit_not_ret
     );
 }
 
+// "a dev server is never failed for taking long to start": one that runs and does not answer yet is waited for, past
+// the old 30 s trial bound's place and past the service's start budget.
 #[tokio::test]
-pub(crate) async fn a_dev_command_on_trial_that_does_not_answer_is_given_up_at_the_trial_bound_not_the_start_budget()
+pub(crate) async fn a_dev_command_on_trial_that_does_not_answer_yet_is_waited_for_not_given_up_on_a_timer()
  {
     let state = tempfile::tempdir().unwrap();
     let plan = on_dev_command(one_api());
@@ -2161,23 +2162,52 @@ pub(crate) async fn a_dev_command_on_trial_that_does_not_answer_is_given_up_at_t
         state.path(),
         live.clone(),
         StackOptions {
-            dev_trial_ms: 300,
+            start_timeout: Some(1),
             ..quick()
         },
         &plan,
     )
     .await;
-    let began = Instant::now();
+    let waited = tokio::time::timeout(
+        Duration::from_secs(3),
+        stack.run_wave(&plan, &services_wave("api")),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "still waiting for its port after 3 s, never failed for the time: {waited:?}"
+    );
+}
+
+// The wait for a dev server that does not answer yet ends when a newer dev request comes, said as that and held
+// against nothing: the newer request runs next instead of queueing behind an unbounded wait.
+#[tokio::test]
+pub(crate) async fn a_newer_dev_request_ends_the_wait_for_a_dev_server_that_does_not_answer_yet() {
+    let state = tempfile::tempdir().unwrap();
+    let plan = on_dev_command(one_api());
+    let live = Arc::new(Live::new(("running", "Up 1 second (health: starting)")));
+    live.probe_ok.store(false, Ordering::SeqCst);
+    let stack = live_stack(state.path(), live.clone(), quick(), &plan).await;
+    let dir = state.path().to_path_buf();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        crate::commands::stack_engine::stack::trial::newer_request(&dir);
+    });
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
         stack.run_wave(&plan, &services_wave("api")),
     )
     .await
-    .unwrap();
-    assert!(!outcome.ok, "{outcome:?}");
+    .expect("the newer request ended the wait");
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some(crate::commands::stack_engine::stack::trial::ENDED_BY_A_NEWER_REQUEST)
+    );
+    let record = crate::commands::stack_engine::stack::dev_state::read_dev_state(state.path());
     assert!(
-        began.elapsed() < Duration::from_secs(5),
-        "not the service's 360 s start budget"
+        record.rejected.is_none() && record.fell_back.is_none(),
+        "{record:?}"
     );
 }
 
@@ -2187,16 +2217,7 @@ pub(crate) async fn a_dev_command_that_comes_up_healthy_is_kept_and_a_proven_one
     let plan = on_dev_command(one_api());
     // Healthy on its own check: the trial ends with the wave, as it does for any service.
     let live = Arc::new(Live::new(("running", "Up 1 second (health: starting)")));
-    let stack = live_stack(
-        state.path(),
-        live,
-        StackOptions {
-            dev_trial_ms: 300,
-            ..quick()
-        },
-        &plan,
-    )
-    .await;
+    let stack = live_stack(state.path(), live, quick(), &plan).await;
     assert!(
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -2206,7 +2227,8 @@ pub(crate) async fn a_dev_command_that_comes_up_healthy_is_kept_and_a_proven_one
         .unwrap()
         .ok
     );
-    // Proven at an earlier start (S/dev.json): not on trial, so the ordinary budget applies, not the trial's bound.
+    // Proven at an earlier start (S/dev.json): not on trial. A dev server is still never failed for taking long to
+    // start: the service's start budget (1 s here) does not end its wait.
     crate::commands::stack_engine::stack::dev_state::mark_proven(
         state.path(),
         &[(
@@ -2220,25 +2242,18 @@ pub(crate) async fn a_dev_command_that_comes_up_healthy_is_kept_and_a_proven_one
         state.path(),
         live,
         StackOptions {
-            dev_trial_ms: 300,
             start_timeout: Some(1),
             ..quick()
         },
         &plan,
     )
     .await;
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(10),
+    let waited = tokio::time::timeout(
+        Duration::from_secs(3),
         stack.run_wave(&plan, &services_wave("api")),
     )
-    .await
-    .unwrap();
-    assert!(
-        outcome
-            .reason
-            .unwrap()
-            .starts_with("did not become ready within 1s")
-    );
+    .await;
+    assert!(waited.is_err(), "{waited:?}");
 }
 
 // A built repository's older tags are dropped after the apply's
