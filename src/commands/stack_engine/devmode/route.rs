@@ -155,6 +155,8 @@ pub async fn set_dev(host: &dyn DevHost, asked: &DevAsk) -> Map<String, Value> {
     update_dev_state(&state_dir, |record| {
         apply_dev_ask(record, &name, asked, &at)
     });
+    // A dev command still starting from an earlier request is not waited for: this one replaces it.
+    crate::commands::stack_engine::stack::trial::newer_request(&state_dir);
     let (ok, lines) = host.apply_dev().await;
     let fell = read_dev_state(&state_dir)
         .fell_back

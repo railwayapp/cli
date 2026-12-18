@@ -1837,6 +1837,10 @@ pub trait EventSource: Send + Sync {
     fn opened(&self) -> u64 {
         1
     }
+    /// How many events it has heard in all (drained or not); a source that does not count says 0.
+    fn heard(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Default)]
@@ -1849,6 +1853,8 @@ struct EventsState {
     closed: bool,
     /// How many times the stream has been opened (a lasting stream counts each reopening).
     opened: u64,
+    /// How many events were heard in all.
+    heard: u64,
 }
 
 /// The container events of one Compose project, as they happen (`docker events`).
@@ -1977,6 +1983,7 @@ async fn stream_once(
                 && let Ok(mut s) = state.lock()
             {
                 s.queue.push(event);
+                s.heard += 1;
             }
             wake(state, notify);
         }
@@ -2006,6 +2013,10 @@ impl EventSource for ContainerEvents {
     /// How many times `docker events` has been opened.
     fn opened(&self) -> u64 {
         self.state.lock().map(|s| s.opened).unwrap_or(0)
+    }
+
+    fn heard(&self) -> u64 {
+        self.state.lock().map(|s| s.heard).unwrap_or(0)
     }
 
     fn wait(&self, ms: u64) -> BoxFuture<'_, ()> {
@@ -2308,6 +2319,16 @@ pub struct SupervisorOptions {
 }
 
 impl RestartSupervisor {
+    /// What its stream of Docker's events has heard, for a reader that lists the project only when something
+    /// happened: `(project, times opened, events heard)`, or `None` while the stream is not being had (then nothing
+    /// is known to be unchanged).
+    pub fn events_mark(&self) -> Option<(String, u64, u64)> {
+        let events = &self.shared.events;
+        events
+            .live()
+            .then(|| (self.shared.project.clone(), events.opened(), events.heard()))
+    }
+
     /// Starts supervising with Docker's own events and `docker`.
     pub fn start(
         project: &str,

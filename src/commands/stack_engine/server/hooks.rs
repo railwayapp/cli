@@ -459,6 +459,8 @@ impl Hooks for CtxHooks {
     fn abort_build(&self) {
         if let Some(ctx) = self.ctx.upgrade() {
             super::super::devmode::builder::abort(&ctx.dev);
+            // A dev server still starting is not waited for either: the stop replaces it.
+            super::super::stack::trial::newer_request(&ctx.paths.state);
         }
     }
     /// A start after a seal counts one build: the builder's count.

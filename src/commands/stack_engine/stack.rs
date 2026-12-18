@@ -298,8 +298,6 @@ pub struct StackOptions {
     pub direct: bool,
     /// How long a set is given where a dead reference can be why it never comes up.
     pub dead_reference_ms: i64,
-    /// How long a dev command on trial may go without answering (`trial::DEV_TRIAL_DEFAULT_MS`).
-    pub dev_trial_ms: i64,
     pub events: EventsFor,
     pub router_serving: RouterServing,
     /// How long the router is waited for to serve this render's file (15 s).
@@ -356,7 +354,6 @@ impl StackOptions {
             pull_timeout: Duration::from_millis(PULL_TIMEOUT_MS),
             direct: cfg!(target_os = "linux"),
             dead_reference_ms: follow::DEAD_REFERENCE_START_MS,
-            dev_trial_ms: trial::DEV_TRIAL_DEFAULT_MS,
             events: Arc::new(|project: &str| {
                 Arc::new(docker::ContainerEvents::new(project)) as Arc<dyn docker::EventSource>
             }),
@@ -775,6 +772,13 @@ impl DockerStack {
         if stale.is_empty() {
             return;
         }
+        let services: Vec<String> = self
+            .existing
+            .lock_anyway()
+            .iter()
+            .filter(|row| stale.contains(&row.id))
+            .map(|row| owner_of(&row.service))
+            .collect();
         if wave.index == 2 {
             let mut stop = strings(["stop", "-t", "3"]);
             stop.extend(stale.iter().cloned());
@@ -783,6 +787,53 @@ impl DockerStack {
         let mut remove = strings(["rm", "-f", "-v"]);
         remove.extend(stale);
         self.docker(remove).await;
+        self.remove_old_kept_volumes(plan, &services).await;
+    }
+
+    /// The kept volumes of an image a service no longer runs (compose.rs `kept_volumes` names them for it): removed
+    /// once its containers are, so a dependency change leaves no volume behind. One still in use stays.
+    async fn remove_old_kept_volumes(&self, plan: &LocalPlan, services: &[String]) {
+        let mut current: HashSet<String> = HashSet::new();
+        let mut keys: Vec<&str> = Vec::new();
+        for service in services.iter().filter_map(|k| plan.service_by_key(k)) {
+            if keys.contains(&service.key.as_str()) {
+                continue;
+            }
+            keys.push(&service.key);
+            current.extend(
+                compose::kept_volumes(service)
+                    .into_iter()
+                    .map(|(v, _)| format!("{}_{v}", plan.slug)),
+            );
+        }
+        for key in keys {
+            let listed = self
+                .docker(vec![
+                    "volume".into(),
+                    "ls".into(),
+                    "-q".into(),
+                    "--filter".into(),
+                    format!("label=com.docker.compose.project={}", plan.slug),
+                    "--filter".into(),
+                    format!("label={}={key}", compose::KEPT_LABEL),
+                ])
+                .await;
+            if listed.status != 0 {
+                continue;
+            }
+            let old: Vec<String> = listed
+                .stdout
+                .split('\n')
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !current.contains(*v))
+                .map(String::from)
+                .collect();
+            if !old.is_empty() {
+                let mut remove = strings(["volume", "rm"]);
+                remove.extend(old);
+                self.docker(remove).await;
+            }
+        }
     }
 
     /// The services' containers are CREATED (not started) while the data wave waits for its

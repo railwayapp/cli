@@ -88,6 +88,11 @@ pub trait ChecksHost: Send + Sync {
     fn engine_now(&self) -> Option<super::production::EngineNow>;
     /// Says (or clears) the background build in flight in the lifecycle's state.
     fn set_production_run(&self, said: Option<String>);
+    /// What Docker's events of the project have said so far (`RestartSupervisor::events_mark`): the same mark means
+    /// no container of it started, stopped or went since. `None`: not known (the project is listed again).
+    fn container_events_mark(&self) -> Option<(String, u64, u64)> {
+        None
+    }
 }
 
 /// The checks of one daemon: the verified record, the production gate and its set, the background production build,

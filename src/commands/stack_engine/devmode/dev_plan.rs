@@ -286,9 +286,12 @@ impl LoopDevPlan {
             None => (in_flight()?, false),
         };
         let modes = applied_modes(state);
+        // A dev command given up runs its production image, but the apply was in dev mode: said as given up, not as a
+        // production image asked for.
         let dev = modes
             .as_ref()
-            .is_some_and(|m| m.values().any(|mode| mode == "dev"));
+            .is_some_and(|m| m.values().any(|mode| mode == "dev"))
+            || crate::commands::stack_engine::stack::dev_plan::gave_up_a_dev_command(state);
         let mut view = view_of(&plan);
         annotate(
             state,

@@ -135,6 +135,58 @@ pub struct Ignore {
     outer_prefix: String,
 }
 
+/// The files git reads `core.excludesFile` from for a project at `root`, each with its length and time: the system's,
+/// the person's two, and every `.git/config` up from the root.
+fn config_stamps(root: &Path) -> Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)> {
+    let mut files = vec![PathBuf::from("/etc/gitconfig")];
+    if let Ok(home) = std::env::var("HOME") {
+        files.push(Path::new(&home).join(".gitconfig"));
+        files.push(Path::new(&home).join(".config/git/config"));
+    }
+    if let Some(xdg) = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|x| !x.is_empty())
+    {
+        files.push(Path::new(&xdg).join("git/config"));
+    }
+    files.extend(root.ancestors().map(|dir| dir.join(".git/config")));
+    files
+        .into_iter()
+        .map(|file| {
+            let stamp = fs::metadata(&file)
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)));
+            (file, stamp)
+        })
+        .collect()
+}
+
+/// git's `core.excludesFile` for `root`, asked of git again only when a config file it reads has changed: the file
+/// routes make an [`Ignore`] for every request, and a git run for each was most of an idle engine's work.
+fn configured_excludes_file(root: &Path) -> Option<String> {
+    type Asked = (
+        Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>,
+        Option<String>,
+    );
+    static ASKED: LazyLock<Mutex<HashMap<PathBuf, Asked>>> = LazyLock::new(Mutex::default);
+    let stamps = config_stamps(root);
+    if let Some((was, answer)) = ASKED.lock_anyway().get(root)
+        && *was == stamps
+    {
+        return answer.clone();
+    }
+    let answer = super::git_safe::read(
+        root,
+        &["config", "--get", "core.excludesFile"],
+        std::time::Duration::from_secs(10),
+    )
+    .map(|out| out.trim().to_string());
+    ASKED
+        .lock_anyway()
+        .insert(root.to_path_buf(), (stamps, answer.clone()));
+    answer
+}
+
 /// The excludes git reads besides `.gitignore` files, for the project at `root`: (rule sets, lowest first; the
 /// project's path inside its repository, `""` at the top or outside one).
 fn outer_excludes(root: &Path) -> (Vec<Gitignore>, String) {
@@ -142,31 +194,26 @@ fn outer_excludes(root: &Path) -> (Vec<Gitignore>, String) {
     // A missing or unreadable exclude file excludes nothing, as git reads it.
     let read = |path: &Path| fs::read_to_string(path).ok().filter(|t| !t.is_empty());
     // No git, or not a repository: there are no repository-wide excludes.
-    let global = super::git_safe::read(
-        root,
-        &["config", "--get", "core.excludesFile"],
-        std::time::Duration::from_secs(10),
-    )
-    .map(|out| out.trim().to_string())
-    .filter(|p| !p.is_empty())
-    .map(|p| match p.strip_prefix("~/") {
-        Some(rest) => std::env::var("HOME")
-            .map(|h| Path::new(&h).join(rest))
-            .unwrap_or_else(|_| PathBuf::from(&p)),
-        None => PathBuf::from(p),
-    })
-    .or_else(|| {
-        std::env::var("XDG_CONFIG_HOME")
-            // XDG_CONFIG_HOME not set: git's default place is used.
-            .ok()
-            .filter(|x| !x.is_empty())
-            .map(|x| Path::new(&x).join("git/ignore"))
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| Path::new(&h).join(".config/git/ignore"))
-            })
-    });
+    let global = configured_excludes_file(root)
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.strip_prefix("~/") {
+            Some(rest) => std::env::var("HOME")
+                .map(|h| Path::new(&h).join(rest))
+                .unwrap_or_else(|_| PathBuf::from(&p)),
+            None => PathBuf::from(p),
+        })
+        .or_else(|| {
+            std::env::var("XDG_CONFIG_HOME")
+                // XDG_CONFIG_HOME not set: git's default place is used.
+                .ok()
+                .filter(|x| !x.is_empty())
+                .map(|x| Path::new(&x).join("git/ignore"))
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| Path::new(&h).join(".config/git/ignore"))
+                })
+        });
     if let Some(text) = global.as_deref().and_then(read) {
         sets.push(rules_of(&text));
     }
@@ -503,6 +550,50 @@ mod outer_excludes_tests {
         let later = Ignore::new(top);
         assert!(later.ignored("other.scratch", false));
         assert!(!later.ignored("keep.scratch", false));
+    }
+
+    // git is asked for `core.excludesFile` again only when a config file it reads changed, and its new answer counts:
+    // the file routes make the rules for every request.
+    #[test]
+    fn the_excludes_file_setting_is_asked_again_only_when_a_config_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&top)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        // No git here: nothing to ask.
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        std::fs::write(top.join("first.ignore"), "*.one\n").unwrap();
+        std::fs::write(top.join("second-longer.ignore"), "*.two\n").unwrap();
+        let first = top.join("first.ignore");
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            first.to_str().unwrap()
+        ]));
+        assert!(Ignore::new(&top).ignored("a.one", false));
+        let stamps = config_stamps(&top);
+        assert_eq!(
+            config_stamps(&top),
+            stamps,
+            "nothing changed: the same stamps"
+        );
+        // A config of a different length: asked again, and the new file is the one read.
+        let second = top.join("second-longer.ignore");
+        assert!(git(&[
+            "config",
+            "core.excludesFile",
+            second.to_str().unwrap()
+        ]));
+        let now = Ignore::new(&top);
+        assert!(now.ignored("a.two", false));
+        assert!(!now.ignored("a.one", false));
     }
 
     // Nested .gitignore files, a re-include across files and a file under an ignored directory, as git says: the

@@ -808,6 +808,8 @@ async fn serve_until_stopped(ctx: Arc<Ctx>, listeners: Listeners, rebind: Option
     }
 
     StopSignals::listen(ctx.machine.is_none()).wait().await;
+    // A dev server still starting is not waited for at a stop.
+    super::stack::trial::newer_request(&ctx.paths.state);
     feed_stop.cancel();
     // It ends at the cancel; a panic in it has nothing left to stop at shutdown.
     let _ = feed_task.await;

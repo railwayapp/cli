@@ -40,6 +40,7 @@ use super::base::clock::{iso, ms_of, now_ms};
 use super::base::file::write_atomic_if_changed;
 use super::base::file::{modified_ms, read_json};
 use super::base::js::{len16, number_string, slice16};
+use super::base::lock::LockAnyway;
 use super::base::pattern::compile;
 use super::docker::{Container, ContainerEvent, PS_FORMAT, container_rows, parse_container_event};
 use super::names::{RELATED_FILE, UNHEALTHY_FILE};
@@ -81,8 +82,11 @@ const GUARD_EVERY_MS: u64 = 5000;
 const REST_AFTER_MS: u64 = 20_000;
 const REST_EVERY_MS: u64 = 30_000;
 pub const REST_TICK_MS: u64 = 10_000;
-const PROBE_EVERY_MS: u64 = 10_000;
 const PROBE_FRESH_MS: i64 = 60_000;
+/// The front-page answers each running refresher last had, by state directory: an answer asked again and found the
+/// same stands, though its file (written only when an answer changes) keeps the time it was first given.
+static STANDING_ANSWERS: LazyLock<std::sync::Mutex<HashMap<PathBuf, BTreeMap<String, FrontPage>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 pub const ROUTER_FILE_WAIT_MS: u64 = 20_000;
 
 // ---- documents ---------------------------------------------------------------------------------
@@ -489,20 +493,30 @@ pub async fn read_machine(
     let was: Option<Kept> = read_json(&file);
     let mut mounts = was.as_ref().and_then(|w| w.mounts.clone());
     let mut guard_seen = was.as_ref().and_then(|w| w.guard.clone());
+    // A reading that says what the last one said keeps its time: the file changes only when the machine does.
     if (mounts_now || mounts.is_none())
-        && let Some(read) = docker.mounts(slug, &state_dir.to_string_lossy()).await
+        && let Some(mut read) = docker.mounts(slug, &state_dir.to_string_lossy()).await
     {
+        if let Some(was) = mounts.as_ref().filter(|m| m.containers == read.containers) {
+            read.read_at = was.read_at.clone();
+        }
         mounts = Some(read);
     }
     if (guard_now || guard_seen.is_none())
         && let Some(said) = read_guard_bounded(guard).await
     {
-        guard_seen = Some(GuardSeen {
+        let mut read = GuardSeen {
             read_at: iso(now_ms()),
             state: said.state,
             attached: said.attached,
             detail: said.detail,
-        });
+        };
+        if let Some(was) = guard_seen.as_ref().filter(|g| {
+            g.state == read.state && g.attached == read.attached && g.detail == read.detail
+        }) {
+            read.read_at = was.read_at.clone();
+        }
+        guard_seen = Some(read);
     }
     let (Some(mounts), Some(guard)) = (mounts, guard_seen) else {
         return None;
@@ -2028,6 +2042,11 @@ fn heard_of(state_dir: &Path, saved: &Record, now: i64) -> HashMap<String, Front
         return heard;
     }
     let known = read_probes(state_dir);
+    let standing = STANDING_ANSWERS
+        .lock_anyway()
+        .get(state_dir)
+        .cloned()
+        .unwrap_or_default();
     let mut asking: Option<bool> = None;
     for route in routes {
         let key = route.key.as_str();
@@ -2036,7 +2055,10 @@ fn heard_of(state_dir: &Path, saved: &Record, now: i64) -> HashMap<String, Front
             .and_then(|l| l.at.as_deref())
             .and_then(parse_date)
             .is_some_and(|at| now - at <= PROBE_FRESH_MS);
-        if fresh {
+        // An answer this engine's refresher holds as standing (asked again since, and the same) is not old: it is asked
+        // again whenever what answers changes, and only a changed answer is written.
+        let standing = last.is_some_and(|l| standing.get(key).is_some_and(|s| same_page(s, l)));
+        if fresh || standing {
             heard.insert(key.to_string(), last.cloned().unwrap_or_default());
         } else if *asking.get_or_insert_with(|| {
             std::fs::read_to_string(state_dir.join(PID_FILE))
@@ -2117,16 +2139,38 @@ pub fn render(
     whole.changes = changes;
     whole.machine = machine;
     let secrets = &saved.secrets;
-    write_doc(
+    write_feed_doc(
         &state_dir.join(FULL_FEED_FILE),
         serialize(&whole, secrets),
         0o600,
     );
-    write_doc(
+    write_feed_doc(
         &state_dir.join(FEED_FILE),
         serialize_public(&whole, secrets),
         0o644,
     );
+}
+
+/// A feed document written only when it says something new: one that differs from the file only in `updatedAt` (the
+/// time of the render) is not written, so a quiet stack leaves its files, and every watcher of the project, alone.
+fn write_feed_doc(path: &Path, text: String, mode: u32) {
+    if same_but_updated_at(std::fs::read_to_string(path).ok().as_deref(), &text) {
+        return;
+    }
+    write_doc(path, text, mode);
+}
+
+/// Whether `was` and `now` are the same JSON document but for their top-level `updatedAt`. Pure.
+pub fn same_but_updated_at(was: Option<&str>, now: &str) -> bool {
+    let timeless = |text: &str| -> Option<Json> {
+        let mut doc: Json = serde_json::from_str(text).ok()?;
+        doc.as_object_mut()?.remove("updatedAt");
+        Some(doc)
+    };
+    match (was.and_then(timeless), timeless(now)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Writes the record the refresher renders from (`publish`'s write): `S/feed.json`, 0600.
@@ -2347,16 +2391,36 @@ pub fn probe_turn(
     serving: Option<&str>,
     probed_under: Option<&str>,
     waited_ms: u64,
-    since_asked_ms: u64,
+    moved: bool,
     unknown: bool,
 ) -> (bool, bool) {
     let in_step = wanted.is_none() || serving == wanted || waited_ms >= ROUTER_FILE_WAIT_MS;
     if !in_step {
         return (false, true);
     }
-    let ask =
-        since_asked_ms >= PROBE_EVERY_MS || unknown || (wanted.is_some() && probed_under != wanted);
+    let ask = moved || unknown || (wanted.is_some() && probed_under != wanted);
     (ask, false)
+}
+
+/// Whether two sets of front-page answers say the same, their times (`at`, `ms`) aside. Pure.
+pub fn same_answers(
+    known: &BTreeMap<String, FrontPage>,
+    now: &BTreeMap<String, FrontPage>,
+) -> bool {
+    known.len() == now.len()
+        && known
+            .iter()
+            .all(|(key, page)| now.get(key).is_some_and(|n| same_page(n, page)))
+}
+
+/// Two answers from one front page that say the same, whenever and however fast each came.
+fn same_page(a: &FrontPage, b: &FrontPage) -> bool {
+    let timeless = |page: &FrontPage| FrontPage {
+        at: None,
+        ms: None,
+        ..page.clone()
+    };
+    timeless(a) == timeless(b)
 }
 
 /// The head of a response, and as much of its body as was asked for.
@@ -2721,7 +2785,7 @@ impl Refresher {
             let served = rows_now
                 .iter()
                 .any(|r| r.service == ROUTER_KEY && r.state == "running");
-            self.ask_front_pages(&mut turns, &saved, &rows_now, &dirty)
+            self.ask_front_pages(&mut turns, &saved, &rows_now, &happened, &dirty)
                 .await;
 
             let phase = if turns.empty >= 2 && now_phase != "failed" {
@@ -2903,6 +2967,7 @@ impl Refresher {
         turns: &mut Turns,
         saved: &Record,
         rows_now: &[Container],
+        happened: &[ContainerEvent],
         dirty: &AtomicBool,
     ) {
         let state_dir = &self.state_dir;
@@ -2921,9 +2986,14 @@ impl Refresher {
         let unknown = routes
             .iter()
             .any(|r| !known.get(&r.key).is_some_and(FrontPage::says_frameable));
-        let due = ms_since(turns.asked) >= PROBE_EVERY_MS
-            || unknown
-            || (wanted_file.is_some() && turns.probed_under != wanted_file);
+        // Asked again when what answers may have changed (a container of a route started, stopped or changed health,
+        // or the router's file changed), or while a route's answer is not known; never on a timer alone, which on a
+        // quiet stack only had the app render its front page again.
+        let moved = turns.asked.is_none()
+            || happened
+                .iter()
+                .any(|e| routes.iter().any(|r| r.key == e.service));
+        let due = moved || unknown || (wanted_file.is_some() && turns.probed_under != wanted_file);
         let router_port = saved.router.as_ref().map(|r| r.port);
         let serving = match (routes.is_empty(), due, router_port) {
             (false, true, Some(port)) => {
@@ -2941,7 +3011,7 @@ impl Refresher {
             serving.as_deref(),
             turns.probed_under.as_deref(),
             turns.waiting_since.elapsed().as_millis() as u64,
-            ms_since(turns.asked),
+            moved,
             unknown,
         );
         if !routes.is_empty() && due && again {
@@ -2963,9 +3033,15 @@ impl Refresher {
                 turns.probed_under = None;
                 dirty.store(true, Ordering::SeqCst);
             } else {
-                if let Ok(text) = serde_json::to_string(&answers) {
+                // Written when an answer changed, not when only its time did: a quiet stack writes nothing.
+                if !same_answers(&known, &answers)
+                    && let Ok(text) = serde_json::to_string(&answers)
+                {
                     write_doc(&state_dir.join(PROBES_FILE), format!("{text}\n"), 0o600);
                 }
+                STANDING_ANSWERS
+                    .lock_anyway()
+                    .insert(state_dir.clone(), answers);
             }
         } else if routes.is_empty() && !known.is_empty() {
             write_doc(&state_dir.join(PROBES_FILE), "{}\n", 0o600);
@@ -3030,19 +3106,26 @@ impl Turns {
     /// word of the standing check, the tick, or one of Docker's events, which is queued with any others already
     /// sent. `false` when stopped.
     async fn wait(&mut self, stop: &CancellationToken, wake: &Notify, dirty: &AtomicBool) -> bool {
+        // The standing check's word is listened for from now: one said during the gap is not missed.
+        let changed = super::standing::CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let since = ms_since(self.last);
         if since < RENDER_GAP_MS {
             tokio::select! {
                 _ = stop.cancelled() => return false,
                 _ = tokio::time::sleep(Duration::from_millis(RENDER_GAP_MS - since)) => {}
             }
-        } else if !dirty.load(Ordering::SeqCst) {
+        }
+        // The gap only spaces turns: a turn still waits for a reason (never a turn every gap on a quiet stack).
+        if !dirty.load(Ordering::SeqCst) {
+            let tick = self.tick.saturating_sub(ms_since(self.last).min(self.tick));
             let got = tokio::select! {
                 _ = stop.cancelled() => return false,
                 _ = wake.notified() => None,
                 // The standing check changed its word (standing.rs): read again now.
-                _ = super::standing::CHANGED.notified() => None,
-                _ = tokio::time::sleep(Duration::from_millis(self.tick)) => None,
+                _ = &mut changed => None,
+                _ = tokio::time::sleep(Duration::from_millis(tick)) => None,
                 got = next_event(&mut self.events) => Some(got),
             };
             match got {
@@ -3243,6 +3326,10 @@ fn watch_for_wakes(
     use notify::{RecursiveMode, Watcher};
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
+        // Reading a document (this refresher's own read of `changes.json` among them) is not a write.
+        if super::devmode::watch::only_read(&event.kind) {
+            return;
+        }
         let woke = event
             .paths
             .iter()

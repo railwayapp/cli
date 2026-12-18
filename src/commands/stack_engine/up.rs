@@ -852,8 +852,11 @@ impl Steps<'_> {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             });
-        let dev_mode =
-            super::stack::dev_plan::apply_mode(same_data.as_deref(), applied_map.as_ref());
+        let dev_mode = if super::stack::dev_plan::gave_up_a_dev_command(state_dir) {
+            super::types::PlanMode::Dev
+        } else {
+            super::stack::dev_plan::apply_mode(same_data.as_deref(), applied_map.as_ref())
+        };
         stack.annotate(state_dir, &mut plan, dev_mode);
 
         progress.step("plan");

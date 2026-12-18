@@ -1,16 +1,41 @@
 //! A found dev command is a guess: it is tried, and given up for the production start command on the
-//! mounted tree when it does not come up (the fall-back loop after the services wave). Whoever follows the services
-//! wave (the compose package) asks `dev_trial_verdict` once a second for each service `on_trial` names, and
-//! on a verdict records it with `fell_back` and plans again.
+//! mounted tree when its process fails (the fall-back loop after the services wave). Whoever follows the services
+//! wave (the compose package) asks `dev_trial_verdict` for each service `on_trial` names, and on a verdict records it
+//! with `fell_back` and plans again. A dev command that runs is waited for until its port answers.
 
 use std::path::Path;
 
 use super::dev_state::{DevRejected, DevState, record_rejected};
 
-/// How long a dev command that has never come up may run without answering before it is given up.
-pub const DEV_TRIAL_DEFAULT_MS: i64 = 30_000;
-/// How long output that reads as an error may stand, the service not answering, before the trial is over.
-pub const DEV_TRIAL_BROKEN_MS: i64 = 2000;
+/// How many requests that replace what is starting (a `/dev`, a `/down`) each state directory's engine has taken: a
+/// dev server is waited for until it answers, so a newer request ends that wait instead of queueing behind it.
+static NEWER_REQUESTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A request that replaces what is starting was taken for the project whose state is in `state_dir`.
+pub fn newer_request(state_dir: &Path) {
+    use super::super::base::lock::LockAnyway;
+    *NEWER_REQUESTS
+        .lock_anyway()
+        .entry(state_dir.to_path_buf())
+        .or_default() += 1;
+}
+
+/// How many requests that replace what is starting have been taken for `state_dir`.
+pub fn newer_requests(state_dir: &Path) -> u64 {
+    use super::super::base::lock::LockAnyway;
+    NEWER_REQUESTS
+        .lock_anyway()
+        .get(state_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The reason a dev command's wait ends when a newer `/dev` request came: not a failure of the command, so nothing
+/// is recorded against it and the fall-back is not made.
+pub const ENDED_BY_A_NEWER_REQUEST: &str =
+    "a newer dev request came while it started: that one runs instead";
 
 /// What was seen of a dev command on trial.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -18,29 +43,46 @@ pub struct TrialSeen {
     /// How many times a new container of it exited non-zero.
     pub crashed: u32,
     pub exit_code: Option<i64>,
-    pub running_ms: i64,
-    /// How long what it printed has read as an error while it does not answer.
-    pub broken_ms: Option<i64>,
 }
 
-/// Why a dev command on trial is given up now, or None to go on waiting. Pure.
-pub fn dev_trial_verdict(seen: TrialSeen, limit_ms: i64) -> Option<String> {
-    if seen.crashed >= 1 {
-        return Some(format!(
-            "its dev command exited {}",
-            seen.exit_code.unwrap_or(1)
-        ));
-    }
-    if seen.broken_ms.is_some_and(|b| b >= DEV_TRIAL_BROKEN_MS) {
-        return Some("its dev command printed an error and does not answer".into());
-    }
-    if seen.running_ms >= limit_ms {
-        return Some(format!(
-            "its dev command did not answer in {} s",
-            (limit_ms as f64 / 1000.0).round() as i64
-        ));
-    }
-    None
+/// Why a dev command on trial is given up now, or None to go on waiting. Only its process failing gives it up: a
+/// dev server is up once its port answers, however long its first start takes, and what it prints is never read as
+/// its failure while it runs. Pure.
+pub fn dev_trial_verdict(seen: TrialSeen) -> Option<String> {
+    (seen.crashed >= 1).then(|| format!("its dev command exited {}", seen.exit_code.unwrap_or(1)))
+}
+
+/// Whether a container's listening sockets (its `/proc/net/tcp` and `/proc/net/tcp6`, as read inside it) take `port`
+/// only on a loopback address: the dev server is up, but nothing outside its container can reach it. A server not
+/// listening on `port` yet is not this (it may still be starting). Pure.
+pub fn listens_only_on_loopback(proc_net: &str, port: u16) -> bool {
+    let port_hex = format!("{port:04X}");
+    let mut on_port = proc_net.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (address, state) = (fields.get(1)?, fields.get(3)?);
+        let (ip, at) = address.rsplit_once(':')?;
+        (*state == "0A" && at.eq_ignore_ascii_case(&port_hex)).then(|| ip.to_ascii_uppercase())
+    });
+    // 127.0.0.0/8 (little-endian: its last byte is 7F), ::1, and ::ffff:127.x.
+    let loopback = |ip: &str| match ip.len() {
+        8 => ip.ends_with("7F"),
+        32 => {
+            ip == "00000000000000000000000001000000"
+                || (ip.starts_with("0000000000000000FFFF0000") && ip.ends_with("7F"))
+        }
+        _ => false,
+    };
+    let Some(first) = on_port.next() else {
+        return false;
+    };
+    loopback(&first) && on_port.all(|ip| loopback(&ip))
+}
+
+/// Why a dev command on trial is given up when it listens only on its container's own loopback.
+pub fn loopback_only_verdict(port: u16) -> String {
+    format!(
+        "its dev command listens on port {port} only on localhost inside its container, which nothing outside it can reach: have it listen on 0.0.0.0 (for example --host 0.0.0.0)"
+    )
 }
 
 /// The sentence recorded when a dev command is given up: the mode's reason.
@@ -123,76 +165,63 @@ pub fn production_quiet(build: Option<&str>, cpus: u32) -> (i64, String) {
 mod tests {
     use super::*;
 
-    // "dev mode: a dev command on trial is given up when it exits, when it has printed an error and does not answer, or after 30 s; never at the service's start bound"
+    // "dev mode: a dev command on trial is given up when it exits; never for taking long, never for what it printed"
     #[test]
     fn a_dev_command_on_trial() {
-        let limit = DEV_TRIAL_DEFAULT_MS;
         assert_eq!(
-            dev_trial_verdict(
-                TrialSeen {
-                    crashed: 1,
-                    exit_code: Some(127),
-                    ..Default::default()
-                },
-                limit
-            )
+            dev_trial_verdict(TrialSeen {
+                crashed: 1,
+                exit_code: Some(127),
+            })
             .as_deref(),
             Some("its dev command exited 127")
         );
-        assert_eq!(
-            dev_trial_verdict(
-                TrialSeen {
-                    running_ms: 4000,
-                    broken_ms: Some(2100),
-                    ..Default::default()
-                },
-                limit
+        assert_eq!(dev_trial_verdict(TrialSeen::default()), None);
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+
+    // Vite without --host: its port taken on ::1 (or 127.0.0.1) only is up and out of reach; on any address, or not
+    // taken yet, it is not.
+    #[test]
+    fn a_dev_server_on_its_containers_loopback_only_is_out_of_reach() {
+        let head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let v4 = |ip: &str, port: &str, st: &str| {
+            format!(
+                "   0: {ip}:{port} 00000000:0000 {st} 00000000:00000000 00:00000000 00000000     0        0 1\n"
             )
-            .as_deref(),
-            Some("its dev command printed an error and does not answer")
+        };
+        let on_v6_loopback = format!(
+            "{head}{}",
+            v4("00000000000000000000000001000000", "1F90", "0A")
         );
-        assert_eq!(
-            dev_trial_verdict(
-                TrialSeen {
-                    running_ms: 4000,
-                    broken_ms: Some(900),
-                    ..Default::default()
-                },
-                limit
-            ),
-            None
+        assert!(listens_only_on_loopback(&on_v6_loopback, 8080));
+        let on_v4_loopback = format!(
+            "{head}{}{}",
+            v4("0100007F", "1F90", "0A"),
+            v4("0B00007F", "A0C1", "0A")
         );
-        assert_eq!(
-            dev_trial_verdict(
-                TrialSeen {
-                    running_ms: 29_000,
-                    ..Default::default()
-                },
-                limit
-            ),
-            None
+        assert!(listens_only_on_loopback(&on_v4_loopback, 8080));
+        let everywhere = format!(
+            "{head}{}{}",
+            v4("0100007F", "1F90", "0A"),
+            v4("00000000", "1F90", "0A")
         );
-        assert_eq!(
-            dev_trial_verdict(
-                TrialSeen {
-                    running_ms: 30_000,
-                    ..Default::default()
-                },
-                limit
-            )
-            .as_deref(),
-            Some("its dev command did not answer in 30 s")
+        assert!(!listens_only_on_loopback(&everywhere, 8080));
+        let not_yet = format!("{head}{}", v4("0100007F", "A0C1", "0A"));
+        assert!(
+            !listens_only_on_loopback(&not_yet, 8080),
+            "still starting: not listening on its port"
         );
-        assert_eq!(
-            dev_trial_verdict(
-                TrialSeen {
-                    running_ms: 6000,
-                    ..Default::default()
-                },
-                5000
-            )
-            .as_deref(),
-            Some("its dev command did not answer in 5 s")
+        let connected = format!("{head}{}", v4("0100007F", "1F90", "01"));
+        assert!(
+            !listens_only_on_loopback(&connected, 8080),
+            "a connection is not a listener"
         );
+        assert!(!listens_only_on_loopback("", 8080));
+        assert!(loopback_only_verdict(8080).contains("0.0.0.0"));
     }
 }

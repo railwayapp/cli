@@ -32,12 +32,15 @@ use futures_util::FutureExt;
 use tokio::sync::mpsc;
 
 use super::super::compose;
-use super::super::docker::output_watch::{WatcherWord, reads_as_broken, watcher_verdict};
+use super::super::docker::output_watch::{WatcherWord, watcher_verdict};
 use super::super::docker::{self, Container, WaveRetries};
 use super::super::plan::{Healthcheck, LocalPlan, LocalService};
 use super::super::up::{HealthFailed, Seen, Wave, WaveOutcome, start_budget, wave_seen};
 use super::probe::{self, ProbeAnswer, ProbeTarget};
-use super::trial::{TrialSeen, dev_trial_verdict};
+use super::trial::{
+    ENDED_BY_A_NEWER_REQUEST, TrialSeen, dev_trial_verdict, listens_only_on_loopback,
+    loopback_only_verdict, newer_requests,
+};
 use super::{Cmd, DockerStack, compose_said};
 
 /// How long a health request must have answered and failed before a dead reference is named as the cause.
@@ -46,6 +49,8 @@ pub const DEAD_REFERENCE_START_MS: i64 = 30_000;
 pub const CREATE_SECONDS: i64 = 1800;
 /// The bound of a check run in the container with `docker exec`.
 const EXEC_PROBE_MS: u64 = 5000;
+/// How often a dev server on trial that does not answer yet is looked at from inside (`listens_out_of_reach`).
+const LISTENERS_EVERY_MS: i64 = 2000;
 
 /// Where one new container's own asking stands.
 #[derive(Debug, Clone)]
@@ -209,7 +214,8 @@ impl DockerStack {
             last_inspect: 0,
             rows: Vec::new(),
             listed: None,
-            trials: HashMap::new(),
+            listeners_at: HashMap::new(),
+            requests_at_start: newer_requests(&self.state_dir),
         };
         let expected = &wave.keys;
         loop {
@@ -336,9 +342,10 @@ struct WaveFollow<'a> {
     rows: Vec<Container>,
     /// When the rows were last read, and whether `up` had ended then.
     listed: Option<(i64, bool)>,
-    /// A dev command on trial: when its new containers were first seen running, when its output first read as an
-    /// error, and when it was last read.
-    trials: HashMap<String, (i64, Option<i64>, i64)>,
+    /// When each dev server on trial was last looked at from inside (`listens_out_of_reach`).
+    listeners_at: HashMap<String, i64>,
+    /// How many `/dev` requests had been taken when the wave began (`trial::dev_asks`).
+    requests_at_start: u64,
 }
 
 impl WaveFollow<'_> {
@@ -497,14 +504,21 @@ impl WaveFollow<'_> {
         self.judge_dead(key, &mine, up_result).await?;
         self.recheck_unhealthy(key, &mine, now).await?;
         self.recheck_changed(key, &mine, now).await?;
+        // A dev server is waited for until it answers; a newer `/dev` request ends that wait.
+        if service.is_some_and(compose::runs_dev_command)
+            && !mine.iter().any(|r| self.healthy(r))
+            && newer_requests(&self.stack.state_dir) != self.requests_at_start
+        {
+            return failed(fail(key, ENDED_BY_A_NEWER_REQUEST.into(), Vec::new()));
+        }
         if self.trial.contains(key) {
-            self.judge_trial(key, &mine, now).await?;
+            self.judge_trial(key, &mine).await?;
         }
         self.judge_crashes(key, &mine, now).await?;
         if let Some(service) = service
-            && let Some(check) = service.healthcheck.as_ref()
+            && let Some(check) = compose::effective_healthcheck(service)
         {
-            self.ask_probes(key, service, check, &mine, now).await?;
+            self.ask_probes(key, service, &check, &mine, now).await?;
         }
         let ready = mine
             .iter()
@@ -664,65 +678,58 @@ impl WaveFollow<'_> {
         ControlFlow::Continue(())
     }
 
-    /// A dev command on trial (it has not come up healthy before) is given up when its
-    /// container exits, when what it printed reads as an error and it does not answer, or at the trial's bound
-    /// without an answer; never at the service's whole start budget. The fall-back (devmode) then runs the start
-    /// command on the mounted tree, so a guess never leaves a service down for minutes.
-    async fn judge_trial(&mut self, key: &str, mine: &[Container], now: i64) -> KeyTurn {
-        let crashed = self.crashes.get(key).copied().unwrap_or(0);
-        let fresh: Vec<&Container> = mine
-            .iter()
-            .filter(|r| !self.before.contains(&r.id))
-            .collect();
-        let any_healthy = !fresh.is_empty()
-            && fresh
-                .iter()
-                .all(|r| r.state == "running" && !r.health.is_empty() && self.healthy(r));
-        let exit_code = self.last_exit.get(key).copied();
-        let seen = |running_ms: i64, broken_ms: Option<i64>| TrialSeen {
-            crashed,
-            exit_code,
-            running_ms,
-            broken_ms,
+    /// A dev command on trial (it has not come up healthy before) is given up when its container exits; never for
+    /// how long it takes to answer (it is up once its port answers), never for what it prints, never at the service's
+    /// whole start budget. The fall-back (devmode) then runs the start command on the mounted tree.
+    async fn judge_trial(&mut self, key: &str, mine: &[Container]) -> KeyTurn {
+        let seen = TrialSeen {
+            crashed: self.crashes.get(key).copied().unwrap_or(0),
+            exit_code: self.last_exit.get(key).copied(),
         };
-        let trial_ms = self.stack.options.dev_trial_ms;
-        if let Some(verdict) = dev_trial_verdict(seen(0, None), trial_ms) {
-            let row = fresh.first().copied().or(mine.first());
+        let verdict = match dev_trial_verdict(seen) {
+            Some(verdict) => Some(verdict),
+            None => self.listens_out_of_reach(key, mine).await,
+        };
+        if let Some(verdict) = verdict {
+            let row = mine
+                .iter()
+                .find(|r| !self.before.contains(&r.id))
+                .or(mine.first());
             let lines = match row {
                 Some(row) => self.last_lines(&row.name).await,
                 None => Vec::new(),
             };
             return failed(fail(key, verdict, lines));
         }
-        if fresh.iter().any(|r| r.state == "running") && !any_healthy {
-            let mut state = *self.trials.entry(key.to_string()).or_insert((now, None, 0));
-            // What it printed, read once a second from a moment after it started.
-            if now - state.0 >= 1000 && now - state.2 >= 1000 {
-                state.2 = now;
-                let names: Vec<String> = fresh.iter().map(|r| r.name.clone()).collect();
-                let wall = super::super::base::clock::now_ms() - (now - state.0);
-                let broken =
-                    reads_as_broken(&docker::lines_since(&self.run, &names, wall - 2000, 40).await);
-                state.1 = if broken {
-                    Some(state.1.unwrap_or(now))
-                } else {
-                    None
-                };
-            }
-            self.trials.insert(key.to_string(), state);
-            let (since, broken_at, _) = state;
-            if let Some(verdict) =
-                dev_trial_verdict(seen(now - since, broken_at.map(|b| now - b)), trial_ms)
-            {
-                let lines = match fresh.first() {
-                    Some(row) => self.last_lines(&row.name).await,
-                    None => Vec::new(),
-                };
-                return failed(fail(key, verdict, lines));
-            }
-            self.soonest = self.soonest.min(1000);
-        }
         ControlFlow::Continue(())
+    }
+
+    /// A running dev server on trial that does not answer yet, looked at from inside: listening on its port only on
+    /// its container's loopback is a server that is up and out of reach, so waiting longer cannot help. Looked at no
+    /// more often than the rows are read; a server not listening yet is still starting, and is waited for.
+    async fn listens_out_of_reach(&mut self, key: &str, mine: &[Container]) -> Option<String> {
+        let port = self.plan.service_by_key(key)?.port?;
+        let row = mine
+            .iter()
+            .find(|r| !self.before.contains(&r.id) && r.state == "running" && !self.healthy(r))?;
+        let now = super::super::base::clock::now_ms();
+        if self
+            .listeners_at
+            .get(key)
+            .is_some_and(|at| now - at < LISTENERS_EVERY_MS)
+        {
+            return None;
+        }
+        self.listeners_at.insert(key.to_string(), now);
+        let args = [
+            "exec",
+            row.name.as_str(),
+            "cat",
+            "/proc/net/tcp",
+            "/proc/net/tcp6",
+        ];
+        let out = (self.run)(args.iter().map(|a| a.to_string()).collect()).await;
+        listens_only_on_loopback(&out.stdout, port).then(|| loopback_only_verdict(port))
     }
 
     /// A first bring-up lets a service that exits once try again under its restart policy; at the crash limit the
@@ -1004,6 +1011,16 @@ impl WaveFollow<'_> {
                 continue;
             };
             let owner = super::super::plan::predeploy_owner(key);
+            // A dev server is never failed for taking long to start: it is up once its port answers, and given up only
+            // when its process fails (`judge_trial`, `judge_crashes`, `judge_dead`).
+            if !one_shot
+                && self
+                    .plan
+                    .service_by_key(owner)
+                    .is_some_and(compose::runs_dev_command)
+            {
+                continue;
+            }
             let options = &self.stack.options;
             let budget = start_budget(
                 self.plan.service_by_key(owner),

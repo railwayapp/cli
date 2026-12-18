@@ -44,6 +44,14 @@ pub fn apply_mode(same_data: Option<&str>, applied: Option<&Map<String, Value>>)
     mode_of(None, same_data, applied)
 }
 
+/// A dev command was given up for some service (`dev.json` `fellBack`): the last apply was in dev mode though no
+/// container runs one, so a start that comes back as it was applied comes back in dev mode.
+pub fn gave_up_a_dev_command(state_dir: &std::path::Path) -> bool {
+    super::dev_state::read_dev_state(state_dir)
+        .fell_back
+        .is_some_and(|fell| !fell.is_empty())
+}
+
 /// [`apply_mode`] with the environment given, through [`mode_rule`]. Pure.
 pub fn mode_of(
     asked: Option<&str>,
@@ -84,4 +92,44 @@ pub fn make_kept_mount_points(plan: &types::LocalPlan) -> Vec<String> {
         }
     }
     made
+}
+
+#[cfg(test)]
+mod gave_up_tests {
+    use super::super::dev_state::{
+        DevAsk, DevRejected, apply_dev_ask, record_rejected, update_dev_state,
+    };
+    use super::*;
+
+    // A dev command given up leaves the next start in dev mode (that service runs its image, said as given up), never
+    // in the production mode a check, a clone or a save asks for; a new ask takes the record back.
+    #[test]
+    fn a_dev_command_given_up_keeps_the_apply_in_dev_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!gave_up_a_dev_command(dir.path()));
+        record_rejected(
+            dir.path(),
+            "web",
+            DevRejected {
+                command: "bun run dev".into(),
+                why: "its dev command exited 1".into(),
+                at: "2026-12-18T00:00:00.000Z".into(),
+                ..Default::default()
+            },
+        );
+        assert!(gave_up_a_dev_command(dir.path()));
+        update_dev_state(dir.path(), |record| {
+            apply_dev_ask(
+                record,
+                "web",
+                &DevAsk {
+                    service: "web".into(),
+                    command: Some("bun run dev".into()),
+                    ..Default::default()
+                },
+                "2026-12-18T00:01:00.000Z",
+            )
+        });
+        assert!(!gave_up_a_dev_command(dir.path()));
+    }
 }

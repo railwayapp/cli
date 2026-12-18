@@ -252,8 +252,8 @@ impl SyncDeps for DockerSync {
         if let (true, Some(path)) = (
             self.direct,
             probed
-                .and_then(|s| s.healthcheck.as_ref())
-                .and_then(|h| h.path.clone()),
+                .and_then(compose::effective_healthcheck)
+                .and_then(|h| h.path),
         ) {
             let missing: Vec<String> = names
                 .iter()
@@ -318,7 +318,7 @@ impl SyncDeps for DockerSync {
         }
         if self
             .service(key)
-            .and_then(|s| s.healthcheck.as_ref())
+            .and_then(compose::effective_healthcheck)
             .is_none()
         {
             return Ok(rows.iter().all(|row| row.for_ms >= 1000));
