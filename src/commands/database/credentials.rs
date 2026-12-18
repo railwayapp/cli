@@ -3,11 +3,12 @@
 //! Only the read-only credential is driven from here so far: an optional
 //! second login that can read every table and change nothing. It lives in the
 //! database service's own variables (the `READONLY_` ones), so showing it is
-//! a variable read. Adding it and regenerating its password are one API call,
-//! and both restart the database.
+//! a variable read. Adding it and regenerating its password are one API call.
+//! What that call does to the database follows the engine ([`ReadOnlyEngine`]):
+//! PostgreSQL restarts to set the user up, MySQL gets it while it runs.
 //!
 //! A command that needs the credential on a database without it offers to
-//! add it there and then, and goes on once the database is back
+//! add it there and then, and goes on once the credential works
 //! ([`add_read_only_credential`]): `connect --read-only` uses it too.
 
 use std::{
@@ -49,14 +50,15 @@ pub(crate) struct ReadOnlyVariables {
     pub password: &'static str,
     /// Private network.
     pub database_url: &'static str,
-    pub database_public_url: &'static str,
+    /// None on an engine whose credential has no public URL.
+    pub database_public_url: Option<&'static str>,
 }
 
 pub(crate) const READ_ONLY_VARIABLES: ReadOnlyVariables = ReadOnlyVariables {
     user: "READONLY_POSTGRES_USER",
     password: "READONLY_POSTGRES_PASSWORD",
     database_url: "READONLY_DATABASE_URL",
-    database_public_url: "READONLY_DATABASE_PUBLIC_URL",
+    database_public_url: Some("READONLY_DATABASE_PUBLIC_URL"),
 };
 
 /// The names the variables had first. A database that got the credential
@@ -65,16 +67,81 @@ pub(crate) const EARLIER_READ_ONLY_VARIABLES: ReadOnlyVariables = ReadOnlyVariab
     user: "READ_ONLY_USER",
     password: "READ_ONLY_PASSWORD",
     database_url: "READ_ONLY_DATABASE_URL",
-    database_public_url: "READ_ONLY_DATABASE_PUBLIC_URL",
+    database_public_url: Some("READ_ONLY_DATABASE_PUBLIC_URL"),
+};
+
+/// MySQL's, next to MYSQLUSER and MYSQL_URL. The credential has no public
+/// URL there.
+pub(crate) const MYSQL_READ_ONLY_VARIABLES: ReadOnlyVariables = ReadOnlyVariables {
+    user: "READONLY_MYSQL_USER",
+    password: "READONLY_MYSQL_PASSWORD",
+    database_url: "READONLY_MYSQL_URL",
+    database_public_url: None,
 };
 
 /// The name the database gives the user when the user variable is not set.
 const READ_ONLY_DEFAULT_USER: &str = "railway_readonly";
 
-/// Where nobody can be asked: the way to say yes ahead of time.
-pub(crate) const NO_READ_ONLY_CREDENTIAL: &str = "This database has no read-only credential. Pass --yes to add it, which restarts the database once.";
+/// How an engine gives a database its read-only credential.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReadOnlyEngine {
+    /// The engine's key, as the API takes it and as `railway <key>` is spelled.
+    pub key: &'static str,
+    /// The names the credential can be under, the current ones first.
+    variables: &'static [ReadOnlyVariables],
+    /// PostgreSQL sets the user up when it starts, so adding the credential
+    /// or changing its password restarts the database. MySQL gets the user by
+    /// a statement on the running server: nothing in the database restarts.
+    pub restarts: bool,
+}
 
-const ADD_PROMPT: &str = "This database has no read-only credential. Add it now? The database restarts once, and its own credentials stay as they are.";
+static POSTGRES_READ_ONLY: ReadOnlyEngine = ReadOnlyEngine {
+    key: "postgres",
+    variables: &[READ_ONLY_VARIABLES, EARLIER_READ_ONLY_VARIABLES],
+    restarts: true,
+};
+
+static MYSQL_READ_ONLY: ReadOnlyEngine = ReadOnlyEngine {
+    key: "mysql",
+    variables: &[MYSQL_READ_ONLY_VARIABLES],
+    restarts: false,
+};
+
+/// Said for an engine [`read_only_engine`] has nothing for.
+pub(crate) const READ_ONLY_ENGINES_ONLY: &str =
+    "The read-only credential is available for PostgreSQL and MySQL only for now.";
+
+/// The engine's way with the credential, by its key. None for an engine
+/// that has no read-only credential.
+pub(crate) fn read_only_engine(key: &str) -> Option<&'static ReadOnlyEngine> {
+    [&POSTGRES_READ_ONLY, &MYSQL_READ_ONLY]
+        .into_iter()
+        .find(|engine| engine.key == key)
+}
+
+impl ReadOnlyEngine {
+    /// The command that shows the credential.
+    fn show_command(&self) -> String {
+        format!("railway {} credentials --read-only", self.key)
+    }
+
+    /// Where nobody can be asked: the way to say yes ahead of time.
+    pub(crate) fn no_credential(&self) -> &'static str {
+        if self.restarts {
+            "This database has no read-only credential. Pass --yes to add it, which restarts the database once."
+        } else {
+            "This database has no read-only credential. Pass --yes to add it; the database keeps running."
+        }
+    }
+
+    fn add_prompt(&self) -> &'static str {
+        if self.restarts {
+            "This database has no read-only credential. Add it now? The database restarts once, and its own credentials stay as they are."
+        } else {
+            "This database has no read-only credential. Add it now? The database keeps running, and its own credentials stay as they are."
+        }
+    }
+}
 
 /// Long enough for a cluster to restart every member with room to spare.
 const SET_UP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -90,7 +157,7 @@ pub struct Args {
     #[clap(long)]
     read_only: bool,
 
-    /// Regenerate the credential's password. Restarts the database.
+    /// Regenerate the credential's password. Restarts a PostgreSQL database; a MySQL one keeps running.
     #[clap(long)]
     reset: bool,
 
@@ -110,8 +177,7 @@ pub(crate) struct Database<'a> {
     pub project_id: &'a str,
     pub environment_id: &'a str,
     pub service_id: &'a str,
-    /// The engine's key, as the API takes it.
-    pub database_type: &'a str,
+    pub engine: &'static ReadOnlyEngine,
 }
 
 /// What lets a command add the credential on its way: `--yes` in place of
@@ -131,7 +197,7 @@ pub(crate) struct ReadOnlyCredential {
     password: String,
     /// Private network.
     database_url: Option<String>,
-    /// Only on a database with a public TCP proxy.
+    /// Only where someone added it, on a database with a public TCP proxy.
     database_public_url: Option<String>,
     /// The names it was found under.
     #[serde(skip)]
@@ -141,10 +207,15 @@ pub(crate) struct ReadOnlyCredential {
 impl ReadOnlyCredential {
     /// None for a database without the credential: the password is the one
     /// variable it cannot exist without.
-    pub(crate) fn from_variables(variables: &BTreeMap<String, String>) -> Option<Self> {
+    pub(crate) fn from_variables(
+        engine: &ReadOnlyEngine,
+        variables: &BTreeMap<String, String>,
+    ) -> Option<Self> {
         let set = |name: &str| variables.get(name).filter(|value| !value.is_empty());
-        let names = [READ_ONLY_VARIABLES, EARLIER_READ_ONLY_VARIABLES]
-            .into_iter()
+        let names = engine
+            .variables
+            .iter()
+            .copied()
             .find(|names| set(names.password).is_some())?;
 
         Some(Self {
@@ -153,7 +224,7 @@ impl ReadOnlyCredential {
                 .cloned()
                 .unwrap_or_else(|| READ_ONLY_DEFAULT_USER.to_string()),
             database_url: set(names.database_url).cloned(),
-            database_public_url: set(names.database_public_url).cloned(),
+            database_public_url: names.database_public_url.and_then(set).cloned(),
             variables: names,
         })
     }
@@ -166,24 +237,26 @@ impl ReadOnlyCredential {
     /// One `NAME=value` line per variable the credential has.
     fn kv_lines(&self) -> Vec<String> {
         [
-            (self.variables.user, Some(&self.user)),
-            (self.variables.password, Some(&self.password)),
-            (self.variables.database_url, self.database_url.as_ref()),
+            (Some(self.variables.user), Some(&self.user)),
+            (Some(self.variables.password), Some(&self.password)),
+            (
+                Some(self.variables.database_url),
+                self.database_url.as_ref(),
+            ),
             (
                 self.variables.database_public_url,
                 self.database_public_url.as_ref(),
             ),
         ]
         .into_iter()
-        .filter_map(|(name, value)| value.map(|value| format!("{name}={value}")))
+        .filter_map(|(name, value)| Some(format!("{}={}", name?, value?)))
         .collect()
     }
 }
 
 /// What `credentials --read-only --reset` is about to do. The credential is
 /// optional: a reset on a database without it adds it, and then no password
-/// stops working. Either way the database restarts, because it sets the user
-/// up when it starts.
+/// stops working. Whether the database restarts follows the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredentialReset {
     Create,
@@ -191,13 +264,19 @@ enum CredentialReset {
 }
 
 impl CredentialReset {
-    fn prompt(self) -> &'static str {
-        match self {
-            Self::Create => {
+    fn prompt(self, engine: &ReadOnlyEngine) -> &'static str {
+        match (self, engine.restarts) {
+            (Self::Create, true) => {
                 "This will add a read-only credential to this database and restart the database. The database's own credentials stay as they are. Continue?"
             }
-            Self::Regenerate => {
+            (Self::Regenerate, true) => {
                 "This will invalidate the existing read-only password, restart the database and redeploy the services that reference the read-only credential. The database's own credentials stay as they are. Continue?"
+            }
+            (Self::Create, false) => {
+                "This will add a read-only credential to this database. The database keeps running, and its own credentials stay as they are. Continue?"
+            }
+            (Self::Regenerate, false) => {
+                "This will invalidate the existing read-only password and redeploy the services that reference the read-only credential. The database keeps running, and its own credentials stay as they are. Continue?"
             }
         }
     }
@@ -205,26 +284,33 @@ impl CredentialReset {
     /// The lines printed once the reset is done. `rolling` is the API saying
     /// the work goes on after its answer: a high-availability cluster
     /// restarts one member at a time, which takes minutes.
-    fn done_lines(self, service_name: &str, rolling: bool) -> Vec<String> {
+    fn done_lines(self, engine: &ReadOnlyEngine, service_name: &str, rolling: bool) -> Vec<String> {
         let head = match self {
             Self::Create => format!("Read-only credential created for {service_name}"),
             Self::Regenerate => format!("Read-only credential reset for {service_name}"),
         };
-        let restart = match (self, rolling) {
-            (Self::Create, false) => {
-                "The database is restarting to set it up. Run `railway postgres credentials --read-only` to see it."
+        let show = engine.show_command();
+        let after = match (self, engine.restarts, rolling) {
+            (Self::Create, false, false) => {
+                format!("The user can log in now: the database did not restart. Run `{show}` to see it.")
             }
-            (Self::Create, true) => {
-                "The cluster's members are restarting one at a time to set it up, which takes a few minutes; the credential works once they are back. Run `railway postgres credentials --read-only` to see it."
+            (Self::Regenerate, false, false) => {
+                "The new password is live: the database did not restart. Services that reference the read-only credential are redeploying with it.".to_string()
             }
-            (Self::Regenerate, false) => {
-                "The database is restarting, and services that reference the read-only credential are redeploying with the new password."
+            (Self::Create, _, false) => {
+                format!("The database is restarting to set it up. Run `{show}` to see it.")
             }
-            (Self::Regenerate, true) => {
-                "The cluster's members are restarting one at a time, which takes a few minutes; the new password works once they are back, and services that reference the read-only credential redeploy then."
+            (Self::Create, _, true) => {
+                format!("The cluster's members are restarting one at a time to set it up, which takes a few minutes; the credential works once they are back. Run `{show}` to see it.")
+            }
+            (Self::Regenerate, _, false) => {
+                "The database is restarting, and services that reference the read-only credential are redeploying with the new password.".to_string()
+            }
+            (Self::Regenerate, _, true) => {
+                "The cluster's members are restarting one at a time, which takes a few minutes; the new password works once they are back, and services that reference the read-only credential redeploy then.".to_string()
             }
         };
-        vec![head, restart.to_string()]
+        vec![head, after]
     }
 }
 
@@ -242,15 +328,19 @@ pub async fn command(
         );
     }
 
+    let Some(engine) = read_only_engine(engine.key) else {
+        bail!(READ_ONLY_ENGINES_ONLY);
+    };
+
     let ctx = resolve_service_context(project, service, environment).await?;
-    let credential = fetch_read_only_credential(&ctx).await?;
+    let credential = fetch_read_only_credential(&ctx, engine).await?;
     let database = Database {
         client: &ctx.client,
         configs: &ctx.configs,
         project_id: &ctx.project_id,
         environment_id: &ctx.environment_id,
         service_id: &ctx.service_id,
-        database_type: engine.key,
+        engine,
     };
 
     if !args.reset {
@@ -267,9 +357,14 @@ pub async fn command(
             }
             return Ok(());
         }
-        let credential = fetch_read_only_credential(&ctx)
+        let credential = fetch_read_only_credential(&ctx, engine)
             .await?
-            .context("The read-only credential was added, but it could not be read back. Run `railway postgres credentials --read-only` to see it.")?;
+            .with_context(|| {
+                format!(
+                    "The read-only credential was added, but it could not be read back. Run `{}` to see it.",
+                    engine.show_command()
+                )
+            })?;
         return print_credential(&credential, json);
     }
 
@@ -279,7 +374,7 @@ pub async fn command(
         CredentialReset::Create
     };
 
-    if !confirm_or_bail(reset.prompt(), args.yes)? {
+    if !confirm_or_bail(reset.prompt(engine), args.yes)? {
         if !json {
             println!("Credential reset cancelled.");
         }
@@ -289,7 +384,7 @@ pub async fn command(
     let rolling = request_read_only_reset(&database, args.two_factor_code).await?;
 
     if !json {
-        for line in reset.done_lines(&ctx.service_name, rolling) {
+        for line in reset.done_lines(engine, &ctx.service_name, rolling) {
             println!("{line}");
         }
         return Ok(());
@@ -306,13 +401,16 @@ pub async fn command(
 
     // The URLs are references to the user and the password, so the API
     // returns neither URL: the credential is read back as it is shown.
-    let credential = fetch_read_only_credential(&ctx)
+    let credential = fetch_read_only_credential(&ctx, engine)
         .await
         .ok()
         .flatten()
-        .context(
-            "The read-only credential was reset, but it could not be read back. Run `railway postgres credentials --read-only` to see it.",
-        )?;
+        .with_context(|| {
+            format!(
+                "The read-only credential was reset, but it could not be read back. Run `{}` to see it.",
+                engine.show_command()
+            )
+        })?;
     print_credential(&credential, json)
 }
 
@@ -332,14 +430,14 @@ async fn request_read_only_reset(
     )
     .await?;
 
-    // The API says why when it refuses (another engine, an old PostgreSQL),
-    // so its sentence reaches the user as it is.
+    // The API says why when it refuses (another engine, a version too old
+    // for it), so its sentence reaches the user as it is.
     let response = post_graphql::<mutations::DatabasePasswordReset, _>(
         database.client,
         database.configs.get_backboard(),
         mutations::database_password_reset::Variables {
             input: mutations::database_password_reset::DatabasePasswordResetInput {
-                database_type: database.database_type.to_string(),
+                database_type: database.engine.key.to_string(),
                 environment_id: database.environment_id.to_string(),
                 service_id: database.service_id.to_string(),
                 read_only: Some(true),
@@ -354,28 +452,45 @@ async fn request_read_only_reset(
 }
 
 /// Adds the read-only credential to a database that has none, for a command
-/// that needs it to go on, and returns once the database is back with it.
-/// False when the user said no; nothing was changed then.
+/// that needs it to go on, and returns once the credential works: when the
+/// database is back with it on an engine that restarts for it, at once on
+/// one that does not. False when the user said no; nothing was changed then.
 ///
-/// Adding it restarts the database, so it is asked first. `--yes` answers
-/// ahead of time, and a run without a terminal that did not pass it fails
-/// with the way to do so.
+/// It changes the database, so it is asked first. `--yes` answers ahead of
+/// time, and a run without a terminal that did not pass it fails with the
+/// way to do so.
 pub(crate) async fn add_read_only_credential(
     database: &Database<'_>,
     consent: Consent,
 ) -> Result<bool> {
     if !consent.yes {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-            bail!(NO_READ_ONLY_CREDENTIAL);
+            bail!(database.engine.no_credential());
         }
-        if !prompt_confirm_with_default(ADD_PROMPT, false)? {
+        if !prompt_confirm_with_default(database.engine.add_prompt(), false)? {
             return Ok(false);
         }
     }
 
     // What the restart is told apart from: the deployment running now.
-    let before = latest_deployment(database).await?.map(|(id, _)| id);
+    let before = if database.engine.restarts {
+        latest_deployment(database).await?.map(|(id, _)| id)
+    } else {
+        None
+    };
     let rolling = request_read_only_reset(database, consent.two_factor_code).await?;
+
+    // The API answers once the user exists and can log in: no restart to
+    // wait for.
+    if !database.engine.restarts && !rolling {
+        if let Some(mut spinner) = create_spinner_if(
+            std::io::stderr().is_terminal(),
+            "Adding the read-only credential...".to_string(),
+        ) {
+            success_spinner(&mut spinner, "Read-only credential added".to_string());
+        }
+        return Ok(true);
+    }
 
     let mut spinner = create_spinner_if(
         std::io::stderr().is_terminal(),
@@ -527,7 +642,10 @@ async fn rotation_progress(
         .map(|progress| (progress.phase, progress.member_service_name, progress.error)))
 }
 
-async fn fetch_read_only_credential(ctx: &ServiceContext) -> Result<Option<ReadOnlyCredential>> {
+async fn fetch_read_only_credential(
+    ctx: &ServiceContext,
+    engine: &ReadOnlyEngine,
+) -> Result<Option<ReadOnlyCredential>> {
     let variables = get_service_variables(
         &ctx.client,
         &ctx.configs,
@@ -537,7 +655,7 @@ async fn fetch_read_only_credential(ctx: &ServiceContext) -> Result<Option<ReadO
     )
     .await?;
 
-    Ok(ReadOnlyCredential::from_variables(&variables))
+    Ok(ReadOnlyCredential::from_variables(engine, &variables))
 }
 
 fn print_credential(credential: &ReadOnlyCredential, json: bool) -> Result<()> {
@@ -554,6 +672,9 @@ fn print_credential(credential: &ReadOnlyCredential, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const POSTGRES: &ReadOnlyEngine = &POSTGRES_READ_ONLY;
+    const MYSQL: &ReadOnlyEngine = &MYSQL_READ_ONLY;
 
     fn variables(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -586,10 +707,18 @@ mod tests {
 
     #[test]
     fn nobody_to_ask_is_told_how_to_say_yes() {
-        assert!(NO_READ_ONLY_CREDENTIAL.contains("--yes"));
-        assert!(NO_READ_ONLY_CREDENTIAL.contains("restarts the database"));
-        assert!(ADD_PROMPT.contains("restarts once"));
-        assert!(ADD_PROMPT.contains("own credentials stay"));
+        assert!(POSTGRES.no_credential().contains("--yes"));
+        assert!(POSTGRES.no_credential().contains("restarts the database"));
+        assert!(POSTGRES.add_prompt().contains("restarts once"));
+        assert!(POSTGRES.add_prompt().contains("own credentials stay"));
+
+        // MySQL gets the user while it runs: nothing says it restarts.
+        assert!(MYSQL.no_credential().contains("--yes"));
+        assert!(MYSQL.add_prompt().contains("own credentials stay"));
+        for text in [MYSQL.no_credential(), MYSQL.add_prompt()] {
+            assert!(text.contains("keeps running"));
+            assert!(!text.contains("restart"));
+        }
     }
 
     #[test]
@@ -663,39 +792,48 @@ mod tests {
 
     #[test]
     fn a_database_without_the_password_variable_has_no_credential() {
-        assert_eq!(ReadOnlyCredential::from_variables(&variables(&[])), None);
+        assert_eq!(
+            ReadOnlyCredential::from_variables(POSTGRES, &variables(&[])),
+            None
+        );
         // The own credentials, and a user name set ahead of the credential.
         assert_eq!(
-            ReadOnlyCredential::from_variables(&variables(&[
-                (
-                    "DATABASE_URL",
-                    "postgresql://postgres:own@db.railway.internal:5432/railway"
-                ),
-                (READ_ONLY_VARIABLES.user, "reporting"),
-                (READ_ONLY_VARIABLES.password, ""),
-            ])),
+            ReadOnlyCredential::from_variables(
+                POSTGRES,
+                &variables(&[
+                    (
+                        "DATABASE_URL",
+                        "postgresql://postgres:own@db.railway.internal:5432/railway"
+                    ),
+                    (READ_ONLY_VARIABLES.user, "reporting"),
+                    (READ_ONLY_VARIABLES.password, ""),
+                ])
+            ),
             None
         );
     }
 
     #[test]
     fn the_credential_is_read_from_the_read_only_variables() {
-        let credential = ReadOnlyCredential::from_variables(&variables(&[
-            (
-                "DATABASE_URL",
-                "postgresql://postgres:own@db.railway.internal:5432/railway",
-            ),
-            (READ_ONLY_VARIABLES.user, "reporting"),
-            (READ_ONLY_VARIABLES.password, "s3cr3t"),
-            (
-                READ_ONLY_VARIABLES.database_url,
-                "postgresql://reporting:s3cr3t@db.railway.internal:5432/railway",
-            ),
-            (
-                READ_ONLY_VARIABLES.database_public_url,
-                "postgresql://reporting:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
-            ),
-        ]))
+        let credential = ReadOnlyCredential::from_variables(
+            POSTGRES,
+            &variables(&[
+                (
+                    "DATABASE_URL",
+                    "postgresql://postgres:own@db.railway.internal:5432/railway",
+                ),
+                (READ_ONLY_VARIABLES.user, "reporting"),
+                (READ_ONLY_VARIABLES.password, "s3cr3t"),
+                (
+                    READ_ONLY_VARIABLES.database_url,
+                    "postgresql://reporting:s3cr3t@db.railway.internal:5432/railway",
+                ),
+                (
+                    READ_ONLY_VARIABLES.database_public_url.unwrap(),
+                    "postgresql://reporting:s3cr3t@monorail.proxy.rlwy.net:55555/railway",
+                ),
+            ]),
+        )
         .unwrap();
 
         assert_eq!(
@@ -720,13 +858,16 @@ mod tests {
 
     #[test]
     fn a_private_database_has_no_public_url_and_the_user_has_a_default() {
-        let credential = ReadOnlyCredential::from_variables(&variables(&[
-            (READ_ONLY_VARIABLES.password, "s3cr3t"),
-            (
-                READ_ONLY_VARIABLES.database_url,
-                "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
-            ),
-        ]))
+        let credential = ReadOnlyCredential::from_variables(
+            POSTGRES,
+            &variables(&[
+                (READ_ONLY_VARIABLES.password, "s3cr3t"),
+                (
+                    READ_ONLY_VARIABLES.database_url,
+                    "postgresql://railway_readonly:s3cr3t@db.railway.internal:5432/railway",
+                ),
+            ]),
+        )
         .unwrap();
 
         assert_eq!(
@@ -753,7 +894,8 @@ mod tests {
                 "postgresql://reporting:earlier@db.railway.internal:5432/railway",
             ),
         ];
-        let credential = ReadOnlyCredential::from_variables(&variables(&earlier)).unwrap();
+        let credential =
+            ReadOnlyCredential::from_variables(POSTGRES, &variables(&earlier)).unwrap();
         assert_eq!(
             credential.kv_lines(),
             [
@@ -773,7 +915,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            ReadOnlyCredential::from_variables(&variables(&both))
+            ReadOnlyCredential::from_variables(POSTGRES, &variables(&both))
                 .unwrap()
                 .kv_lines(),
             [
@@ -787,14 +929,14 @@ mod tests {
     #[test]
     fn every_reset_says_the_database_restarts_and_its_own_credentials_stay() {
         for reset in [CredentialReset::Create, CredentialReset::Regenerate] {
-            assert!(reset.prompt().contains("restart the database"));
+            assert!(reset.prompt(POSTGRES).contains("restart the database"));
             assert!(
                 reset
-                    .prompt()
+                    .prompt(POSTGRES)
                     .contains("database's own credentials stay as they are")
             );
             for rolling in [false, true] {
-                let lines = reset.done_lines("Postgres", rolling);
+                let lines = reset.done_lines(POSTGRES, "Postgres", rolling);
                 assert!(lines[0].starts_with("Read-only credential "));
                 assert!(lines[0].ends_with(" for Postgres"));
                 assert!(lines[1].contains("restarting"));
@@ -806,19 +948,128 @@ mod tests {
     #[test]
     fn adding_the_credential_promises_no_invalidation() {
         let regenerate = CredentialReset::Regenerate;
-        assert!(regenerate.prompt().contains("invalidate"));
-        assert!(regenerate.prompt().contains("redeploy the services"));
-        assert!(regenerate.done_lines("Postgres", false)[1].contains("redeploying"));
-        assert!(regenerate.done_lines("Postgres", true)[1].contains("redeploy then"));
+        assert!(regenerate.prompt(POSTGRES).contains("invalidate"));
+        assert!(
+            regenerate
+                .prompt(POSTGRES)
+                .contains("redeploy the services")
+        );
+        assert!(regenerate.done_lines(POSTGRES, "Postgres", false)[1].contains("redeploying"));
+        assert!(regenerate.done_lines(POSTGRES, "Postgres", true)[1].contains("redeploy then"));
 
         let create = CredentialReset::Create;
         let text = format!(
             "{} {}",
-            create.prompt(),
-            create.done_lines("Postgres", false).join(" ")
+            create.prompt(POSTGRES),
+            create.done_lines(POSTGRES, "Postgres", false).join(" ")
         );
         assert!(!text.contains("invalidate"));
         assert!(!text.contains("redeploy"));
         assert!(text.contains("Read-only credential created for Postgres"));
+    }
+
+    #[test]
+    fn the_credential_exists_for_postgres_and_mysql() {
+        assert_eq!(read_only_engine("postgres"), Some(POSTGRES));
+        assert_eq!(read_only_engine("mysql"), Some(MYSQL));
+        assert!(POSTGRES.restarts && !MYSQL.restarts);
+        for key in ["redis", "mongo", ""] {
+            assert_eq!(read_only_engine(key), None);
+        }
+        assert!(READ_ONLY_ENGINES_ONLY.contains("PostgreSQL and MySQL"));
+    }
+
+    #[test]
+    fn mysql_reads_the_credential_under_its_own_names() {
+        let stored = variables(&[
+            (
+                "MYSQL_URL",
+                "mysql://root:own@db.railway.internal:3306/railway",
+            ),
+            (
+                "MYSQL_PUBLIC_URL",
+                "mysql://root:own@monorail.proxy.rlwy.net:55555/railway",
+            ),
+            ("READONLY_MYSQL_USER", "railway_readonly"),
+            ("READONLY_MYSQL_PASSWORD", "s3cr3t"),
+            (
+                "READONLY_MYSQL_URL",
+                "mysql://railway_readonly:s3cr3t@db.railway.internal:3306/railway",
+            ),
+        ]);
+        let credential = ReadOnlyCredential::from_variables(MYSQL, &stored).unwrap();
+        assert_eq!(credential.variables(), MYSQL_READ_ONLY_VARIABLES);
+        // No public URL: the credential has none on MySQL, and the
+        // database's own is never shown in its place.
+        assert_eq!(
+            credential.kv_lines(),
+            vec![
+                "READONLY_MYSQL_USER=railway_readonly",
+                "READONLY_MYSQL_PASSWORD=s3cr3t",
+                "READONLY_MYSQL_URL=mysql://railway_readonly:s3cr3t@db.railway.internal:3306/railway",
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&credential).unwrap(),
+            serde_json::json!({
+                "user": "railway_readonly",
+                "password": "s3cr3t",
+                "databaseUrl": "mysql://railway_readonly:s3cr3t@db.railway.internal:3306/railway",
+                "databasePublicUrl": null,
+            })
+        );
+
+        // Each engine reads its own names only.
+        assert_eq!(ReadOnlyCredential::from_variables(POSTGRES, &stored), None);
+        assert_eq!(
+            ReadOnlyCredential::from_variables(
+                MYSQL,
+                &variables(&[("READONLY_POSTGRES_PASSWORD", "s3cr3t")])
+            ),
+            None
+        );
+        // Without the password there is no credential, whatever else is set.
+        assert_eq!(
+            ReadOnlyCredential::from_variables(
+                MYSQL,
+                &variables(&[("READONLY_MYSQL_USER", "reporting")])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mysql_reset_never_says_the_database_restarts() {
+        for reset in [CredentialReset::Create, CredentialReset::Regenerate] {
+            let prompt = reset.prompt(MYSQL);
+            assert!(prompt.contains("keeps running"));
+            assert!(prompt.contains("own credentials stay as they are"));
+            assert!(!prompt.contains("restart"));
+
+            let lines = reset.done_lines(MYSQL, "MySQL", false);
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].ends_with(" for MySQL"));
+            assert!(lines[1].contains("did not restart"));
+            assert!(!lines[1].contains("restarting"));
+        }
+
+        let create = CredentialReset::Create.done_lines(MYSQL, "MySQL", false);
+        assert!(create[1].contains("can log in now"));
+        assert!(create[1].contains("`railway mysql credentials --read-only`"));
+        assert!(!create.join(" ").contains("postgres"));
+
+        // Regenerating stops a password that is in use: the services that
+        // reference it are the ones redeployed.
+        let regenerate = CredentialReset::Regenerate;
+        assert!(regenerate.prompt(MYSQL).contains("invalidate"));
+        assert!(regenerate.prompt(MYSQL).contains("redeploy the services"));
+        assert!(regenerate.done_lines(MYSQL, "MySQL", false)[1].contains("redeploying"));
+        assert!(!CredentialReset::Create.prompt(MYSQL).contains("redeploy"));
+
+        // Postgres keeps naming its own command.
+        assert!(
+            CredentialReset::Create.done_lines(POSTGRES, "Postgres", false)[1]
+                .contains("`railway postgres credentials --read-only`")
+        );
     }
 }
