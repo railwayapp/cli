@@ -6,7 +6,7 @@
 set -euo pipefail
 
 bump="${1:-}"
-last=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+last=$("$(dirname "$0")/last-tag.sh")
 if [[ -z "$last" ]]; then
   echo "error: no vX.Y.Z tag" >&2
   exit 1

@@ -140,11 +140,40 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
+        if: ${{ !(matrix.use-cross || matrix.os == 'ubuntu-latest') }}
         uses: actions-rs/cargo@v1
         with:
           command: build
           args: --release --locked --target ${{ matrix.target }}
-          use-cross: ${{ matrix.use-cross || matrix.os == 'ubuntu-latest' }}
+
+      # The Linux targets (and i686-pc-windows-gnu) build in cross's Docker
+      # images, which keeps the gnu binary linked against an old glibc so it
+      # runs on older distros. Same command as before, with cross pinned to
+      # the version every release has installed (so a new cross can't change
+      # the images, or the glibc floor, unannounced), and retried: the image
+      # pull from ghcr.io fails now and then mid-download, and a retry reuses
+      # the layers that did download.
+      - name: Install cross
+        if: ${{ matrix.use-cross || matrix.os == 'ubuntu-latest' }}
+        run: cargo install cross --version 0.2.5 --locked
+
+      - name: Build release binary (cross)
+        if: ${{ matrix.use-cross || matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          for attempt in 1 2 3; do
+            if cross build --release --locked --target "$TARGET"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::cross build failed (attempt $attempt of 3), retrying in $((attempt * 20))s"
+              sleep $((attempt * 20))
+            fi
+          done
+          echo "::error::cross build failed 3 times"
+          exit 1
 
       - name: Upload docker artifact
         if: ${{ matrix.docker-artifact }}
