@@ -114,7 +114,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Get the last release tag
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          LAST_TAG=$(scripts/release/last-tag.sh)
 
           # Clean slate
           rm -f /tmp/bump_types
@@ -166,7 +166,7 @@ jobs:
         if: steps.check-release.outputs.skip != 'true' && steps.release-type.outputs.skip != 'true'
         id: check-changes
         run: |
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          LAST_TAG=$(scripts/release/last-tag.sh)
 
           if [ -z "$LAST_TAG" ]; then
             echo "No previous tag, proceeding with release"
