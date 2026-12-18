@@ -1,10 +1,10 @@
 name: Publish to GHCR
 
+# Dispatched by release.yml once the GitHub release is published, or by hand
+# for an existing tag. Not on workflow_run: a Release run that Auto Release or
+# Create Release dispatched with GITHUB_TOKEN starts no workflow_run, so the
+# image for v5.90.8 was never built that way.
 on:
-  workflow_run:
-    workflows: [Release]
-    types:
-      - completed
   workflow_dispatch:
     inputs:
       tag:
@@ -23,57 +23,17 @@ permissions:
   packages: write
 
 jobs:
-  containerize-release:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download binary artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: docker-binary-artifact-${{ env.ARTIFACT_TAG }}
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-
-      - name: Download version artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: docker-tag-artifact
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-
-      - name: Retreive version from artifact
-        run: |
-          TEMP_VERSION=$(cat cli-version.txt | tr -d ' \r\n' | sed 's/^[^0-9]*//')
-          test -z $TEMP_VERSION && exit 1
-          echo "CLI_VERSION=$TEMP_VERSION" >> $GITHUB_ENV
-
-      - name: Login to ghcr
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push Docker image
-        id: build-and-push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ env.IMAGE_BASE_TAG }}:${{ env.CLI_VERSION }}, ${{ env.IMAGE_BASE_TAG }}:latest
-
-  containerize-manual:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+  containerize:
+    if: ${{ github.ref == 'refs/heads/master' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Extract CLI version from tag
-        run: echo "CLI_VERSION=$(echo '${{ github.event.inputs.tag }}' | tr -d ' \r\n' | sed 's/^[^0-9]*//')" >> $GITHUB_ENV
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: echo "CLI_VERSION=$(echo "$TAG" | tr -d ' \r\n' | sed 's/^[^0-9]*//')" >> "$GITHUB_ENV"
 
       - name: Download release binary
         run: |

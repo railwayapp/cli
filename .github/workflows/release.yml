@@ -313,6 +313,22 @@ jobs:
       - name: NPM publish
         run: npm publish --access public
 
+  # The image is built from the published release binary. Dispatched, not
+  # triggered by workflow_run: a run started with GITHUB_TOKEN (Auto Release,
+  # Create Release) fires no workflow_run, but may dispatch.
+  publish-docker:
+    name: Publish Docker image
+    needs: ["create-release", "publish-release"]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # dispatch publish-docker.yml
+    steps:
+      - name: Dispatch Publish to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.create-release.outputs.railway_version }}
+        run: gh workflow run publish-docker.yml --repo "$GITHUB_REPOSITORY" --ref master -f tag="$TAG"
+
   notify-release:
     name: Notify Release
     needs: ["create-release", "build-release", "publish-release"]
