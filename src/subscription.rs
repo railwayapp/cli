@@ -1,10 +1,11 @@
 use std::time::Duration;
 
-use crate::commands::Configs;
+use crate::{commands::Configs, consts};
 use anyhow::{Result, bail};
 use futures::{SinkExt, StreamExt};
 use graphql_client::GraphQLQuery;
 use graphql_ws_client::{Client, ConnectionActor, Subscription, graphql::StreamingOperation};
+use reqwest::RequestBuilder;
 use reqwest_websocket::{RequestBuilderExt, WebSocket};
 
 pub async fn subscribe_graphql<T: GraphQLQuery + Send + Sync + Unpin + 'static>(
@@ -40,14 +41,26 @@ pub async fn connect_graphql() -> Result<(Client, ConnectionActor)> {
 async fn connect_websocket(path: &str) -> Result<GraphQLWebSocket> {
     let configs = Configs::new()?;
     let hostname = configs.get_host();
-    let client = reqwest::Client::default();
+    let resp = upgrade_request(&configs, &format!("wss://backboard.{hostname}{path}"))?
+        .upgrade()
+        .protocols(["graphql-transport-ws"])
+        .send()
+        .await?;
+    resp.error_for_status_ref()?;
+    let web_socket = resp.into_websocket().await?;
+
+    Ok(GraphQLWebSocket(web_socket))
+}
+
+fn upgrade_request(configs: &Configs, url: &str) -> Result<RequestBuilder> {
     // This timeout covers the whole upgrade handshake (DNS + TCP + TLS +
     // 101). On a CPU-starved machine — a CI runner at full load, or a
     // Railway VM mid-build — 1s is routinely missed even when the network
     // is fine, and every retry misses it the same way.
-    let mut request = client
-        .get(format!("wss://backboard.{hostname}{path}"))
-        .timeout(Duration::from_secs(10));
+    let mut request = reqwest::Client::default()
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header(consts::RAILWAY_CLIENT_HEADER, consts::RAILWAY_CLIENT);
 
     if let Some(token) = &Configs::get_railway_token() {
         request = request.header("project-access-token", token);
@@ -57,15 +70,7 @@ async fn connect_websocket(path: &str) -> Result<GraphQLWebSocket> {
         bail!("Not authorized");
     };
 
-    let resp = request
-        .upgrade()
-        .protocols(["graphql-transport-ws"])
-        .send()
-        .await?;
-    resp.error_for_status_ref()?;
-    let web_socket = resp.into_websocket().await?;
-
-    Ok(GraphQLWebSocket(web_socket))
+    Ok(request)
 }
 
 struct GraphQLWebSocket(WebSocket);
@@ -117,5 +122,27 @@ impl graphql_ws_client::Connection for GraphQLWebSocket {
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_request_identifies_itself_as_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut configs = Configs::for_test(dir.path().join("config.json"));
+        configs.save_oauth_tokens("token", None, 3600).unwrap();
+
+        let request = upgrade_request(&configs, "wss://backboard.railway.com/graphql/internal")
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            request.headers()[consts::RAILWAY_CLIENT_HEADER],
+            consts::RAILWAY_CLIENT
+        );
     }
 }

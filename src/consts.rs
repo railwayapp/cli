@@ -2,6 +2,11 @@ pub const fn get_user_agent() -> &'static str {
     concat!("CLI ", env!("CARGO_PKG_VERSION"))
 }
 
+/// Names the calling surface on every request to backboard, which tags usage
+/// by it (`client.surface:cli`). `x-source` carries the version separately.
+pub const RAILWAY_CLIENT_HEADER: &str = "x-railway-client";
+pub const RAILWAY_CLIENT: &str = "cli";
+
 pub const RAILWAY_TOKEN_ENV: &str = "RAILWAY_TOKEN";
 pub const RAILWAY_API_TOKEN_ENV: &str = "RAILWAY_API_TOKEN";
 pub const RAILWAY_PROJECT_ID_ENV: &str = "RAILWAY_PROJECT_ID";

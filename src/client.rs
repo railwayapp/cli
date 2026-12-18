@@ -71,6 +71,10 @@ impl GQLClient {
     }
 
     fn build_client(mut headers: HeaderMap) -> Client {
+        headers.insert(
+            consts::RAILWAY_CLIENT_HEADER,
+            HeaderValue::from_static(consts::RAILWAY_CLIENT),
+        );
         // Backend image selection uses capabilities rather than a guessed CLI
         // release number. Older backends safely ignore this header.
         headers.insert(
@@ -751,6 +755,46 @@ mod tests {
         assert_eq!(response.template.id, "template-id");
         assert_eq!(response.template.name, "PostgreSQL");
         assert_eq!(response.template.serialized_config, None);
+    }
+
+    #[tokio::test]
+    async fn gql_client_identifies_itself_as_cli() {
+        let server_url = spawn_graphql_server(|request| {
+            let request = request.to_ascii_lowercase();
+            assert!(
+                request.contains("\r\nx-railway-client: cli\r\n"),
+                "request should carry x-railway-client: cli, got:\n{request}"
+            );
+            assert!(
+                request.contains(&format!(
+                    "\r\nx-source: {}\r\n",
+                    consts::get_user_agent().to_ascii_lowercase()
+                )),
+                "request should still carry x-source, got:\n{request}"
+            );
+
+            serde_json::json!({
+                "data": {
+                    "template": {
+                        "id": "template-id",
+                        "name": "PostgreSQL",
+                        "serializedConfig": null
+                    }
+                }
+            })
+            .to_string()
+        });
+
+        let client = GQLClient::new_public().unwrap();
+        post_graphql_public::<queries::TemplateDetail, _>(
+            &client,
+            server_url,
+            queries::template_detail::Variables {
+                code: "postgres".to_string(),
+            },
+        )
+        .await
+        .unwrap();
     }
 
     mod graphql_layer {
