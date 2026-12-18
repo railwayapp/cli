@@ -504,6 +504,90 @@ fn null_builder_and_dockerfile_path_clear_and_converge() {
     assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
 }
 
+/// A database node that pins `image`, as `config pull` writes it.
+fn pinned_database(name: &str, engine: &str, pinned_image: &str) -> Value {
+    json!({
+        "address": format!("database.{name}"),
+        "type": "database",
+        "kind": "database",
+        "engine": engine,
+        "name": name,
+        "image": pinned_image,
+        "source": image(pinned_image),
+    })
+}
+
+#[test]
+fn a_database_image_of_another_major_is_destructive() {
+    // The file was pulled at 17 and the database was upgraded to 18 on the
+    // dashboard since (a downgrade), or the file states a newer major than runs.
+    for (engine, running, stated, summary) in [
+        (
+            "postgres",
+            "ghcr.io/railwayapp-templates/postgres-ssl:18",
+            "ghcr.io/railwayapp-templates/postgres-ssl:17",
+            "Change db from major version 18 to 17",
+        ),
+        (
+            "postgres",
+            "ghcr.io/railwayapp-templates/postgres-ssl:17",
+            "ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni:18",
+            "Change db from major version 17 to 18",
+        ),
+        (
+            "mysql",
+            "mysql:9",
+            "mysql:8.4",
+            "Change db from major version 9 to 8",
+        ),
+        (
+            "mongo",
+            "ghcr.io/railwayapp-templates/mongo-ha/mongo:8.0",
+            "ghcr.io/railwayapp-templates/mongo-ha/mongo:7.0",
+            "Change db from major version 8 to 7",
+        ),
+        (
+            "redis",
+            "ghcr.io/railwayapp-templates/redis-ha/redis-sentinel:7.2",
+            "redis:8.2",
+            "Change db from major version 7 to 8",
+        ),
+    ] {
+        let current = managed_db_config(json!({
+            "services": { "db": { "source": { "image": running } } }
+        }));
+        let desired = graph_from(vec![pinned_database("db", engine, stated)]);
+        let change_set = diff(&current, &desired);
+        assert_eq!(kinds(&change_set), vec!["resource.update"], "{stated}");
+        let change = &change_set.changes[0];
+        assert_eq!(change["field"], "source", "{stated}");
+        assert_eq!(change["severity"], "destructive", "{stated}");
+        assert_eq!(change["summary"], summary, "{stated}");
+    }
+}
+
+#[test]
+fn a_database_image_within_its_major_stays_safe() {
+    // Another minor, an image without a version in its tag, another engine.
+    for (running, stated) in [
+        ("bitnami/redis:8.2", "bitnami/redis:8.4"),
+        (
+            "ghcr.io/railwayapp-templates/postgres-ssl:17",
+            "ghcr.io/acme/postgres:latest",
+        ),
+        ("mysql:9", "mariadb:11"),
+    ] {
+        let current = managed_db_config(json!({
+            "services": { "db": { "source": { "image": running } } }
+        }));
+        let engine = super::compiler::database_engine_from_image(running).unwrap();
+        let desired = graph_from(vec![pinned_database("db", engine, stated)]);
+        let change_set = diff(&current, &desired);
+        assert_eq!(kinds(&change_set), vec!["resource.update"], "{stated}");
+        assert_eq!(change_set.changes[0]["severity"], "safe", "{stated}");
+    }
+}
+
 #[test]
 fn reasserts_a_custom_database_image_during_creation() {
     let current = graph_from(vec![]);

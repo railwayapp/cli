@@ -1641,15 +1641,51 @@ fn diff_top_level_field(
         return;
     }
     let details = changed_leaf_paths(&normalized_before, &normalized_after, field_name);
+    let major_change = (field_name == "source")
+        .then(|| database_major_change(previous, &after))
+        .flatten();
+    let summary = match major_change {
+        Some((running, desired)) => format!(
+            "Change {} from major version {running} to {desired}",
+            resource_name(resource)
+        ),
+        None => summary_for_field(resource, field_name, &normalized_before, &normalized_after),
+    };
     changes.push(update(
         &resource_addr(resource),
         field_name,
         before,
         after,
-        summary_for_field(resource, field_name, &normalized_before, &normalized_after),
+        summary,
         Some(details),
-        "safe",
+        if major_change.is_some() {
+            "destructive"
+        } else {
+            "safe"
+        },
     ));
+}
+
+/// A database's image at another major of the same engine, up or down. The
+/// data on the volume belongs to the major that wrote it: an older server
+/// cannot open it, and a newer one refuses it or upgrades it for good. Either
+/// way the change needs the confirmation a destructive one does.
+fn database_major_change(previous: &Value, after: &Value) -> Option<(i64, i64)> {
+    if resource_type(previous) != "database" {
+        return None;
+    }
+    let running = field_str(previous, "image")?;
+    let desired = field_str(after, "image")?;
+    let engine = super::compiler::database_engine_from_image;
+    if engine(running).is_none() || engine(running) != engine(desired) {
+        return None;
+    }
+    let major = |image: &str| {
+        crate::controllers::database_engines::image_tag_version(Some(image))
+            .map(|version| version.major)
+    };
+    let (running, desired) = (major(running)?, major(desired)?);
+    (running != desired).then_some((running, desired))
 }
 
 fn diff_service_deploy(
