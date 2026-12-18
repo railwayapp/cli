@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Prints the next release tag: the latest vX.Y.Z tag reachable from HEAD,
-# bumped by $1 (patch, minor or major). The tags are the source of truth for
-# the version; Cargo.toml and package.json on master are not bumped.
+# Prints the next release tag: the highest vX.Y.Z tag, bumped by $1 (patch,
+# minor or major). The tags are the source of truth for the version. Each one
+# sits on a release commit just off master (see tag-release.sh), so it is not
+# reachable from master and `git describe` would not find it.
 set -euo pipefail
 
 bump="${1:-}"
-last=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)
+last=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
 if [[ -z "$last" ]]; then
-  echo "error: no vX.Y.Z tag reachable from HEAD" >&2
+  echo "error: no vX.Y.Z tag" >&2
   exit 1
 fi
 if [[ ! "$last" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
