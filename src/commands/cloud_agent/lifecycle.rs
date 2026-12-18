@@ -114,6 +114,10 @@ pub struct CreateArgs {
     #[clap(long = "env-file", value_name = "PATH")]
     env_files: Vec<std::path::PathBuf>,
 
+    /// Keep your GitHub and Railway tokens out of the new VM (no GH_TOKEN or RAILWAY_API_TOKEN)
+    #[clap(long)]
+    no_account_tokens: bool,
+
     /// Return as soon as the agent is requested, without waiting for it to
     /// finish booting
     #[clap(long)]
@@ -394,6 +398,7 @@ pub async fn create(args: CreateArgs) -> Result<()> {
         ca::CreateOptions {
             code_port: args.code_port.or(args.code_endpoint.then_some(4096)),
             checkpoint_id: args.from_checkpoint,
+            no_account_tokens: args.no_account_tokens,
         },
     )
     .await
