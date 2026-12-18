@@ -89,6 +89,8 @@ enum Told {
         answer: ProbeAnswer,
         answered: bool,
         inside: bool,
+        /// It was a connection at its address (a dev command's port), which costs nothing to ask again soon.
+        connected: bool,
         took_ms: f64,
     },
     Addresses {
@@ -871,6 +873,7 @@ impl WaveFollow<'_> {
                 .map(|(k, v)| (k.clone(), v.value.clone()))
                 .collect(),
             path: check.path.clone(),
+            connect: compose::checked_by_connection(service),
         };
         let direct = if direct_wanted && !probe.no_direct {
             probe::direct_probe(&target)
@@ -892,6 +895,7 @@ impl WaveFollow<'_> {
             row.name.clone(),
             test.to_string(),
         );
+        let connected = !inside && matches!(direct, Some(probe::DirectProbe::Connect { .. }));
         tokio::spawn(async move {
             let asked = std::time::Instant::now();
             let answered = AtomicBool::new(false);
@@ -918,6 +922,7 @@ impl WaveFollow<'_> {
                 answer,
                 answered: answered.load(std::sync::atomic::Ordering::SeqCst),
                 inside,
+                connected,
                 took_ms: asked.elapsed().as_secs_f64() * 1000.0,
             });
         });
@@ -1110,6 +1115,7 @@ impl WaveFollow<'_> {
                 answer,
                 answered,
                 inside,
+                connected,
                 took_ms,
             } => {
                 let Some(probe) = self.probes.get_mut(&id) else {
@@ -1129,7 +1135,13 @@ impl WaveFollow<'_> {
                 .map(|f| f as i64);
                 probe.passed = answer == ProbeAnswer::Healthy;
                 probe.asked += 1;
-                probe.delay = compose::next_probe_delay(probe.asked, probe.delay, took_ms);
+                // A connection is asked again at a steady short pace: the port's first answer is the moment the dev
+                // server is up, and a refused connection costs no process (a `docker exec` does).
+                probe.delay = if connected {
+                    compose::CONNECT_PROBE_MS as f64
+                } else {
+                    compose::next_probe_delay(probe.asked, probe.delay, took_ms)
+                };
                 probe.next_at = now + probe.delay as i64;
             }
         }

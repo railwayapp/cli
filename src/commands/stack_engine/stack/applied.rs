@@ -148,6 +148,53 @@ impl AppliedPlan {
         self.applied_document()
     }
 
+    /// The workspace's Railway file, when it has one.
+    fn railway_file(&self) -> Option<PathBuf> {
+        super::super::planlocal::CONFIG_FILES
+            .iter()
+            .map(|name| self.project.join(".railway").join(name))
+            .find(|file| file.is_file())
+    }
+
+    /// Everything a plan from the file reads, all of it again at every apply: the file, `applied-up.json`, the
+    /// environment's snapshot by their times; `.railway/local.env` (stand-ins, `service.NAME=value`) and `state.json`
+    /// (the remembered slice, public domains, secrets, ports) by their bytes, since the plan itself writes `state.json`
+    /// again each time; the code files the file names.
+    fn stamps_of(&self, file: &Path) -> Stamps {
+        let modified =
+            |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let bytes = |path: std::path::PathBuf| std::fs::read(path).ok();
+        (
+            (
+                modified(file),
+                modified(&self.state.join(super::super::plan::APPLIED_PLAN_FILE)),
+                modified(&self.state.join(super::super::plan::snapshot::SNAPSHOT_FILE)),
+            ),
+            (
+                bytes(self.project.join(".railway").join("local.env")),
+                bytes(self.state.join("state.json")),
+            ),
+            code_file_stamps(&self.project.join(".railway"), file),
+        )
+    }
+
+    /// An apply of the file's plan went well: what the apply itself wrote (`applied-up.json`, `state.json`) does not
+    /// make the plan it applied stale. The plan kept stays the one in force while the file and what is written beside
+    /// it by hand (`.railway/local.env`, the code files, the environment's snapshot) are as they were; any of those
+    /// changed, the next asking plans again as before. Without it, the first asking after every apply ran node on the
+    /// file again (found live: 1.2 s of every `/dev` answer on one CPU, after its apply had ended).
+    pub fn applied_from_file(&self) {
+        let Some(file) = self.railway_file() else {
+            return;
+        };
+        let now = self.stamps_of(&file);
+        if let Some((kept, Some(Ok(_)))) = lock(&self.kept).as_mut()
+            && kept_by_hand(kept) == kept_by_hand(&now)
+        {
+            *kept = now;
+        }
+    }
+
     /// railway_file.rs's one rule (`source`), its plan kept while the file, `applied-up.json` and the
     /// environment's snapshot are as they were, so `/state` does not run node each time.
     fn file_planned(
@@ -161,29 +208,8 @@ impl AppliedPlan {
             String,
         >,
     > {
-        let file = super::super::planlocal::CONFIG_FILES
-            .iter()
-            .map(|name| self.project.join(".railway").join(name))
-            .find(|file| file.is_file())?;
-        let modified =
-            |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        // Everything a plan from the file reads, all of it again at every apply: the file, `applied-up.json`, the
-        // environment's snapshot by their times; `.railway/local.env` (stand-ins, `service.NAME=value`) and
-        // `state.json` (the remembered slice, public domains, secrets, ports) by their bytes, since the plan itself
-        // writes `state.json` again each time.
-        let bytes = |path: std::path::PathBuf| std::fs::read(path).ok();
-        let stamps = (
-            (
-                modified(&file),
-                modified(&self.state.join(super::super::plan::APPLIED_PLAN_FILE)),
-                modified(&self.state.join(super::super::plan::snapshot::SNAPSHOT_FILE)),
-            ),
-            (
-                bytes(self.project.join(".railway").join("local.env")),
-                bytes(self.state.join("state.json")),
-            ),
-            code_file_stamps(&self.project.join(".railway"), &file),
-        );
+        let file = self.railway_file()?;
+        let stamps = self.stamps_of(&file);
         if let Some((at, planned)) = lock(&self.kept).as_ref() {
             if *at == stamps {
                 return planned.clone();
@@ -222,7 +248,7 @@ impl AppliedPlan {
         // `state.json` is the plan's own write: kept as the plan left it, so a plan that writes it does not make itself
         // stale for the next asking.
         let mut stamps = stamps;
-        stamps.1.1 = bytes(self.state.join("state.json"));
+        stamps.1.1 = std::fs::read(self.state.join("state.json")).ok();
         *lock(&self.kept) = Some((stamps, planned.clone()));
         planned
     }
@@ -261,6 +287,19 @@ type Planned = Result<
     ),
     String,
 >;
+
+/// What of [`Stamps`] is written by hand, never by an apply: the file's time, the snapshot's time, `local.env` and the
+/// code files.
+type ByHand<'a> = (
+    &'a Option<std::time::SystemTime>,
+    &'a Option<std::time::SystemTime>,
+    &'a Option<Vec<u8>>,
+    &'a Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
+);
+
+fn kept_by_hand(stamps: &Stamps) -> ByHand<'_> {
+    (&stamps.0.0, &stamps.0.2, &stamps.1.0, &stamps.2)
+}
 
 type Stamps = (
     (
@@ -411,5 +450,48 @@ mod tests {
         plan.slug = format!("{}-next", plan.slug);
         super::super::super::plan::write_applied_document(state.path(), &plan).unwrap();
         assert_eq!(applied.plan_cached().unwrap().slug, plan.slug);
+    }
+
+    // "an apply's own writes do not make the plan it applied stale": after a good apply the file's plan is kept under
+    // the files as the apply left them; a change by hand (local.env, the file itself) still plans again.
+    #[test]
+    fn the_files_plan_stays_in_force_after_its_own_apply_and_not_after_a_change_by_hand() {
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let railway = project.path().join(".railway");
+        std::fs::create_dir_all(&railway).unwrap();
+        let file = railway.join("railway.ts");
+        std::fs::write(&file, "export default {};\n").unwrap();
+        let applied = AppliedPlan::new(project.path().to_path_buf(), state.path().to_path_buf());
+        let plan: LocalPlan =
+            serde_json::from_str(include_str!("../plan_fixtures/plans/demo.json")).unwrap();
+        let planned: Planned = Ok((Arc::new(plan), Default::default()));
+        *lock(&applied.kept) = Some((applied.stamps_of(&file), Some(planned)));
+        let kept_now = || lock(&applied.kept).as_ref().unwrap().0.clone();
+        // The apply writes its record and state.json.
+        std::fs::write(
+            state
+                .path()
+                .join(super::super::super::plan::APPLIED_PLAN_FILE),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(state.path().join("state.json"), "{\"ports\":{}}").unwrap();
+        assert_ne!(kept_now(), applied.stamps_of(&file), "stale before");
+        applied.applied_from_file();
+        assert_eq!(
+            kept_now(),
+            applied.stamps_of(&file),
+            "kept after its own apply"
+        );
+        // A change by hand beside it: not taken for the apply's own.
+        std::fs::write(railway.join("local.env"), "service.web.X=1\n").unwrap();
+        std::fs::write(state.path().join("state.json"), "{\"ports\":{\"a\":1}}").unwrap();
+        applied.applied_from_file();
+        assert_ne!(
+            kept_now(),
+            applied.stamps_of(&file),
+            "planned again after a change by hand"
+        );
     }
 }

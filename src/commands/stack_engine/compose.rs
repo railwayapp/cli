@@ -71,6 +71,8 @@ const AGAIN_SERVICES: usize = 6;
 pub const HEALTH_INTERVAL_SEC: u32 = 10;
 pub const HEALTH_RETRIES: u32 = 3;
 pub const PROBE_FIRST_MS: u64 = 100;
+/// How often a dev command's port is asked for a connection at its address while it starts.
+pub const CONNECT_PROBE_MS: u64 = 100;
 pub const ROUTER_MARK_LOGGER: &str = "railway_mark";
 pub const ROUTER_MARK_PATH: &str = "/_railway/mark/";
 pub const PUBLIC_UNHELD_BROWSER: &str = "^Mozilla/";
@@ -220,6 +222,9 @@ pub struct ComposeService {
     pub labels: Option<IndexMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_grace_period: Option<String>,
+    /// Docker's init as the container's first process: it passes a stop on to the command and reaps its children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,6 +532,12 @@ pub fn runs_dev_command(service: &LocalService) -> bool {
             .dev
             .as_ref()
             .is_some_and(|dev| dev.command.is_some())
+}
+
+/// Whether a service's check is its port taking a connection (a dev command's, [`effective_healthcheck`]): asked at
+/// its address where it can be reached, with no `docker exec`.
+pub fn checked_by_connection(service: &LocalService) -> bool {
+    service.port.is_some() && runs_dev_command(service)
 }
 
 /// The check a service is asked with. A dev command's is its port taking a connection, with nothing sent: a dev
@@ -869,6 +880,10 @@ fn render_service(
             profiles: service.cron.as_ref().map(|_| vec!["cron".to_string()]),
             labels: Some(own_labels),
             stop_grace_period: Some("3s".into()),
+            // A dev command runs under a shell or a package manager as the container's first process, which ignores
+            // a stop: each stop or restart then waited out its 3 s grace (found live: every edit and every new dev
+            // command on a Vite app). Under Docker's init the stop reaches it at once.
+            init: dev.is_some().then_some(true),
             ..Default::default()
         },
     );
@@ -2772,6 +2787,46 @@ mod tests {
                 .path
                 .as_deref(),
             Some("/health")
+        );
+    }
+
+    // "a dev container stops at once": a service in dev mode runs under Docker's init, which passes the stop on to the
+    // command a shell or package manager started; a service running its image as built is left as it was.
+    #[test]
+    fn a_dev_container_runs_under_dockers_init() {
+        let golden = demo();
+        let mut made = golden.plan.clone();
+        let at = made
+            .services
+            .iter()
+            .position(|s| s.build.is_some() && s.cron.is_none() && s.kind != "database")
+            .unwrap();
+        let key = made.services[at].key.clone();
+        made.services[at].dev = None;
+        let rendered = render(&made, &golden.env, &golden.options).compose.services;
+        assert_eq!(
+            rendered.get(&key).unwrap().init,
+            None,
+            "as built: as it was"
+        );
+        made.services[at].dev = Some(plan::DevSpec {
+            command: Some("sh -c 'exec bun run dev'".into()),
+            reload: crate::commands::stack_engine::types::Reload::OnRequest,
+            mount: "/app".into(),
+            keep: vec![],
+            install: None,
+        });
+        let rendered = render(&made, &golden.env, &golden.options);
+        assert_eq!(
+            rendered.compose.services.get(&key).unwrap().init,
+            Some(true)
+        );
+        assert!(
+            rendered
+                .compose
+                .to_text()
+                .unwrap()
+                .contains("\"init\": true")
         );
     }
 
