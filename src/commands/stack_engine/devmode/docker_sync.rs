@@ -242,19 +242,18 @@ impl SyncDeps for DockerSync {
             .await)
     }
 
-    /// Where the container's address can be reached (Linux), a service whose check is a health path is asked at that
-    /// address from this process: a connection, not a `docker exec` (on one CPU each docker command is a tenth of a
+    /// Where the container's address can be reached (Linux), a service whose check is a health path or its port taking
+    /// a connection (a dev command's) is asked at that address from this process: a connection, not a `docker exec` (on one CPU each docker command is a tenth of a
     /// second or more, and a reload is under one). Every one healthy: healthy; any one answered and not healthy: not;
     /// one that cannot be reached (or has no address: it is not running) sends the asking to the container's own check,
     /// as before, and its address is asked again next time.
     async fn healthy(&self, key: &str, names: &[String]) -> anyhow::Result<bool> {
         let probed = self.service(key);
-        if let (true, Some(path)) = (
-            self.direct,
-            probed
-                .and_then(compose::effective_healthcheck)
-                .and_then(|h| h.path),
-        ) {
+        let connect = probed.is_some_and(compose::checked_by_connection);
+        let path = probed
+            .and_then(compose::effective_healthcheck)
+            .and_then(|h| h.path);
+        if self.direct && (connect || path.is_some()) {
             let missing: Vec<String> = names
                 .iter()
                 .filter(|n| !self.addresses.lock_anyway().contains_key(*n))
@@ -283,7 +282,8 @@ impl SyncDeps for DockerSync {
                         host,
                         engine: None,
                         env: env.clone(),
-                        path: Some(path.clone()),
+                        path: path.clone(),
+                        connect,
                     };
                     async move {
                         match crate::commands::stack_engine::stack::probe::direct_probe(&target) {

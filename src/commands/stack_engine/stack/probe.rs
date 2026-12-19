@@ -82,6 +82,24 @@ async fn converse(
     }
 }
 
+/// Whether `host:port` takes a connection: healthy when it does (closed at once, nothing sent), not yet when it is
+/// refused, unreachable when no answer comes in time or the address cannot be reached.
+pub async fn connect_probe(host: &str, port: u16, timeout: Duration) -> ProbeAnswer {
+    use std::io::ErrorKind;
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
+        Ok(Ok(_)) => ProbeAnswer::Healthy,
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+            ) =>
+        {
+            ProbeAnswer::NotYet
+        }
+        _ => ProbeAnswer::Unreachable,
+    }
+}
+
 /// `GET <path>` as the container's own check sends it; healthy on a 2xx status line. `answered` is set when
 /// the server replied with a status that is not a success.
 pub async fn http_probe(
@@ -246,11 +264,15 @@ pub struct ProbeTarget {
     pub engine: Option<String>,
     pub env: BTreeMap<String, String>,
     pub path: Option<String>,
+    /// Its check is its port taking a connection, with nothing sent (a dev command's: compose.rs `port_test`).
+    pub connect: bool,
 }
 
 /// Which direct asking a container has, or `None` when its check has none of this kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectProbe {
+    /// The port takes a connection: closed again at once, nothing sent.
+    Connect { host: String, port: u16 },
     Http {
         host: String,
         port: u16,
@@ -298,6 +320,9 @@ pub fn direct_probe(target: &ProbeTarget) -> Option<DirectProbe> {
         .parse()
         .ok()
         .filter(|p| *p > 0)?;
+    if target.connect {
+        return Some(DirectProbe::Connect { host, port });
+    }
     let path = target.path.as_ref().filter(|p| !p.is_empty())?;
     let allowed = |c: char| c.is_ascii_alphanumeric() || "/_.~?&=%:@,+-".contains(c);
     if !path.chars().all(allowed) {
@@ -314,6 +339,9 @@ impl DirectProbe {
     /// Asks once, within its bounds (HTTP 4 s, the stores 3 s).
     pub async fn ask(&self, answered: Option<&AtomicBool>) -> ProbeAnswer {
         match self {
+            DirectProbe::Connect { host, port } => {
+                connect_probe(host, *port, Duration::from_millis(1000)).await
+            }
             DirectProbe::Http { host, port, path } => {
                 http_probe(host, *port, path, Duration::from_millis(4000), answered).await
             }
@@ -417,6 +445,7 @@ mod tests {
             env: BTreeMap::from([("PORT".to_string(), failing.to_string())]),
             path: Some("/health".into()),
             engine: None,
+            connect: false,
         };
         let direct = direct_probe(&target).unwrap();
         let via = AtomicBool::new(false);
@@ -495,6 +524,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             path: path.map(String::from),
+            connect: false,
         };
         assert!(matches!(
             direct_probe(&t(
@@ -549,5 +579,41 @@ mod tests {
             Some(ProbeAnswer::NotYet)
         );
         assert_eq!(postgres_answer(b"E\xff\xff\xff\xffC57P03"), None);
+    }
+
+    // "a dev server is up once its port answers", asked at its address: a connection taken is healthy, a refused one
+    // is not yet, and nothing is sent. A connect-only check needs no path.
+    #[tokio::test]
+    async fn a_port_check_is_a_connection_at_the_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let closed = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap().port()
+        };
+        let target = |port: u16, connect: bool| ProbeTarget {
+            host: "127.0.0.1".into(),
+            engine: None,
+            env: BTreeMap::from([("PORT".to_string(), port.to_string())]),
+            path: None,
+            connect,
+        };
+        assert_eq!(
+            direct_probe(&target(open, false)),
+            None,
+            "no path, no asking"
+        );
+        let direct = direct_probe(&target(open, true)).unwrap();
+        assert_eq!(
+            direct,
+            DirectProbe::Connect {
+                host: "127.0.0.1".into(),
+                port: open
+            }
+        );
+        assert_eq!(direct.ask(None).await, ProbeAnswer::Healthy);
+        let refused = direct_probe(&target(closed, true)).unwrap();
+        assert_eq!(refused.ask(None).await, ProbeAnswer::NotYet);
+        drop(listener);
     }
 }

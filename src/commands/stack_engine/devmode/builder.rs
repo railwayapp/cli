@@ -755,6 +755,7 @@ async fn reapply_with(
         Err(error) => return Outcome::failed(error),
     };
     let file_options = dev.applied_plan.file_options();
+    let from_file = file_options.is_some();
     let Some(bring_ups) = dev
         .bring_ups
         .lock_anyway()
@@ -791,7 +792,13 @@ async fn reapply_with(
     // A closed channel is a job that ended without saying so: its record below says how.
     let _ = done.wait_for(|ended| *ended).await;
     match bring_ups.last().await {
-        Some(job) if job.state == JobState::Done => Outcome::ok(),
+        Some(job) if job.state == JobState::Done => {
+            // What the apply wrote does not send the next asking back to node for the same plan.
+            if from_file {
+                dev.applied_plan.applied_from_file();
+            }
+            Outcome::ok()
+        }
         Some(job) => {
             let failure = job.failure.unwrap_or_else(|| up::Failure {
                 step: job.step.clone(),

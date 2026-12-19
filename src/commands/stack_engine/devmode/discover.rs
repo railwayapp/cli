@@ -226,10 +226,80 @@ const ON_REQUEST_FRAMEWORKS: &[&str] = &[
     "phoenix",
     "streamlit",
 ];
-static PM_SCRIPT: LazyLock<Regex> =
-    LazyLock::new(|| pattern::compile(r"^(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+([\w:.-]+)$"));
+// A script's name, then the arguments passed on to it (`bun run dev --host 0.0.0.0`, `npm run dev -- --port 3000`).
+static PM_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+    pattern::compile(r"^(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+([\w:.-]+)(?:\s+\S.*)?$")
+});
 static DENO_TASK: LazyLock<Regex> =
-    LazyLock::new(|| pattern::compile(r"^deno\s+task\s+([\w:.-]+)$"));
+    LazyLock::new(|| pattern::compile(r"^deno\s+task\s+([\w:.-]+)(?:\s+\S.*)?$"));
+static SHELL_C: LazyLock<Regex> =
+    LazyLock::new(|| pattern::compile(r"^(?:/(?:usr/)?bin/)?(?:sh|bash|dash|ash|zsh)\s+-c\s"));
+static ENV_ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| pattern::compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+"));
+
+/// The command a dev command line runs as its server: the script of `sh -c '…'` (its last step, after any `;`, `&&`
+/// or `||`: `npm install && npm run dev` serves with `npm run dev`), without a leading `exec`, `env` or variable
+/// assignments. A line that is not one of these is itself. Pure.
+pub fn served_command(command: &str) -> String {
+    let mut line = command.trim().to_string();
+    // Bounded: a wrapper within a wrapper is read through, a few levels deep.
+    for _ in 0..4 {
+        let bare = without_prefixes(&line);
+        let next = match shlex::split(&bare).as_deref() {
+            Some([_, flag, script, ..]) if SHELL_C.is_match(&bare) && flag == "-c" => {
+                last_step(script)
+            }
+            _ => bare,
+        };
+        if next == line {
+            break;
+        }
+        line = next;
+    }
+    line
+}
+
+/// A command line without a leading `exec`, `env` or variable assignments. Pure.
+fn without_prefixes(line: &str) -> String {
+    let mut rest = line.trim();
+    loop {
+        let before = rest;
+        rest = rest
+            .strip_prefix("exec ")
+            .or_else(|| rest.strip_prefix("env "))
+            .unwrap_or(rest)
+            .trim_start();
+        if let Some(found) = ENV_ASSIGNMENT.find(rest) {
+            rest = rest[found.end()..].trim_start();
+        }
+        if rest == before {
+            return rest.to_string();
+        }
+    }
+}
+
+/// The last step of a shell script: what follows its last `;`, `&&`, `||` or newline outside quotes. Pure.
+fn last_step(script: &str) -> String {
+    let (mut quote, mut start) = (None::<char>, 0);
+    let chars: Vec<(usize, char)> = script.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';' | '\n') => start = at + 1,
+            (None, '&' | '|') if chars.get(i + 1).map(|(_, n)| *n) == Some(c) => {
+                start = chars[i + 1].0 + 1;
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    script[start..].trim().to_string()
+}
 static DEV_SCRIPT_NAME: LazyLock<Regex> =
     LazyLock::new(|| pattern::compile(r"^dev(?::|$)|^(?:watch|serve)$"));
 
@@ -253,7 +323,9 @@ pub fn reload_class(
     if let Some(own) = told(command) {
         return own;
     }
-    let trimmed = command.trim();
+    // A command given through a shell (`sh -c 'exec bun run dev --host 0.0.0.0'`) reloads as what it runs.
+    let served = served_command(command);
+    let trimmed = served.as_str();
     let script = PM_SCRIPT
         .captures(trimmed)
         .or_else(|| DENO_TASK.captures(trimmed))
@@ -695,6 +767,61 @@ mod tests {
             reload_class("vite-node run.ts", None, None),
             DevReload::None
         );
+    }
+
+    // A dev command given through a shell, or with arguments for its script, reloads as what it runs: a Vite server set
+    // as `sh -c 'exec bun run dev --host 0.0.0.0 --port $PORT'` serves an edit itself and is not restarted for it.
+    #[test]
+    fn a_dev_command_through_a_shell_or_with_arguments_reloads_as_what_it_runs() {
+        let scripts = |dev: &str| {
+            tree(&[(
+                "package.json",
+                &format!(r#"{{"scripts":{{"dev":"{dev}","start":"node server.js"}}}}"#),
+            )])
+        };
+        let vite = scripts("vite dev");
+        for command in [
+            "sh -c 'exec bun run dev --host 0.0.0.0 --port $PORT'",
+            "sh -c ': x; exec bun run dev --host 0.0.0.0 --port $PORT'",
+            "/bin/bash -c \"npm install && npm run dev -- --port 3000\"",
+            "bun run dev --host 0.0.0.0",
+            "npm run dev -- --port 3000",
+            "exec pnpm dev",
+            "PORT=3000 HOST=0.0.0.0 yarn dev",
+            "env NODE_ENV=development npm run dev",
+        ] {
+            assert_eq!(
+                reload_class(command, None, Some(&vite)),
+                DevReload::OnRequest,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            reload_class(
+                "sh -c 'bun run dev --port 4000'",
+                None,
+                Some(&scripts("tsx watch src/index.ts"))
+            ),
+            DevReload::Watches
+        );
+        for command in [
+            "sh -c 'python main.py'",
+            "sh -c 'npm run dev; node worker.js'",
+            "bun run start --port 3000",
+            "sh -c 'exec node server.js'",
+            "bun src/index.ts --port 3000",
+        ] {
+            assert_eq!(
+                reload_class(command, None, Some(&vite)),
+                DevReload::None,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            served_command("sh -c 'a=\"x;y\" && exec bun run dev'"),
+            "bun run dev"
+        );
+        assert_eq!(served_command("node server.js"), "node server.js");
     }
 
     // A start command of the service's own runs instead of the repo's dev script: its watch form, else as is
