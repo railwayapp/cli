@@ -212,7 +212,7 @@ async fn get_edit_config(
     environment_id: &str,
     stdin_is_terminal: bool,
 ) -> Result<EnvironmentConfig> {
-    let all_configs = args.config.get_all_service_configs();
+    let all_configs = args.config.get_all_service_configs()?;
     let has_cli_flags = !all_configs.is_empty();
 
     // Priority 1: Piped stdin JSON (auto-detected)

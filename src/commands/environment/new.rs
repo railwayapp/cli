@@ -14,6 +14,9 @@ use crate::{
 };
 
 pub async fn new_environment(args: Args) -> Result<()> {
+    // Reject a malformed --service-variable before the environment is created
+    args.config.get_all_service_configs()?;
+
     let mut configs = Configs::new()?;
     let client = GQLClient::new_authorized(&configs)?;
     let linked_project = configs.get_linked_project().await?;
@@ -116,7 +119,7 @@ pub async fn edit_services_select(
     let is_terminal = std::io::stdout().is_terminal();
 
     // Check for non-interactive --service-config or --service-variable flags
-    let all_configs = args.config.get_all_service_configs();
+    let all_configs = args.config.get_all_service_configs()?;
     let has_non_interactive = !all_configs.is_empty();
 
     if has_non_interactive {

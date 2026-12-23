@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use crate::{
-    controllers::project::get_project,
+    controllers::{project::get_project, variables::Variable},
     errors::RailwayError,
     util::prompt::{
         PromptServiceInstance, fake_select, prompt_multi_options, prompt_options_skippable,
@@ -171,7 +171,7 @@ pub struct EnvironmentConfigOptions {
 
 impl EnvironmentConfigOptions {
     /// Get all service configs, including those converted from --service-variable
-    pub fn get_all_service_configs(&self) -> Vec<String> {
+    pub fn get_all_service_configs(&self) -> Result<Vec<String>> {
         let mut configs = self.service_configs.clone();
 
         // Convert --service-variable entries to --service-config format
@@ -179,18 +179,15 @@ impl EnvironmentConfigOptions {
         // becomes: <SERVICE> variables.<KEY>.value <VALUE>
         for chunk in self.service_variables.chunks(2) {
             if chunk.len() == 2 {
-                let service = &chunk[0];
-                let key_value = &chunk[1];
+                let variable: Variable = chunk[1].parse()?;
 
-                if let Some((key, value)) = key_value.split_once('=') {
-                    configs.push(service.clone());
-                    configs.push(format!("variables.{}.value", key));
-                    configs.push(value.to_string());
-                }
+                configs.push(chunk[0].clone());
+                configs.push(format!("variables.{}.value", variable.key));
+                configs.push(variable.value);
             }
         }
 
-        configs
+        Ok(configs)
     }
 }
 
@@ -215,5 +212,44 @@ pub struct Environment<'a>(&'a ProjectProjectEnvironmentsEdgesNode);
 impl Display for Environment<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service_configs(service_variable: &str) -> Result<Vec<String>> {
+        let args = Args::try_parse_from([
+            "environment",
+            "edit",
+            "--service-variable",
+            "api",
+            service_variable,
+        ])?;
+        let Some(Commands::Edit(edit)) = args.command else {
+            panic!("expected the edit subcommand");
+        };
+        edit.config.get_all_service_configs()
+    }
+
+    #[test]
+    fn service_variable_becomes_a_service_config() {
+        assert_eq!(
+            service_configs("URL=a=b").unwrap(),
+            ["api", "variables.URL.value", "a=b"]
+        );
+        assert_eq!(
+            service_configs("EMPTY=").unwrap(),
+            ["api", "variables.EMPTY.value", ""]
+        );
+    }
+
+    #[test]
+    fn service_variable_without_a_key_value_pair_is_an_error() {
+        for input in ["FOO", "=bar"] {
+            let error = service_configs(input).unwrap_err().to_string();
+            assert_eq!(error, format!("Invalid variable format: {input}"));
+        }
     }
 }
