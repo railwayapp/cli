@@ -107,6 +107,10 @@ pub(super) struct RunnerResponse {
     staged_patch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     variable_policy: Option<crate::iac::VariablePolicyReport>,
+    /// A named partial declares resources it does not own yet, so an apply has
+    /// ownership to record even with no changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claim: bool,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -286,7 +290,7 @@ pub(super) async fn run_command(args: Args) -> Result<()> {
             .as_ref()
             .map(|change_set| change_set.changes.len())
             .unwrap_or(0);
-        if changes == 0 {
+        if changes == 0 && !preview.claim {
             if !args.json {
                 print_response_with_options(&preview, args.verbose);
             }
@@ -301,6 +305,8 @@ pub(super) async fn run_command(args: Args) -> Result<()> {
             println!();
             let prompt = if destructive {
                 "Apply these changes? This will remove Railway resources or variables."
+            } else if changes == 0 {
+                "Record this partial as the owner of the resources in the file?"
             } else {
                 "Apply these changes to Railway?"
             };
@@ -1052,6 +1058,12 @@ pub(super) fn print_response_with_options_and_next(
         .unwrap_or(&[]);
 
     if let Some(apply_result) = &response.apply_result {
+        if changes.is_empty() && response.claim {
+            println!(
+                "{}",
+                "✓ Recorded ownership. No configuration changes were needed.".green()
+            );
+        }
         print_operation_results(apply_result, verbose);
         if verbose {
             println!();
