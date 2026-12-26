@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 struct State {
     owners: Value,
+    config: Value,
     etag: String,
     requests: Vec<(Value, String)>,
     mutation_error: Option<Value>,
@@ -33,6 +34,7 @@ impl Backboard {
         let url = format!("http://{}/graphql/v2", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State {
             owners: json!({"service.api": "legacy-ops", "service.admin": "legacy-ops", "bucket.media": "operations"}),
+            config: json!({}),
             etag: "reviewed-etag".into(),
             requests: Vec::new(),
             mutation_error: None,
@@ -75,7 +77,7 @@ impl Backboard {
                     if let Some(error) = &state.snapshot_error {
                         json!({"errors":[error]})
                     } else {
-                        let mut environment = json!({"id":"env", "name":"production", "projectId":"project", "config":{}, "configEtag":state.etag, "iacPartials":state.owners});
+                        let mut environment = json!({"id":"env", "name":"production", "projectId":"project", "config":state.config, "configEtag":state.etag, "iacPartials":state.owners});
                         if state.missing_etag { environment["configEtag"] = Value::Null; }
                         if state.stale_after_preview { state.etag = "changed-etag".into(); }
                         json!({"data":{"environment":environment}})
@@ -103,6 +105,26 @@ impl Backboard {
                         state.etag = format!("{}-next", state.etag);
                         json!({"data":{"result":{"affectedResources":addresses,"iacPartials":state.owners}}})
                     }
+                } else if query.contains("query IacProjectName") {
+                    json!({"data":{"project":{"name":"Project"}}})
+                } else if query.contains("query IacProjectServices") {
+                    json!({"data":{"project":{"services":{"edges":[{"node":{"id":"api-id","name":"api"}},{"node":{"id":"admin-id","name":"admin"}}]}}}})
+                } else if query.contains("query IacProjectVolumes") {
+                    json!({"data":{"project":{"volumes":{"edges":[]}}}})
+                } else if query.contains("query IacProjectBuckets") {
+                    json!({"data":{"project":{"buckets":{"edges":[]}}}})
+                } else if query.contains("query IacStagedPatch") {
+                    json!({"data":{"environmentStagedChanges":null}})
+                } else if query.contains("mutation IacApplyChangeSet") {
+                    // Applying may record ownership here, but not change a resource.
+                    let input = &vars["input"];
+                    assert_eq!(input["changes"], json!([]));
+                    assert_eq!(vars["baseConfigEtag"], state.etag);
+                    for address in input["declared"].as_array().unwrap() {
+                        state.owners[address.as_str().unwrap()] = input["partial"].clone();
+                    }
+                    state.etag = format!("{}-next", state.etag);
+                    json!({"data":{"environmentApplyChangeSet":{"id":"apply","status":"applied","deploymentId":null,"stagedPatchId":null,"diagnostics":[],"changes":[]}}})
                 } else {
                     panic!("Unexpected request (resource changes are forbidden): {request}");
                 }.to_string();
@@ -614,4 +636,89 @@ fn ownership_changes_invalidate_existing_saved_configuration_plans() {
         1,
         "saved config apply must stop before mutation"
     );
+}
+
+/// The live services match the authoring file, and no partial owns them yet.
+fn unowned_services(server: &Backboard, home: &Path, partial: &str) {
+    let mut state = server.state.lock().unwrap();
+    state.owners = json!({});
+    state.config = json!({"services": {"api-id": {}, "admin-id": {}}});
+    std::fs::create_dir_all(home.join(".railway")).unwrap();
+    std::fs::write(
+        home.join(".railway/railway.py"),
+        format!(
+            r#"{partial}
+def main():
+    return {{"name": "app", "resources": [
+        {{"type": "service", "name": "api"}},
+        {{"type": "service", "name": "admin"}},
+    ]}}
+"#
+        ),
+    )
+    .unwrap();
+}
+
+fn config(server: &Backboard, home: &Path, args: &[&str]) -> Output {
+    server
+        .command(home)
+        // The authoring file runs with the python3 of the test environment.
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .arg("config")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn plan_json_reports_a_pending_ownership_claim() {
+    if which::which("python3").is_err() {
+        return;
+    }
+    let server = Backboard::new();
+    let home = tempfile::tempdir().unwrap();
+    unowned_services(&server, home.path(), "PARTIAL = \"app\"");
+    let plan: Value =
+        serde_json::from_str(&success(config(&server, home.path(), &["plan", "--json"]))).unwrap();
+    assert_eq!(plan["changeSet"]["changes"], json!([]));
+    assert_eq!(plan["claim"], true);
+    assert!(server.mutations().is_empty());
+}
+
+#[test]
+fn apply_records_ownership_for_a_named_partial_without_changes() {
+    if which::which("python3").is_err() {
+        return;
+    }
+    let server = Backboard::new();
+    let home = tempfile::tempdir().unwrap();
+    unowned_services(&server, home.path(), "PARTIAL = \"app\"");
+
+    let text = success(config(&server, home.path(), &["apply", "--yes"]));
+    let mutations = server.mutations();
+    assert_eq!(mutations.len(), 1, "{text}");
+    assert_eq!(mutations[0]["variables"]["input"]["partial"], "app");
+    assert_eq!(
+        server.state.lock().unwrap().owners,
+        json!({"service.admin": "app", "service.api": "app"})
+    );
+    assert!(text.contains("Recorded ownership"), "{text}");
+
+    // Once the partial owns its resources, there is nothing left to apply.
+    let text = success(config(&server, home.path(), &["apply", "--yes"]));
+    assert!(text.contains("already up to date"), "{text}");
+    assert_eq!(server.mutations().len(), 1);
+}
+
+#[test]
+fn apply_sends_nothing_for_a_whole_project_file_without_changes() {
+    if which::which("python3").is_err() {
+        return;
+    }
+    let server = Backboard::new();
+    let home = tempfile::tempdir().unwrap();
+    unowned_services(&server, home.path(), "");
+    let text = success(config(&server, home.path(), &["apply", "--yes"]));
+    assert!(text.contains("already up to date"), "{text}");
+    assert!(server.mutations().is_empty());
 }
