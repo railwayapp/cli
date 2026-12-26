@@ -23,7 +23,7 @@ use std::io::{IsTerminal, Read};
 /// Manage environment variables for a service
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway variable list --service api --json\n  railway variable list --service api --kv\n  railway variable set API_URL=https://example.com --skip-deploys --json\n  echo \"secret\" | railway variable set API_KEY --stdin --skip-deploys --json\n  railway variable delete API_KEY --service api --json\n  railway variable edit\n  railway variable edit --demo\n\nAutomation notes:\n  JSON and KV output include raw variable values. Avoid sharing command output from secret-bearing variable commands.\n  For idempotent deletes, list variables first, check whether the key exists, then delete it.\n  Sealed variables are listed by name with no value (null in JSON, <sealed> in the table). They are already set and nobody can read them back - do not recreate them.\n  `variable edit` opens $EDITOR, then shows an IaC-style diff and asks for confirmation before applying."
+    after_help = "Examples:\n\n  railway variable list --service api --json\n  railway variable list --service api --kv\n  railway variable set API_URL=https://example.com --skip-deploys --json\n  echo \"secret\" | railway variable set API_KEY --stdin --skip-deploys --json\n  railway variable delete API_KEY --service api --json\n  railway variable edit\n  railway variable edit --demo\n\nAutomation notes:\n  JSON output includes raw variable values. KV output quotes values so the lines can be sourced. Avoid sharing command output from secret-bearing variable commands.\n  For idempotent deletes, list variables first, check whether the key exists, then delete it.\n  Sealed variables are listed by name with no value (null in JSON, <sealed> in the table). They are already set and nobody can read them back - do not recreate them.\n  `variable edit` opens $EDITOR, then shows an IaC-style diff and asks for confirmation before applying."
 )]
 pub struct Args {
     #[clap(subcommand)]
@@ -42,7 +42,7 @@ pub struct Args {
     #[clap(short = 'p', long, value_name = "PROJECT_ID")]
     project: Option<String>,
 
-    /// Show variables in KV format. This prints raw values.
+    /// Show variables in KEY=VALUE format. Values are shell-quoted so the output can be sourced.
     #[clap(short, long)]
     kv: bool,
 
@@ -94,7 +94,7 @@ struct ListArgs {
     #[clap(short = 'p', long, value_name = "PROJECT_ID")]
     project: Option<String>,
 
-    /// Show variables in KV format. This prints raw values.
+    /// Show variables in KEY=VALUE format. Values are shell-quoted so the output can be sourced.
     #[clap(short, long)]
     kv: bool,
 
@@ -256,7 +256,7 @@ async fn list_variables(args: ListArgs) -> Result<()> {
     if args.kv {
         for (key, value) in &variables {
             match value {
-                Some(value) => println!("{key}={value}"),
+                Some(value) => println!("{}", kv_line(key, value)),
                 // A comment, not `KEY=`: this output is meant to be sourced,
                 // and an empty string is not what the variable is set to.
                 None => println!("# {key} is sealed; its value cannot be read"),
@@ -679,4 +679,68 @@ fn read_value_from_stdin() -> Result<String> {
     }
 
     Ok(value.to_string())
+}
+
+/// One `--kv` line. The value is shell-quoted because this output is meant to be sourced.
+fn kv_line(key: &str, value: &str) -> String {
+    format!("{key}={}", crate::util::shell::shell_quote(value))
+}
+
+#[cfg(test)]
+mod kv_tests {
+    use super::kv_line;
+    use std::process::Command;
+
+    #[cfg(unix)]
+    fn sourced_value(key: &str, value: &str) -> String {
+        let script = format!("{}\nprintf %s \"${{{key}}}\"", kv_line(key, value));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("sh should run");
+        assert!(
+            out.status.success(),
+            "sourcing failed for {key}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("sourced value should be utf8")
+    }
+
+    #[test]
+    fn plain_values_stay_unquoted() {
+        assert_eq!(kv_line("PLAIN", "abc"), "PLAIN=abc");
+    }
+
+    #[test]
+    fn values_that_are_not_plain_are_quoted() {
+        assert_eq!(kv_line("SPACES", "hello world"), "SPACES='hello world'");
+        assert_eq!(
+            kv_line("QUOTES", "say \"hi\" it's"),
+            r#"QUOTES='say "hi" it'\''s'"#
+        );
+        assert_eq!(kv_line("DOLLAR", "cost$HOME"), "DOLLAR='cost$HOME'");
+        assert_eq!(kv_line("EMPTY", ""), "EMPTY=''");
+        assert_eq!(
+            kv_line("MULTILINE", "line1\nline2"),
+            "MULTILINE='line1\nline2'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kv_output_round_trips_when_sourced() {
+        let cases = [
+            ("PLAIN", "abc"),
+            ("SPACES", "hello world"),
+            ("QUOTES", "say \"hi\" it's"),
+            ("HASH", "pa#ss"),
+            ("DOLLAR", "cost$HOME"),
+            ("MULTILINE", "line1\nline2"),
+            ("EMPTY", ""),
+        ];
+        for (key, value) in cases {
+            assert_eq!(sourced_value(key, value), value, "{key}");
+        }
+    }
 }
