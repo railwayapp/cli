@@ -5,6 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -223,6 +224,38 @@ fn relay_addr() -> (&'static str, u16) {
     let (host, port) = crate::config::Configs::get_ssh_relay();
     (host, port.unwrap_or(22))
 }
+
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Waits before the second and the third attempt to reach the relay.
+const RELAY_CONNECT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+
+/// Runs `connect` until it succeeds, once plus once per entry in `retry_delays`.
+/// An attempt that takes longer than `attempt_timeout` counts as failed.
+async fn connect_with_retry<T, F>(
+    attempt_timeout: Duration,
+    retry_delays: &[Duration],
+    mut connect: impl FnMut() -> F,
+) -> std::io::Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    let mut retry_delays = retry_delays.iter();
+    loop {
+        let error = match tokio::time::timeout(attempt_timeout, connect()).await {
+            Ok(Ok(connected)) => return Ok(connected),
+            Ok(Err(error)) => error,
+            Err(_) => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("No answer within {attempt_timeout:?}"),
+            ),
+        };
+        match retry_delays.next() {
+            Some(delay) => tokio::time::sleep(*delay).await,
+            None => return Err(error),
+        }
+    }
+}
+
 pub(crate) const DEFAULT_TRANSFER_CONCURRENCY: usize = 32;
 const DOWNLOAD_TRANSFER_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 const DIRECTORY_UPLOAD_TRANSFER_BUFFER_SIZE: usize = 2 * 1024 * 1024;
@@ -312,9 +345,16 @@ impl VolumeSftp {
             self.disconnected.store(false, Ordering::SeqCst);
 
             let (relay_host, relay_port) = relay_addr();
-            let mut session = russh::client::connect(
+            // Only the TCP connect is retried: a refused host key or login must fail at once.
+            let stream =
+                connect_with_retry(RELAY_CONNECT_TIMEOUT, &RELAY_CONNECT_RETRY_DELAYS, || {
+                    tokio::net::TcpStream::connect((relay_host, relay_port))
+                })
+                .await
+                .with_context(|| format!("Failed to connect to Railway SFTP at {relay_host}"))?;
+            let mut session = russh::client::connect_stream(
                 Arc::new(russh::client::Config::default()),
-                (relay_host, relay_port),
+                stream,
                 VolumeSftpHandler::new(Arc::clone(&self.disconnected), relay_host, relay_port),
             )
             .await
@@ -1093,6 +1133,67 @@ impl VolumeSftp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_DELAYS: [Duration; 2] = [Duration::ZERO; 2];
+
+    #[tokio::test]
+    async fn connect_with_retry_recovers_from_a_failed_attempt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut attempts = 0;
+
+        let stream = connect_with_retry(Duration::from_secs(5), &NO_DELAYS, || {
+            attempts += 1;
+            let fail = attempts == 1;
+            async move {
+                if fail {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                tokio::net::TcpStream::connect(addr).await
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn connect_with_retry_returns_the_last_error() {
+        let mut attempts = 0;
+
+        let error = connect_with_retry(Duration::from_secs(5), &NO_DELAYS, || {
+            attempts += 1;
+            let attempt = attempts;
+            async move { Err::<(), _>(std::io::Error::other(format!("attempt {attempt}"))) }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "attempt 3");
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn connect_with_retry_ends_a_stalled_attempt() {
+        let mut attempts = 0;
+
+        let connected = connect_with_retry(Duration::from_millis(20), &NO_DELAYS, || {
+            attempts += 1;
+            let stall = attempts == 1;
+            async move {
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        })
+        .await;
+
+        assert!(connected.is_ok());
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn upload_destination_uses_exact_path_when_remote_is_not_directory() {
