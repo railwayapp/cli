@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const REMOTE_MCP_URL: &str = "https://mcp.railway.com";
 
-/// Install the Railway MCP server config into AI coding tools (Claude Code, Cursor, OpenAI Codex, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity).
+/// Install the Railway MCP server config into AI coding tools (Claude Code, Cursor, OpenAI Codex, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity, Rovo CLI).
 ///
 /// Merges a `railway` server entry into each tool's MCP config file. Without `--agent`, only configures detected tools (those with their config dir present).
 #[derive(Parser)]
@@ -191,6 +191,7 @@ pub(crate) fn supports_mcp(slug: &str) -> bool {
             | "factory-droid"
             | "pi"
             | "antigravity"
+            | "rovo"
     )
 }
 
@@ -203,6 +204,7 @@ fn config_path(slug: &str, home: &Path) -> PathBuf {
         "copilot" => home.join(".copilot").join("mcp-config.json"),
         "factory-droid" => home.join(".factory").join("mcp.json"),
         "pi" => home.join(".pi").join("agent").join("mcp.json"),
+        "rovo" => home.join(".rovo").join("mcp.json"),
         "antigravity" => home.join(".gemini").join("config").join("mcp_config.json"),
         // supports_mcp gates this; unreachable in practice.
         _ => home.join(".unsupported"),
@@ -221,7 +223,7 @@ const ALL_TRANSPORTS: [McpTransport; 3] = [
 pub(crate) fn mcp_configured_any_transport(home: &Path, slug: &str) -> bool {
     let path = config_path(slug, home);
     match slug {
-        "claude-code" | "cursor" | "copilot" | "factory-droid" | "pi" | "antigravity" => {
+        "claude-code" | "cursor" | "copilot" | "factory-droid" | "pi" | "antigravity" | "rovo" => {
             read_json_or_empty(&path)
                 .ok()
                 .and_then(|root| root.pointer("/mcpServers/railway").cloned())
@@ -252,7 +254,7 @@ pub(crate) fn mcp_configured_for_slug(home: &Path, slug: &str, transport: McpTra
     let path = config_path(slug, home);
 
     match slug {
-        "claude-code" | "cursor" | "copilot" | "factory-droid" | "pi" | "antigravity" => {
+        "claude-code" | "cursor" | "copilot" | "factory-droid" | "pi" | "antigravity" | "rovo" => {
             read_json_or_empty(&path)
                 .ok()
                 .and_then(|root| root.pointer("/mcpServers/railway").cloned())
@@ -409,6 +411,15 @@ fn install_for(slug: &str, path: &Path, transport: McpTransport) -> Result<()> {
             let entry = match transport {
                 McpTransport::RemoteOauth => json!({ "url": REMOTE_MCP_URL }),
                 stdio => json!({ "command": "railway", "args": stdio_args(stdio) }),
+            };
+            write_json_mcp_servers(path, entry)
+        }
+        "rovo" => {
+            let entry = match transport {
+                McpTransport::RemoteOauth => json!({ "transport": "http", "url": REMOTE_MCP_URL }),
+                stdio => {
+                    json!({ "transport": "stdio", "command": "railway", "args": stdio_args(stdio) })
+                }
             };
             write_json_mcp_servers(path, entry)
         }
@@ -1016,6 +1027,44 @@ mod tests {
             McpTransport::RemoteOauth
         ));
         assert!(mcp_configured_any_transport(home.path(), "pi"));
+    }
+
+    #[test]
+    fn writes_rovo_mcp_for_each_transport() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(supports_mcp("rovo"));
+        let path = config_path("rovo", home.path());
+        assert_eq!(path, home.path().join(".rovo/mcp.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let peer = json!({"transport": "stdio", "command": "other"});
+        std::fs::write(&path, json!({"mcpServers": {"peer": peer}}).to_string()).unwrap();
+
+        for (transport, expected) in [
+            (
+                McpTransport::RemoteProxy,
+                json!({"transport": "stdio", "command": "railway", "args": ["mcp"]}),
+            ),
+            (
+                McpTransport::Local,
+                json!({"transport": "stdio", "command": "railway", "args": ["mcp", "local"]}),
+            ),
+            (
+                McpTransport::RemoteOauth,
+                json!({"transport": "http", "url": "https://mcp.railway.com"}),
+            ),
+        ] {
+            install_for("rovo", &path, transport).unwrap();
+            let root: JsonValue = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(root["mcpServers"]["railway"], expected);
+            assert_eq!(root["mcpServers"]["peer"], peer);
+            assert!(mcp_configured_any_transport(home.path(), "rovo"));
+            for candidate in ALL_TRANSPORTS {
+                assert_eq!(
+                    mcp_configured_for_slug(home.path(), "rovo", candidate),
+                    candidate == transport
+                );
+            }
+        }
     }
 
     #[test]

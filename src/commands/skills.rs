@@ -19,7 +19,7 @@ const SKILLS_SHA_URL: &str = "https://api.github.com/repos/railwayapp/railway-sk
 /// How often the background task re-checks upstream for a newer skills commit.
 const SKILLS_CHECK_INTERVAL_HOURS: i64 = 1;
 
-/// Install Railway agent skills for AI coding tools (Claude Code, Cursor, Codex, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity, and all tools that support .agents/skills)
+/// Install Railway agent skills for AI coding tools (Claude Code, Cursor, Codex, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity, Rovo CLI, and all tools that support .agents/skills)
 ///
 /// Always installs to ~/.agents/skills. Additionally installs to any detected tool directories (e.g. ~/.claude/skills, ~/.cursor/skills, ~/.pi/agent/skills). Use --agent to target specific tools instead of auto-detection.
 #[derive(Parser)]
@@ -38,7 +38,7 @@ pub struct Args {
 
 #[derive(Parser)]
 enum Commands {
-    /// Install Railway agent skills for AI coding tools (Claude Code, Cursor, Codex, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity, and all tools that support .agents/skills)
+    /// Install Railway agent skills for AI coding tools (Claude Code, Cursor, Codex, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity, Rovo CLI, and all tools that support .agents/skills)
     ///
     /// Always installs to ~/.agents/skills. Additionally installs to any detected tool directories (e.g. ~/.claude/skills, ~/.cursor/skills, ~/.pi/agent/skills). Use --agent to target specific tools instead of auto-detection.
     #[clap(visible_alias = "update", visible_alias = "add")]
@@ -515,6 +515,12 @@ pub(super) fn coding_tools(home: &Path) -> Vec<CodingTool> {
             slug: "antigravity",
             name: "Antigravity",
             global_parent: home.join(".gemini").join("config"),
+            skills_dir_name: "skills",
+        },
+        CodingTool {
+            slug: "rovo",
+            name: "Rovo CLI",
+            global_parent: home.join(".rovo"),
             skills_dir_name: "skills",
         },
     ]
@@ -1604,6 +1610,24 @@ mod tests {
         .unwrap();
 
         assert!(skills_configured_for_slug(home.path(), "pi"));
+    }
+
+    #[test]
+    fn detects_rovo_personal_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let tools = resolve_tools(home.path(), &["rovo".into()]).unwrap();
+        let skills = home.path().join(".rovo/skills");
+        assert_eq!(build_targets(&tools)[0].skills_dir, skills);
+        let detected = || {
+            resolve_tools(home.path(), &[])
+                .unwrap()
+                .iter()
+                .any(|tool| tool.slug == "rovo")
+        };
+        assert!(!detected());
+        std::fs::create_dir_all(skills.join("use-railway")).unwrap();
+        assert!(detected());
+        assert!(skills_configured_for_slug(home.path(), "rovo"));
     }
 
     #[test]
