@@ -473,6 +473,11 @@ async fn run_ssh_connect(
     // exits and the guard tears the tunnel down.
     ctrlc::set_handler(move || {})?;
 
+    // Register SIGTERM/SIGHUP handlers before spawning the forward so a
+    // termination signal arriving during startup cannot skip ForwardGuard's Drop.
+    // SIGINT stays owned by ctrlc::set_handler above so the client handles Ctrl+C.
+    let shutdown = TunnelShutdownSignals::listen(false);
+
     eprintln!("Opening SSH tunnel: 127.0.0.1:{local_port} → service :{remote_port} ...");
 
     // Hold the guard for the lifetime of the client; dropping it kills ssh.
@@ -485,15 +490,30 @@ async fn run_ssh_connect(
         }],
     )?;
 
+    let mut shutdown = std::pin::pin!(shutdown.wait());
     if settle {
-        wait_for_login(&cmd_name, &cmd_args, &cmd_envs).await;
+        tokio::select! {
+            _ = wait_for_login(&cmd_name, &cmd_args, &cmd_envs) => {}
+            res = &mut shutdown => {
+                res?;
+                return Ok(());
+            }
+        }
     }
-    Command::new(cmd_name.as_str())
+    let mut child = Command::new(cmd_name.as_str())
         .args(cmd_args)
         .envs(cmd_envs)
-        .spawn()?
-        .wait()
-        .await?;
+        .spawn()?;
+    tokio::select! {
+        status = child.wait() => {
+            status?;
+        }
+        res = &mut shutdown => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            res?;
+        }
+    }
 
     Ok(())
 }
@@ -501,7 +521,7 @@ async fn run_ssh_connect(
 /// Open a local SSH tunnel to the database without launching a client, for
 /// pointing external GUI tools (TablePlus, DBeaver, pgAdmin, ...) at a
 /// private-only database. Prints the connection details and holds the tunnel
-/// open until Ctrl+C.
+/// open until interrupted or terminated.
 async fn run_tunnel_only(
     client: &Client,
     configs: &Configs,
@@ -521,6 +541,10 @@ async fn run_tunnel_only(
     let identity = ensure_ssh_key(client, configs).await?;
     let ssh_target = get_service_instance_id(client, configs, environment_id, service_id).await?;
 
+    // Register signal handlers before spawning the forward: ssh runs in its own
+    // process group, so only dropping ForwardGuard cleans it up.
+    let shutdown = TunnelShutdownSignals::listen(true);
+
     // Held for the tunnel's lifetime; dropping it (when this function
     // returns) kills the underlying ssh process.
     let _forward = spawn_native_ssh_forward(
@@ -535,14 +559,92 @@ async fn run_tunnel_only(
     print_tunnel_info(database_type, &url);
 
     // Unlike run_ssh_connect, there's no client process to hand SIGINT to —
-    // the tunnel itself is the session, so we let the default Ctrl+C
-    // behavior stand (no ctrlc::set_handler override) and just wait on it.
-    tokio::signal::ctrl_c()
-        .await
-        .context("Failed to listen for Ctrl+C")?;
+    // wait on SIGINT, SIGTERM, and SIGHUP so ForwardGuard always drops cleanly.
+    shutdown.wait().await?;
     eprintln!("\nTunnel closed.");
 
     Ok(())
+}
+
+struct TunnelShutdownSignals {
+    include_ctrl_c: bool,
+    #[cfg(unix)]
+    int: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    term: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    hup: Option<tokio::signal::unix::Signal>,
+}
+
+impl TunnelShutdownSignals {
+    fn listen(include_ctrl_c: bool) -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                include_ctrl_c,
+                int: include_ctrl_c
+                    .then(|| signal(SignalKind::interrupt()).ok())
+                    .flatten(),
+                term: signal(SignalKind::terminate()).ok(),
+                hup: signal(SignalKind::hangup()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { include_ctrl_c }
+        }
+    }
+
+    async fn wait(self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let Self {
+                include_ctrl_c,
+                mut int,
+                mut term,
+                mut hup,
+            } = self;
+
+            async fn recv(signal: Option<&mut tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+
+            async fn ctrl_c_fallback(enabled: bool) -> Result<()> {
+                if enabled {
+                    tokio::signal::ctrl_c()
+                        .await
+                        .context("Failed to listen for Ctrl+C")
+                } else {
+                    std::future::pending::<Result<()>>().await
+                }
+            }
+
+            let fallback_ctrl_c = include_ctrl_c && int.is_none();
+
+            tokio::select! {
+                res = ctrl_c_fallback(fallback_ctrl_c) => res,
+                _ = recv(int.as_mut()) => Ok(()),
+                _ = recv(term.as_mut()) => Ok(()),
+                _ = recv(hup.as_mut()) => Ok(()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if self.include_ctrl_c {
+                tokio::signal::ctrl_c()
+                    .await
+                    .context("Failed to listen for Ctrl+C")
+            } else {
+                std::future::pending::<Result<()>>().await
+            }
+        }
+    }
 }
 
 /// Print the local tunnel's connection details in the shape GUI clients
