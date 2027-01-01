@@ -104,6 +104,21 @@ railway mcp install --local --agent cursor
 For VM launch, reconnection, Desktop setup, and authentication details, see the
 [cloud-agent command guide](docs/cloud-agents.md).
 
+For clients that connect directly to the remote MCP server with OAuth DCR,
+[Agent Foundation (a13n)](https://a13n.dev/integrations/#railway) includes Railway
+as a built-in preset:
+
+```yaml
+schema_version: "2"
+kind: mcp_server
+id: mcp-railway
+name: Railway
+transport:
+  url: https://mcp.railway.com
+  oauth:
+    registration: dcr
+```
+
 ## Update progress and status
 
 `railway upgrade` presents CLI installation and managed skill synchronization as
